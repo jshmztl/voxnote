@@ -3,13 +3,15 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
-import { DB } from '../data/mock'
 import { API } from '../data/api'
-import { statusMeta, fmtDuration } from '../utils/meeting'
+import { activeMeeting } from '../data/session'
+import { statusMeta, fmtDuration, avatarColor } from '../utils/meeting'
 
 const router = useRouter()
 
-const meetings = ref(DB.meetings.map((item) => ({ ...item })))
+const meetings = ref([])
+const loading = ref(true)
+const error = ref('')
 const tab = ref('all')
 const query = ref('')
 const createOpen = ref(false)
@@ -17,7 +19,7 @@ const joinOpen = ref(false)
 const creating = ref(false)
 const joining = ref(false)
 const inviteCode = ref('')
-const liveElapsed = ref(2538)
+const liveElapsed = ref(0)
 const form = reactive({ title: '', recording: true, captions: true })
 
 const tabs = [
@@ -25,8 +27,6 @@ const tabs = [
   { label: '我主持', value: 'host' },
   { label: '我参与', value: 'member' }
 ]
-
-const AVATAR_COLORS = ['#007AFF', '#00C7BE', '#FF9500', '#FF375F', '#5856D6', '#34C759']
 
 const filtered = computed(() =>
   meetings.value.filter((item) => {
@@ -40,9 +40,23 @@ const filtered = computed(() =>
 
 const liveMeeting = computed(() => meetings.value.find((item) => item.status === 'live'))
 
-function memberColor(name, index) {
-  const participant = DB.participants.find((item) => item.name === name)
-  return participant ? participant.c : AVATAR_COLORS[index % AVATAR_COLORS.length]
+function memberColor(name) {
+  return avatarColor(name)
+}
+
+async function load() {
+  loading.value = true
+  error.value = ''
+  try {
+    meetings.value = await API.fetchMeetings()
+    const live = meetings.value.find((item) => item.status === 'live')
+    liveElapsed.value = live ? live.durationSec || 0 : 0
+  } catch (e) {
+    error.value = e.message
+    meetings.value = []
+  } finally {
+    loading.value = false
+  }
 }
 
 function openCreate() {
@@ -59,18 +73,24 @@ function openJoin() {
 
 async function createMeeting() {
   creating.value = true
-  const res = await API.createMeeting({
-    title: form.title.trim(),
-    recording: form.recording,
-    captions: form.captions
-  })
-  creating.value = false
-  createOpen.value = false
-  showToast({
-    message: `会议已创建，邀请码 ${res.data.inviteCode}，请先检测设备`,
-    tone: 'success'
-  })
-  router.push('/device')
+  try {
+    const data = await API.createMeeting({
+      title: form.title.trim(),
+      recording: form.recording,
+      captions: form.captions
+    })
+    activeMeeting.set(data.meetingId)
+    createOpen.value = false
+    showToast({
+      message: `会议已创建，邀请码 ${data.inviteCode}，请先检测设备`,
+      tone: 'success'
+    })
+    router.push('/device')
+  } catch (e) {
+    showToast({ message: e.message, tone: 'error' })
+  } finally {
+    creating.value = false
+  }
 }
 
 async function joinMeeting() {
@@ -80,11 +100,17 @@ async function joinMeeting() {
     return
   }
   joining.value = true
-  await API.joinMeeting(code)
-  joining.value = false
-  joinOpen.value = false
-  showToast({ message: '已加入会议，请先完成设备检测', tone: 'success' })
-  router.push('/device')
+  try {
+    const data = await API.joinMeeting(code)
+    activeMeeting.set(data.meetingId)
+    joinOpen.value = false
+    showToast({ message: '已加入会议，请先完成设备检测', tone: 'success' })
+    router.push('/device')
+  } catch (e) {
+    showToast({ message: e.message, tone: 'error' })
+  } finally {
+    joining.value = false
+  }
 }
 
 async function copyInvite(meeting) {
@@ -98,6 +124,7 @@ async function copyInvite(meeting) {
 }
 
 function openMeeting(meeting) {
+  activeMeeting.set(meeting.id)
   if (meeting.status === 'live') {
     router.push('/room')
     return
@@ -116,6 +143,7 @@ function openMeeting(meeting) {
 
 let timer = null
 onMounted(() => {
+  load()
   timer = setInterval(() => {
     if (liveMeeting.value) liveElapsed.value += 1
   }, 1000)
@@ -151,7 +179,19 @@ onBeforeUnmount(() => {
     <span class="meeting-count">共 {{ filtered.length }} 场</span>
   </div>
 
-  <div class="meeting-list">
+  <div v-if="loading" class="state-panel">
+    <span class="spinner" />
+    <span>正在从服务端加载会议…</span>
+  </div>
+
+  <div v-else-if="error" class="state-panel error">
+    <Icon name="alert-triangle" :size="20" />
+    <strong>会议列表加载失败</strong>
+    <span>{{ error }}</span>
+    <FpButton size="sm" variant="glass" @click="load">重试</FpButton>
+  </div>
+
+  <div v-else class="meeting-list">
     <FpCard
       v-for="(meeting, index) in filtered"
       :key="meeting.id"
@@ -191,7 +231,7 @@ onBeforeUnmount(() => {
                 v-for="(name, memberIndex) in meeting.members.slice(0, 4)"
                 :key="name"
                 class="avatar sm"
-                :style="{ '--c': memberColor(name, memberIndex), zIndex: 10 - memberIndex }"
+                :style="{ '--c': memberColor(name), zIndex: 10 - memberIndex }"
               >
                 {{ name.charAt(0) }}
               </div>

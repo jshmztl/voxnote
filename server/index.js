@@ -1,0 +1,354 @@
+/* 声笺 · 本地接口服务（仅 Node 内置模块）
+ * 启动：node index.js   端口：process.env.PORT || 8787
+ */
+import http from 'node:http'
+import { buildMeetingDetail } from './detail.js'
+import { buildSrt, buildAss } from './exporters.js'
+import { read, write } from './store.js'
+
+const PORT = Number(process.env.PORT) || 8787
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Allow-Methods': 'GET,POST,PATCH,DELETE,OPTIONS'
+}
+
+function pad(value) {
+  return String(value).padStart(2, '0')
+}
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload)
+  res.writeHead(status, {
+    ...CORS_HEADERS,
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body)
+  })
+  res.end(body)
+}
+
+function sendOk(res, data) {
+  sendJson(res, 200, { code: 0, data })
+}
+
+function sendError(res, status, code, message) {
+  sendJson(res, status, { code, message })
+}
+
+function methodNotAllowed(res) {
+  sendError(res, 405, 40001, '不支持的请求方法')
+}
+
+/* 空 body 视为 {}；非法 JSON 返回 null */
+function readBody(req) {
+  return new Promise((resolve) => {
+    const chunks = []
+    req.on('data', (chunk) => chunks.push(chunk))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim()
+      if (!raw) return resolve({})
+      try {
+        resolve(JSON.parse(raw))
+      } catch {
+        resolve(null)
+      }
+    })
+    req.on('error', () => resolve({}))
+  })
+}
+
+/* 会议成员 → 带颜色的参会者对象 */
+function meetingParticipants(meeting, participants) {
+  const members = meeting && meeting.members && meeting.members.length ? meeting.members : []
+  const list = members
+    .map((name, index) => {
+      const person = participants.find((item) => item.name === name)
+      if (person) return { ...person }
+      return { id: `p${index + 1}`, name, role: '参会者', c: '#8E8E93', muted: false }
+    })
+  return list.length ? list : participants.map((item) => ({ ...item }))
+}
+
+function segmentsOf(data, meetingId) {
+  return meetingId === data.currentMeeting.id ? data.segments : []
+}
+
+function titleBase(meeting) {
+  const base = String((meeting && meeting.title) || '会议').split('·')[0].trim()
+  const safe = base.replace(/[\\/:*?"<>|]/g, '')
+  return safe || '会议'
+}
+
+function monthDay(meeting) {
+  const month = parseInt(String((meeting && meeting.month) || '').replace(/[^\d]/g, ''), 10)
+  const day = parseInt(String((meeting && meeting.day) || '').replace(/[^\d]/g, ''), 10)
+  const now = new Date()
+  const m = Number.isFinite(month) && month > 0 ? month : now.getMonth() + 1
+  const d = Number.isFinite(day) && day > 0 ? day : now.getDate()
+  return `${pad(m)}${pad(d)}`
+}
+
+function formatSize(bytes) {
+  if (bytes < 1024) return `${bytes} B`
+  const kb = bytes / 1024
+  if (kb < 1024) return `${Math.max(1, Math.round(kb))} KB`
+  return `${(kb / 1024).toFixed(1)} MB`
+}
+
+function stamp(now) {
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+}
+
+function randomCode(len) {
+  const charset = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+  let out = ''
+  for (let i = 0; i < len; i += 1) {
+    out += charset[Math.floor(Math.random() * charset.length)]
+  }
+  return out
+}
+
+function createMeeting(body, data) {
+  const now = new Date()
+  const hh = pad(now.getHours())
+  const mm = pad(now.getMinutes())
+  const id = `m_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${hh}${mm}${pad(now.getSeconds())}`
+  const roomId = `m_${String(now.getTime()).slice(-6)}`
+  const inviteCode = randomCode(6)
+
+  const meeting = {
+    id,
+    title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : '未命名会议',
+    status: 'scheduled',
+    role: 'host',
+    day: String(now.getDate()),
+    month: `${now.getMonth() + 1}月`,
+    startedAt: `今天 ${hh}:${mm}`,
+    durationSec: 0,
+    participants: 0,
+    segments: 0,
+    recording: Boolean(body.recording),
+    captions: Boolean(body.captions),
+    inviteCode,
+    roomId,
+    invite: `https://voxnote.app/j/${inviteCode}`,
+    members: ['林岸']
+  }
+
+  data.meetings.unshift(meeting)
+  write(data)
+
+  return { meetingId: id, roomId, inviteCode, meeting }
+}
+
+async function handleMeetings(req, res, rest, url) {
+  const data = read()
+  const method = req.method
+
+  /* /v1/meetings */
+  if (rest.length === 0) {
+    if (method === 'GET') return sendOk(res, data.meetings)
+    if (method === 'POST') {
+      const body = await readBody(req)
+      if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+      return sendOk(res, createMeeting(body, data))
+    }
+    return methodNotAllowed(res)
+  }
+
+  /* /v1/meetings/join */
+  if (rest[0] === 'join' && rest.length === 1) {
+    if (method !== 'POST') return methodNotAllowed(res)
+    const body = await readBody(req)
+    if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+    const code = String(body.code || '').trim()
+    const meeting = code
+      ? data.meetings.find((item) => item.inviteCode === code || item.id === code)
+      : null
+    if (!meeting) return sendError(res, 404, 40403, '邀请码无效或已过期')
+    return sendOk(res, { meetingId: meeting.id, meeting })
+  }
+
+  /* /v1/meetings/live —— 必须排在 /v1/meetings/:id 之前 */
+  if (rest[0] === 'live' && rest.length === 1) {
+    if (method !== 'GET') return methodNotAllowed(res)
+    const meeting = data.meetings.find((item) => item.status === 'live')
+    if (!meeting) return sendError(res, 404, 40402, '当前没有进行中的会议')
+    return sendOk(res, {
+      meeting,
+      participants: meetingParticipants(meeting, data.participants),
+      subtitles: data.subtitles
+    })
+  }
+
+  const meetingId = rest[0]
+  const meeting = data.meetings.find((item) => item.id === meetingId)
+
+  /* /v1/meetings/:id */
+  if (rest.length === 1) {
+    if (method !== 'GET') return methodNotAllowed(res)
+    if (!meeting) return sendError(res, 404, 40401, '会议不存在')
+    return sendOk(res, meeting)
+  }
+
+  const sub = rest[1]
+
+  if (rest.length === 2) {
+    if (!meeting) return sendError(res, 404, 40401, '会议不存在')
+
+    /* /v1/meetings/:id/detail */
+    if (sub === 'detail') {
+      if (method !== 'GET') return methodNotAllowed(res)
+      const detail = buildMeetingDetail(meeting, data.participants)
+      return sendOk(res, {
+        meeting,
+        stats: detail.stats,
+        participants: detail.participants,
+        assets: detail.assets,
+        events: detail.events
+      })
+    }
+
+    /* /v1/meetings/:id/timeline?source=post|realtime */
+    if (sub === 'timeline') {
+      if (method !== 'GET') return methodNotAllowed(res)
+      const durationSec = meeting.durationSec || data.currentMeeting.durationSec
+      return sendOk(res, {
+        meeting,
+        participants: meetingParticipants(meeting, data.participants),
+        segments: segmentsOf(data, meeting.id),
+        durationSec
+      })
+    }
+
+    /* /v1/meetings/:id/subtitles?after=<cursor> */
+    if (sub === 'subtitles') {
+      if (method !== 'GET') return methodNotAllowed(res)
+      const feed = meeting.id === data.currentMeeting.id ? data.subtitles : []
+      const raw = Number(url.searchParams.get('after'))
+      const start = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0
+      return sendOk(res, { items: feed.slice(start), cursor: feed.length })
+    }
+
+    /* /v1/meetings/:id/exports */
+    if (sub === 'exports') {
+      if (method === 'GET') return sendOk(res, data.exports)
+      if (method === 'POST') {
+        const body = await readBody(req)
+        if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+        const type = String(body.type || 'srt').toLowerCase()
+        if (type === 'png') return sendError(res, 400, 40001, 'PNG 导出尚未实现')
+        if (type !== 'srt' && type !== 'ass') return sendError(res, 400, 40001, '不支持的导出格式')
+
+        const segments = segmentsOf(data, meeting.id)
+        const options = { range: body.range, content: body.content, showWho: body.showWho }
+        const content = type === 'srt'
+          ? buildSrt(segments, data.participants, options)
+          : buildAss(segments, data.participants, { ...options, title: meeting.title })
+
+        const now = new Date()
+        const fileName = `${titleBase(meeting)}_${monthDay(meeting)}.${type}`
+        const size = formatSize(Buffer.byteLength(content, 'utf8'))
+        const exportId = `exp_${stamp(now)}`
+
+        data.exports.unshift({
+          id: exportId,
+          name: fileName,
+          type: type === 'srt' ? 'SRT' : 'ASS',
+          size,
+          at: `${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`,
+          status: 'done'
+        })
+        data.exportFiles[exportId] = content
+        write(data)
+
+        return sendOk(res, { exportId, fileName, size, content })
+      }
+      return methodNotAllowed(res)
+    }
+  }
+
+  /* /v1/meetings/:id/asr/rerun */
+  if (rest.length === 3 && rest[1] === 'asr' && rest[2] === 'rerun') {
+    if (method !== 'POST') return methodNotAllowed(res)
+    if (!meeting) return sendError(res, 404, 40401, '会议不存在')
+    return sendOk(res, { jobId: `job_${Date.now()}`, queued: meeting.participants || 10 })
+  }
+
+  return sendError(res, 404, 40401, '接口不存在')
+}
+
+const server = http.createServer(async (req, res) => {
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, CORS_HEADERS)
+    res.end()
+    return
+  }
+
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`)
+  const parts = url.pathname.split('/').filter(Boolean)
+
+  try {
+    if (parts[0] !== 'v1') return sendError(res, 404, 40401, '接口不存在')
+
+    const resource = parts[1]
+    const rest = parts.slice(2)
+
+    /* GET /v1/health */
+    if (resource === 'health' && rest.length === 0) {
+      if (req.method !== 'GET') return methodNotAllowed(res)
+      return sendOk(res, { ok: true, ts: Date.now() })
+    }
+
+    if (resource === 'meetings') return await handleMeetings(req, res, rest, url)
+
+    /* PATCH /v1/segments/:id */
+    if (resource === 'segments' && rest.length === 1) {
+      if (req.method !== 'PATCH') return methodNotAllowed(res)
+      const body = await readBody(req)
+      if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+      const data = read()
+      const segment = data.segments.find((item) => item.id === rest[0])
+      if (!segment) return sendError(res, 404, 40401, '片段不存在')
+      if (typeof body.finalText === 'string') segment.final = body.finalText
+      const revision = Number(body.revision)
+      segment.revision = Number.isFinite(revision) ? revision : (Number(segment.revision) || 0) + 1
+      write(data)
+      return sendOk(res, { id: segment.id, revision: segment.revision, final: segment.final })
+    }
+
+    /* GET /v1/exports/:id/download */
+    if (resource === 'exports' && rest.length === 2 && rest[1] === 'download') {
+      if (req.method !== 'GET') return methodNotAllowed(res)
+      const data = read()
+      const item = data.exports.find((entry) => entry.id === rest[0])
+      if (!item) return sendError(res, 404, 40401, '导出文件不存在')
+
+      let content = data.exportFiles[item.id]
+      if (typeof content !== 'string') {
+        if (item.type === 'SRT') content = buildSrt(data.segments, data.participants, {})
+        else if (item.type === 'ASS') content = buildAss(data.segments, data.participants, {})
+        else return sendError(res, 404, 40401, '导出文件不存在')
+      }
+
+      res.writeHead(200, {
+        ...CORS_HEADERS,
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(item.name)}`,
+        'Content-Length': Buffer.byteLength(content)
+      })
+      res.end(content)
+      return undefined
+    }
+
+    return sendError(res, 404, 40401, '接口不存在')
+  } catch (err) {
+    console.error('[voxnote-server]', err)
+    return sendError(res, 500, 50001, '服务器内部错误')
+  }
+})
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`voxnote-server listening on http://localhost:${PORT}`)
+})

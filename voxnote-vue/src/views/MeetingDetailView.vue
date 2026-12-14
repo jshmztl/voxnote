@@ -1,17 +1,19 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
-import { DB } from '../data/mock'
-import { buildMeetingDetail } from '../data/meetingDetail'
+import { API } from '../data/api'
+import { activeMeeting } from '../data/session'
 import { statusMeta, fmtDuration } from '../utils/meeting'
 
 const route = useRoute()
 const router = useRouter()
 
-const meeting = computed(() => DB.meetings.find((item) => item.id === route.params.id))
-const detail = computed(() => (meeting.value ? buildMeetingDetail(meeting.value) : null))
+const meeting = ref(null)
+const detail = ref(null)
+const loading = ref(true)
+const error = ref('')
 
 const tab = ref('overview')
 const tabItems = [
@@ -21,12 +23,25 @@ const tabItems = [
   { label: '事件记录', value: 'events' }
 ]
 
-onMounted(() => {
-  if (!meeting.value) {
-    showToast({ message: '会议不存在或已被删除', tone: 'warning' })
-    router.replace('/')
+async function load() {
+  loading.value = true
+  error.value = ''
+  try {
+    const data = await API.fetchMeetingDetail(route.params.id)
+    meeting.value = data.meeting
+    detail.value = data
+    tab.value = 'overview'
+    activeMeeting.set(data.meeting.id)
+  } catch (e) {
+    meeting.value = null
+    detail.value = null
+    error.value = e.message
+  } finally {
+    loading.value = false
   }
-})
+}
+
+watch(() => route.params.id, load, { immediate: true })
 
 const headerMeta = computed(() => {
   const m = meeting.value
@@ -45,10 +60,10 @@ const infoRows = computed(() => {
   return [
     { label: '会议 ID', value: m.id, mono: true },
     { label: '房间号', value: m.roomId || m.id, mono: true },
-    { label: '主持人', value: '林岸' },
+    { label: '主持人', value: m.host || '—' },
     { label: '开始时间', value: m.startedAt || '—' },
     { label: '会议时长', value: m.durationSec ? fmtDuration(m.durationSec) : '—' },
-    { label: '语言', value: '中文（普通话）' },
+    { label: '语言', value: m.languages || '中文（普通话）' },
     { label: '录音', value: m.recording === false ? '未开启' : '逐人分轨' },
     {
       label: '保留策略',
@@ -141,6 +156,21 @@ function replay(asset) {
   <RouterLink to="/" class="back-link">
     <Icon name="chevron-left" :size="14" />全部会议
   </RouterLink>
+
+  <div v-if="loading" class="state-panel">
+    <span class="spinner" />
+    <span>正在加载会议详情…</span>
+  </div>
+
+  <div v-else-if="error" class="state-panel error">
+    <Icon name="alert-triangle" :size="20" />
+    <strong>会议详情加载失败</strong>
+    <span>{{ error }}</span>
+    <div class="state-actions">
+      <FpButton size="sm" variant="glass" @click="load">重试</FpButton>
+      <FpButton size="sm" variant="ghost" @click="router.push('/')">返回列表</FpButton>
+    </div>
+  </div>
 
   <PageHeader
     v-if="meeting"

@@ -1,13 +1,11 @@
-import { DB } from './mock'
+/* 由会议条目生成详情页数据（移植自 voxnote-vue/src/data/meetingDetail.js）
+ * 真实实现中这些数据来自 participant / recording_asset / track_event 三张表。
+ */
 
 /* 每一路 AAC 音频按 32 kbps 估算大小（MB/秒） */
 const MB_PER_SEC = 0.004
 
-/**
- * 根据会议条目生成详情页数据。
- * 真实实现中这些数据来自 participant / recording_asset / track_event 三张表。
- */
-export function buildMeetingDetail(meeting) {
+export function buildMeetingDetail(meeting, participants = []) {
   const base = {
     stats: {
       duration: meeting ? meeting.durationSec || 0 : 0,
@@ -33,7 +31,7 @@ export function buildMeetingDetail(meeting) {
   base.stats.participants = names.length
 
   base.participants = names.map((name, index) => {
-    const person = DB.participants.find((item) => item.name === name)
+    const person = participants.find((item) => item.name === name)
     const joinSec = 6 + index * 19
     const leaveSec = isLive || isExpired ? null : Math.max(joinSec + 30, duration - index * 11)
     const activeSec = (leaveSec || duration) - joinSec

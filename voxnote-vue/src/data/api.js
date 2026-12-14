@@ -1,87 +1,80 @@
-/* API stub 层：只返回 mock，签名与真实接口一致
- * 后端接入时替换实现即可，调用方无需改动。
+/* 真实接口层：所有调用走 server（默认 http://localhost:8787）
+ * 会议 / 参会者 / 音轨 / 字幕 / 导出的数据都以服务端为准。
  */
-import { DB } from './mock'
+import { http, ping, downloadText, API_BASE } from './http'
+
+export { API_BASE }
 
 export const API = {
-  /* GET /v1/meetings/:id */
-  async fetchMeeting() {
-    await delay(220)
-    return { code: 0, data: DB.meeting }
+  /* GET /v1/meetings */
+  fetchMeetings() {
+    return http.get('/v1/meetings')
   },
 
-  /* GET /v1/meetings */
-  async fetchMeetings() {
-    await delay(260)
-    return { code: 0, data: DB.meetings.map((item) => ({ ...item })) }
+  /* GET /v1/meetings/:id */
+  fetchMeeting(id) {
+    return http.get(`/v1/meetings/${encodeURIComponent(id)}`)
+  },
+
+  /* GET /v1/meetings/:id/detail */
+  fetchMeetingDetail(id) {
+    return http.get(`/v1/meetings/${encodeURIComponent(id)}/detail`)
+  },
+
+  /* GET /v1/meetings/live */
+  fetchLiveMeeting() {
+    return http.get('/v1/meetings/live')
   },
 
   /* POST /v1/meetings */
-  async createMeeting(payload) {
-    await delay(700)
-    return {
-      code: 0,
-      data: {
-        meetingId: 'm_' + Date.now(),
-        roomId: 'm_1016',
-        inviteCode: '8K2M4Q',
-        recording: !!payload.recording,
-        captions: !!payload.captions
-      }
-    }
+  createMeeting(payload) {
+    return http.post('/v1/meetings', {
+      title: payload.title,
+      recording: payload.recording,
+      captions: payload.captions
+    })
   },
 
   /* POST /v1/meetings/join  { code } */
-  async joinMeeting(code) {
-    await delay(480)
-    return { code: 0, data: { ok: true, code } }
-  },
-
-  /* POST /v1/meetings/:id/devices/check */
-  async checkDevices() {
-    await delay(760)
-    return { code: 0, data: { latencyMs: 42, packetLoss: 0, noiseDb: -58, echoPass: true } }
+  joinMeeting(code) {
+    return http.post('/v1/meetings/join', { code })
   },
 
   /* GET /v1/meetings/:id/timeline?source=post|realtime */
-  async fetchSegments() {
-    await delay(420)
-    return { code: 0, data: DB.segments.map((s) => ({ ...s })) }
+  fetchTimeline(id, source = 'post') {
+    return http.get(`/v1/meetings/${encodeURIComponent(id)}/timeline?source=${source}`)
   },
 
-  /* PATCH /v1/transcripts/:segmentId  { finalText, revision } */
-  async saveSegment(payload) {
-    await delay(320)
-    return { code: 0, data: { id: payload.id, revision: (payload.revision || 1) + 1 } }
+  /* PATCH /v1/segments/:id  { finalText, revision } */
+  saveSegment({ id, finalText, revision }) {
+    return http.patch(`/v1/segments/${encodeURIComponent(id)}`, { finalText, revision })
   },
 
   /* POST /v1/meetings/:id/asr/rerun */
-  async rerunAsr() {
-    await delay(1400)
-    return { code: 0, data: { jobId: 'asr_20261214_1042', queued: 10 } }
+  rerunAsr(id) {
+    return http.post(`/v1/meetings/${encodeURIComponent(id)}/asr/rerun`)
   },
 
-  /* POST /v1/meetings/:id/exports */
-  async createExport(payload) {
-    await delay(900)
-    return {
-      code: 0,
-      data: {
-        exportId: 'exp_' + Date.now(),
-        type: payload.type,
-        fileName: payload.fileName,
-        signedUrl: '#'
-      }
-    }
+  /* GET /v1/meetings/:id/subtitles?after=<cursor> */
+  fetchSubtitles(id, after = 0) {
+    return http.get(`/v1/meetings/${encodeURIComponent(id)}/subtitles?after=${after}`)
   },
 
   /* GET /v1/meetings/:id/exports */
-  async listExports() {
-    await delay(260)
-    return { code: 0, data: DB.exportHistory.map((item) => ({ ...item })) }
-  }
-}
+  listExports(id) {
+    return http.get(`/v1/meetings/${encodeURIComponent(id)}/exports`)
+  },
 
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+  /* POST /v1/meetings/:id/exports */
+  createExport(id, payload) {
+    return http.post(`/v1/meetings/${encodeURIComponent(id)}/exports`, payload)
+  },
+
+  /* GET /v1/exports/:id/download */
+  downloadExport(item) {
+    return downloadText(`/v1/exports/${encodeURIComponent(item.id)}/download`, item.name)
+  },
+
+  /* 接口连通性与往返延迟 */
+  ping
 }

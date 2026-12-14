@@ -1,29 +1,48 @@
-/* 声笺 · 唯一 mock 数据源 */
-export const DB = {
-  meeting: {
-    id: 'm_20261214_0912',
-    title: '产品周会 · 12 月 14 日',
-    roomId: 'm_0912',
-    host: '林岸',
-    startedAt: '2026-12-14 09:12',
-    durationSec: 2538,
-    segmentCount: 128,
-    pendingCount: 6,
-    languages: '中文（普通话）'
-  },
-
-  devices: [
-    { id: 'mic-array', name: '麦克风阵列 (Realtek(R) Audio)', kind: '内置' },
-    { id: 'airpods', name: 'AirPods Pro', kind: '蓝牙' },
-    { id: 'usb-conf', name: 'USB Conference Mic (Jabra 410)', kind: 'USB' }
-  ],
-
-  checks: [
-    { key: 'permission', label: '麦克风权限', value: '已授权', ok: true, icon: 'shield-check' },
-    { key: 'device', label: '输入设备', value: '采样率 48 kHz', ok: true, icon: 'mic' },
-    { key: 'echo', label: '回声消除', value: '检测通过', ok: true, icon: 'check-circle' },
-    { key: 'network', label: '网络质量', value: '42 ms · 0% 丢包', ok: true, icon: 'wifi' },
-    { key: 'env', label: '环境噪声', value: '-44 dB FS · 略高', ok: false, icon: 'volume-2' }
+/* 初始种子数据：来源 voxnote-vue/src/data/mock.js（字段与内容原样保留） */
+export const seed = {
+  meetings: [
+    {
+      id: 'm_20261214_0912', title: '产品周会 · 12 月 14 日', status: 'live', role: 'host',
+      day: '14', month: '12月', startedAt: '今天 09:12', durationSec: 2538,
+      participants: 10, segments: 0, recording: true, captions: true,
+      members: ['林岸', '周予', '陈默', '苏芮', '郑一鸣', '何雨', '唐其', '罗嘉', '徐清', '顾南']
+    },
+    {
+      id: 'm_20261216_1000', title: '下周规划 · 12 月 16 日', status: 'scheduled', role: 'host',
+      day: '16', month: '12月', startedAt: '周三 10:00', durationSec: 0,
+      participants: 0, segments: 0, invite: 'https://voxnote.app/j/m_1016',
+      members: ['林岸']
+    },
+    {
+      id: 'm_20261212_1600', title: '客户访谈 · 12 月 12 日', status: 'processing', role: 'member',
+      day: '12', month: '12月', startedAt: '12-12 16:00', durationSec: 2210,
+      participants: 4, segments: 0, progress: 50, doneTracks: 2, totalTracks: 4,
+      members: ['周予', '苏芮', '顾南', '罗嘉']
+    },
+    {
+      id: 'm_20261213_1400', title: '设计评审 · 12 月 13 日', status: 'ready', role: 'host',
+      day: '13', month: '12月', startedAt: '昨天 14:00', durationSec: 3492,
+      participants: 6, segments: 214, recording: true, captions: true,
+      members: ['林岸', '苏芮', '周予', '郑一鸣', '何雨', '唐其']
+    },
+    {
+      id: 'm_20261211_1030', title: '技术方案对齐 · 12 月 11 日', status: 'ready', role: 'member',
+      day: '11', month: '12月', startedAt: '12-11 10:30', durationSec: 1900,
+      participants: 5, segments: 96, recording: true, captions: true,
+      members: ['陈默', '林岸', '郑一鸣', '唐其', '罗嘉']
+    },
+    {
+      id: 'm_20261210_0930', title: '运营周会 · 12 月 10 日', status: 'ready', role: 'member',
+      day: '10', month: '12月', startedAt: '12-10 09:30', durationSec: 1325,
+      participants: 4, segments: 61, recording: true, captions: false,
+      members: ['何雨', '徐清', '顾南', '林岸']
+    },
+    {
+      id: 'm_20261120_1500', title: '候选人面试 · 11 月 20 日', status: 'expired', role: 'host',
+      day: '20', month: '11月', startedAt: '11-20 15:00', durationSec: 2700,
+      participants: 2, segments: 0, recording: true, captions: true,
+      members: ['林岸', '顾南']
+    }
   ],
 
   participants: [
@@ -145,7 +164,7 @@ export const DB = {
     }
   ],
 
-  subsFeed: [
+  subtitles: [
     { pid: 'p1', t: 41 * 60 + 2, text: '好，今天就到这里，会后纪要我会在时间轴里直接定稿。', draft: false },
     { pid: 'p2', t: 41 * 60 + 48, text: '导出先做 SRT，ASS 和图片放在下一个版本。', draft: false },
     { pid: 'p9', t: 41 * 60 + 12, text: '市场这边的宣传口径，先不要说完全替代会议纪要。', draft: false },
@@ -153,63 +172,23 @@ export const DB = {
     { pid: 'p1', t: 39 * 60 + 32, text: '可以，两套结果都留着，人工定稿以会后那套为主。', draft: false }
   ],
 
-  exportHistory: [
+  exports: [
     { id: 'exp_20261214_1005', name: '产品周会_1214.srt', type: 'SRT', size: '38 KB', at: '12-14 10:05', status: 'done' },
     { id: 'exp_20261212_1822', name: '产品周会_1212.ass', type: 'ASS', size: '52 KB', at: '12-12 18:22', status: 'done' },
     { id: 'exp_20261212_1824', name: '产品周会_1212_封面.png', type: 'PNG', size: '1.2 MB', at: '12-12 18:24', status: 'done' }
   ],
 
-  meetings: [
-    {
-      id: 'm_20261214_0912', title: '产品周会 · 12 月 14 日', status: 'live', role: 'host',
-      day: '14', month: '12月', startedAt: '今天 09:12', durationSec: 2538,
-      participants: 10, segments: 0, recording: true, captions: true,
-      members: ['林岸', '周予', '陈默', '苏芮', '郑一鸣', '何雨', '唐其', '罗嘉', '徐清', '顾南']
-    },
-    {
-      id: 'm_20261216_1000', title: '下周规划 · 12 月 16 日', status: 'scheduled', role: 'host',
-      day: '16', month: '12月', startedAt: '周三 10:00', durationSec: 0,
-      participants: 0, segments: 0, invite: 'https://voxnote.app/j/m_1016',
-      members: ['林岸']
-    },
-    {
-      id: 'm_20261212_1600', title: '客户访谈 · 12 月 12 日', status: 'processing', role: 'member',
-      day: '12', month: '12月', startedAt: '12-12 16:00', durationSec: 2210,
-      participants: 4, segments: 0, progress: 50, doneTracks: 2, totalTracks: 4,
-      members: ['周予', '苏芮', '顾南', '罗嘉']
-    },
-    {
-      id: 'm_20261213_1400', title: '设计评审 · 12 月 13 日', status: 'ready', role: 'host',
-      day: '13', month: '12月', startedAt: '昨天 14:00', durationSec: 3492,
-      participants: 6, segments: 214, recording: true, captions: true,
-      members: ['林岸', '苏芮', '周予', '郑一鸣', '何雨', '唐其']
-    },
-    {
-      id: 'm_20261211_1030', title: '技术方案对齐 · 12 月 11 日', status: 'ready', role: 'member',
-      day: '11', month: '12月', startedAt: '12-11 10:30', durationSec: 1900,
-      participants: 5, segments: 96, recording: true, captions: true,
-      members: ['陈默', '林岸', '郑一鸣', '唐其', '罗嘉']
-    },
-    {
-      id: 'm_20261210_0930', title: '运营周会 · 12 月 10 日', status: 'ready', role: 'member',
-      day: '10', month: '12月', startedAt: '12-10 09:30', durationSec: 1325,
-      participants: 4, segments: 61, recording: true, captions: false,
-      members: ['何雨', '徐清', '顾南', '林岸']
-    },
-    {
-      id: 'm_20261120_1500', title: '候选人面试 · 11 月 20 日', status: 'expired', role: 'host',
-      day: '20', month: '11月', startedAt: '11-20 15:00', durationSec: 2700,
-      participants: 2, segments: 0, recording: true, captions: true,
-      members: ['林岸', '顾南']
-    }
-  ]
+  currentMeeting: {
+    id: 'm_20261214_0912',
+    title: '产品周会 · 12 月 14 日',
+    roomId: 'm_0912',
+    host: '林岸',
+    startedAt: '2026-12-14 09:12',
+    durationSec: 2538,
+    segmentCount: 128,
+    pendingCount: 6,
+    languages: '中文（普通话）'
+  }
 }
 
-export const PARTICIPANT_GRADIENTS = [
-  'linear-gradient(135deg, #4DA6FF, #007AFF)',
-  'linear-gradient(135deg, #3FE0D6, #00A79D)',
-  'linear-gradient(135deg, #FFC061, #FF9500)',
-  'linear-gradient(135deg, #FF7A98, #FF375F)',
-  'linear-gradient(135deg, #8B89F0, #5856D6)',
-  'linear-gradient(135deg, #6FE38C, #28A745)'
-]
+export default seed

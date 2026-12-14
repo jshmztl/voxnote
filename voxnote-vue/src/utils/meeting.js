@@ -10,6 +10,21 @@ export function statusMeta(status) {
   return STATUS_META[status] || STATUS_META.ready
 }
 
+const AVATAR_PALETTE = [
+  '#007AFF', '#00C7BE', '#FF9500', '#FF375F', '#5856D6',
+  '#34C759', '#30B0C7', '#AF52DE', '#A2845E', '#6C6C70'
+]
+
+/* 没有配色字段时按姓名稳定取色，保证同一个人在各页面颜色一致 */
+export function avatarColor(name) {
+  const text = String(name || '')
+  let hash = 0
+  for (let i = 0; i < text.length; i += 1) {
+    hash = (hash * 31 + text.charCodeAt(i)) % 100000
+  }
+  return AVATAR_PALETTE[hash % AVATAR_PALETTE.length]
+}
+
 export function fmtDuration(seconds) {
   const total = Math.max(0, Math.round(seconds || 0))
   const h = Math.floor(total / 3600)

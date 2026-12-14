@@ -1,9 +1,9 @@
 <script setup>
-import { ref, reactive, watch } from 'vue'
+import { ref, reactive, watch, onMounted } from 'vue'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { themeModel, themeItems } from '../composables/useAppTheme'
-import { DB } from '../data/mock'
+import { listAudioInputs } from '../utils/audio'
 
 const STORAGE_KEY = 'voxnote-settings'
 
@@ -11,7 +11,7 @@ const defaults = {
   defaultRecording: true,
   defaultCaptions: true,
   autoMute: false,
-  mic: DB.devices[0].id,
+  mic: 'default',
   enhanceDenoise: false,
   captionSize: 16,
   captionPosition: 'bottom',
@@ -45,10 +45,24 @@ watch(
   { deep: true }
 )
 
-const micOptions = DB.devices.map((device) => ({
-  label: `${device.name} · ${device.kind}`,
-  value: device.id
-}))
+const micOptions = ref([{ label: '系统默认麦克风', value: 'default' }])
+
+onMounted(async () => {
+  try {
+    const inputs = await listAudioInputs()
+    if (inputs.length) {
+      micOptions.value = inputs.map((device) => ({
+        label: `${device.name} · ${device.kind}`,
+        value: device.id
+      }))
+    }
+  } catch (e) {
+    /* 无权限时退回默认设备 */
+  }
+  if (!micOptions.value.some((item) => item.value === settings.mic)) {
+    settings.mic = micOptions.value[0].value
+  }
+})
 
 const retentionOptions = [
   { label: '30 天', value: '30' },
