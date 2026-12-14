@@ -1255,3 +1255,21 @@ html[data-theme="dark"] .modal-mask { background: rgba(0, 0, 0, 0.55); }
   .detail-grid { grid-template-columns: 1fr; }
   .detail-grid .span-2 { grid-column: auto; }
 }
+
+/* ---- 接口加载 / 错误状态 ---- */
+.state-panel {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 10px; padding: 56px 24px; text-align: center;
+  color: var(--color-text-secondary); font-size: 12.5px;
+}
+.state-panel strong { font-size: 13.5px; color: var(--color-text-primary); }
+.state-panel.error { color: var(--color-text-secondary); }
+.state-panel.error > .ico-slot { color: var(--color-warning); }
+.state-actions { display: flex; gap: 8px; margin-top: 4px; }
+.spinner {
+  width: 20px; height: 20px; border-radius: 50%;
+  border: 2px solid var(--color-border);
+  border-top-color: var(--color-accent);
+  animation: spin 0.9s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }

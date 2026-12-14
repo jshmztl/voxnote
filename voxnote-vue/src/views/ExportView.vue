@@ -1,12 +1,21 @@
 <script setup>
-import { ref, computed } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, computed, onMounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
-import { DB } from '../data/mock'
 import { API } from '../data/api'
+import { resolveMeetingId } from '../data/session'
 
+const route = useRoute()
 const router = useRouter()
+
+const meetingId = ref('')
+const meeting = ref(null)
+const participants = ref([])
+const segments = ref([])
+const history = ref([])
+const loading = ref(true)
+const error = ref('')
 
 const format = ref('srt')
 const range = ref('all')
@@ -17,7 +26,6 @@ const position = ref('bottom')
 const showWho = ref(true)
 const shadow = ref(true)
 const exporting = ref(false)
-const history = ref(DB.exportHistory.map((item) => ({ ...item })))
 
 const formatCards = [
   { value: 'srt', title: 'SRT 字幕', desc: '通用兼容，保留文本与时间', icon: 'file-text' },
@@ -52,9 +60,15 @@ const colorOptions = [
 const formatName = { srt: 'SRT', ass: 'ASS', png: 'PNG' }
 const previewTitle = computed(() => `导出预览 · ${formatName[format.value]}`)
 const sizeTooltip = (value) => `${value} px`
+const finalized = computed(() => segments.value.filter((seg) => seg.final).length)
 
 function textOf(seg) {
   return seg.final || seg.post
+}
+
+function pName(pid) {
+  const person = participants.value.find((item) => item.id === pid)
+  return person ? person.name : '发言者'
 }
 
 function srtTime(seconds) {
@@ -75,15 +89,21 @@ function assTime(seconds) {
 
 const codeText = computed(() => {
   if (format.value === 'png') return ''
+  const preview = segments.value.slice(0, 4)
+  const suffix = segments.value.length > preview.length
+    ? `\n\n… 共 ${segments.value.length} 段（此处仅预览前 ${preview.length} 段）`
+    : ''
+
   if (format.value === 'srt') {
-    const body = DB.segments.slice(0, 4).map((seg, index) => {
-      return `${index + 1}\n${srtTime(seg.start)} --> ${srtTime(seg.end)}\n${textOf(seg)}`
-    }).join('\n\n')
-    return `${body}\n\n… 共 128 段（原型仅示例前 4 段）`
+    const body = preview
+      .map((seg, index) => `${index + 1}\n${srtTime(seg.start)} --> ${srtTime(seg.end)}\n${textOf(seg)}`)
+      .join('\n\n')
+    return `${body}${suffix}`
   }
+
   const header = [
     '[Script Info]',
-    'Title: 产品周会 · 12 月 14 日',
+    `Title: ${meeting.value ? meeting.value.title : '会议字幕'}`,
     'ScriptType: v4.00+',
     'PlayResX: 1920',
     'PlayResY: 1080',
@@ -95,11 +115,10 @@ const codeText = computed(() => {
     '[Events]',
     'Format: Layer, Start, End, Style, Name, Text'
   ].join('\n')
-  const lines = DB.segments.slice(0, 4).map((seg) => {
-    const p = DB.participants.find((item) => item.id === seg.pid)
-    return `Dialogue: 0,${assTime(seg.start)},${assTime(seg.end)},Default,${p.name},${textOf(seg)}`
-  }).join('\n')
-  return `${header}\n${lines}\n… 共 128 段（原型仅示例前 4 段）`
+  const lines = preview
+    .map((seg) => `Dialogue: 0,${assTime(seg.start)},${assTime(seg.end)},Default,${pName(seg.pid)},${textOf(seg)}`)
+    .join('\n')
+  return `${header}\n${lines}${suffix}`
 })
 
 const stageStyle = computed(() => ({
@@ -116,37 +135,70 @@ const stageAlign = computed(() => {
 
 const whoColor = computed(() => (color.value === '#0A84FF' ? '#FFFFFF' : '#0A84FF'))
 
+const sampleSeg = computed(() => segments.value[0] || null)
+
 const summary = computed(() => {
   const rangeLabel = rangeChips.find((item) => item.value === range.value).label
-  const count = range.value === 'one' ? 1 : range.value === 'per' ? 10 : DB.meeting.segmentCount
-  const sizeText = format.value === 'png' ? '约 1.2 MB' : format.value === 'ass' ? '约 52 KB' : '约 38 KB'
+  const count =
+    range.value === 'one'
+      ? 1
+      : range.value === 'per'
+        ? participants.value.length
+        : segments.value.length
+  const sizeText = format.value === 'png' ? 'PNG 尚未实现' : '按服务端生成结果为准'
   return `${rangeLabel} · ${count} 段 · ${sizeText}`
 })
 
-async function doExport() {
-  if (exporting.value) return
-  exporting.value = true
-  const fileName = `产品周会_1214.${format.value}`
-  const res = await API.createExport({ type: format.value, fileName, range: range.value })
+function stampNow() {
   const now = new Date()
-  const stamp = `${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
-  history.value.unshift({
-    id: res.data.exportId,
-    name: fileName,
-    type: formatName[format.value],
-    size: format.value === 'png' ? '1.2 MB' : format.value === 'ass' ? '52 KB' : '38 KB',
-    at: stamp,
-    status: 'done'
-  })
-  exporting.value = false
-  showToast({
-    message: `${formatName[format.value]} 已生成，可在历史记录下载`,
-    tone: 'success'
-  })
+  return `${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
 }
 
-function download(item) {
-  showToast({ message: `已开始下载 ${item.name}`, tone: 'info' })
+function saveContent(text, fileName) {
+  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = fileName
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  URL.revokeObjectURL(url)
+}
+
+async function doExport() {
+  if (exporting.value || !meetingId.value) return
+  exporting.value = true
+  try {
+    const data = await API.createExport(meetingId.value, {
+      type: format.value,
+      range: range.value,
+      content: content.value,
+      showWho: showWho.value
+    })
+    history.value.unshift({
+      id: data.exportId,
+      name: data.fileName,
+      type: formatName[format.value],
+      size: data.size,
+      at: stampNow(),
+      status: 'done'
+    })
+    saveContent(data.content, data.fileName)
+    showToast({ message: `${formatName[format.value]} 已生成并开始下载`, tone: 'success' })
+  } catch (e) {
+    showToast({ message: e.message, tone: 'error' })
+  } finally {
+    exporting.value = false
+  }
+}
+
+async function download(item) {
+  try {
+    await API.downloadExport(item)
+  } catch (e) {
+    showToast({ message: e.message, tone: 'error' })
+  }
 }
 
 function historyIcon(type) {
@@ -154,22 +206,58 @@ function historyIcon(type) {
   if (type === 'ASS') return 'captions'
   return 'file-text'
 }
+
+async function load() {
+  loading.value = true
+  error.value = ''
+  try {
+    meetingId.value = await resolveMeetingId(route.query.id)
+    const [timeline, exports] = await Promise.all([
+      API.fetchTimeline(meetingId.value),
+      API.listExports(meetingId.value)
+    ])
+    meeting.value = timeline.meeting
+    participants.value = timeline.participants || []
+    segments.value = timeline.segments || []
+    history.value = exports || []
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(load)
 </script>
 
 <template>
   <PageHeader
     eyebrow="STEP 04 · 输出"
     title="导出"
-    sub="产品周会 · 12 月 14 日 · 128 段字幕，其中 122 段已定稿。未定稿段落将使用自动校正结果。"
+    :sub="meeting
+      ? `${meeting.title} · ${segments.length} 段字幕，其中 ${finalized} 段已定稿。未定稿段落将使用自动校正结果。`
+      : '根据定稿结果生成字幕文件。'"
   >
     <template #actions>
-      <FpButton variant="ghost" @click="router.push('/timeline')">
+      <FpButton variant="ghost" @click="router.push({ path: '/timeline', query: { id: meetingId } })">
         <Icon name="skip-back" :size="16" />返回时间轴
       </FpButton>
     </template>
   </PageHeader>
 
-  <div class="export-grid">
+  <div v-if="loading" class="state-panel">
+    <span class="spinner" />
+    <span>正在加载字幕与导出记录…</span>
+  </div>
+
+  <div v-else-if="error" class="state-panel error">
+    <Icon name="alert-triangle" :size="20" />
+    <strong>导出数据加载失败</strong>
+    <span>{{ error }}</span>
+    <FpButton size="sm" variant="glass" @click="load">重试</FpButton>
+  </div>
+
+  <div v-else class="export-grid">
     <FpCard class="glass-card reveal" :bordered="false" shadow="never">
       <div class="card-head">
         <div>
@@ -226,19 +314,25 @@ function historyIcon(type) {
       <div class="card-head">
         <div>
           <h2>{{ previewTitle }}</h2>
-          <p>{{ format === 'png' ? '1920 × 1080 · 字幕画面' : '00:00:12,000 → 00:00:27,000' }}</p>
+          <p>
+            {{ format === 'png'
+              ? '1920 × 1080 · 字幕画面'
+              : (sampleSeg ? `${srtTime(sampleSeg.start)} → ${srtTime(sampleSeg.end)}` : '暂无可导出的片段') }}
+          </p>
         </div>
         <span class="badge neutral mono">{{ format === 'png' ? 'PNG · 2x' : 'UTF-8 · LF' }}</span>
       </div>
 
-      <pre v-if="format !== 'png'" class="preview-code">{{ codeText }}</pre>
+      <pre v-if="format !== 'png'" class="preview-code">{{ codeText || '暂无字幕片段' }}</pre>
 
       <div v-else>
         <div class="preview-stage" :style="{ alignItems: stageAlign }">
           <span class="frame-info mono">1920 × 1080 · PNG</span>
           <div class="sub-line" :style="stageStyle">
-            <span v-if="showWho" class="who" :style="{ color: whoColor }">林岸</span>
-            对，时间轴一定要能看出来是谁在说，不能只有一条灰线。
+            <span v-if="showWho" class="who" :style="{ color: whoColor }">
+              {{ sampleSeg ? pName(sampleSeg.pid) : '发言者' }}
+            </span>
+            {{ sampleSeg ? textOf(sampleSeg) : '暂无字幕内容' }}
           </div>
         </div>
         <p class="card-body-note" style="margin-top: 12px">
@@ -320,7 +414,7 @@ function historyIcon(type) {
           <Icon name="download" :size="16" />{{ exporting ? '正在生成…' : '开始导出' }}
         </FpButton>
         <p class="card-body-note" style="margin: 12px 0 0">
-          生成后可在下方历史记录里下载，链接 24 小时有效。
+          文件由服务端按当前定稿状态生成，完成后立即下载，历史记录保留 7 天。
         </p>
       </FpCard>
 
@@ -342,6 +436,7 @@ function historyIcon(type) {
               <Icon name="download" :size="13" />
             </FpButton>
           </div>
+          <FpEmpty v-if="!history.length" description="还没有导出记录" :image-size="56" />
         </div>
       </FpCard>
     </div>

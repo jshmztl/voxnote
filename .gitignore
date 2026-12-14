@@ -4,6 +4,13 @@ node_modules/
 # 构建产物（vendor 下的本地库产物需要提交，不做忽略）
 /voxnote-vue/dist/
 
+# 接口服务的运行时数据（首次启动由 seed.js 生成）
+/server/data.json
+
+# 本地环境变量（接口基址等）
+.env.local
+.env.*.local
+
 # 日志与系统文件
 *.log
 .DS_Store
