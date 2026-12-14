@@ -175,7 +175,7 @@ export const DB = {
     {
       id: 'm_20261212_1600', title: '客户访谈 · 12 月 12 日', status: 'processing', role: 'member',
       day: '12', month: '12月', startedAt: '12-12 16:00', durationSec: 2210,
-      participants: 4, segments: 0, progress: 70, doneTracks: 7, totalTracks: 10,
+      participants: 4, segments: 0, progress: 50, doneTracks: 2, totalTracks: 4,
       members: ['周予', '苏芮', '顾南', '罗嘉']
     },
     {

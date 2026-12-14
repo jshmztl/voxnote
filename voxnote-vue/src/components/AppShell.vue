@@ -17,9 +17,17 @@ const statusText = computed(() => {
   if (route.name === 'room') return '会议进行中'
   if (route.name === 'timeline') return '会议已结束'
   if (route.name === 'device') return '会前准备'
+  if (route.name === 'meeting-detail') return '会议详情'
   return '未在会议中'
 })
 const isLive = computed(() => route.name === 'room')
+
+function isActive(item) {
+  if (item.name === 'meetings') {
+    return route.name === 'meetings' || route.name === 'meeting-detail'
+  }
+  return route.name === item.name
+}
 </script>
 
 <template>
@@ -39,7 +47,7 @@ const isLive = computed(() => route.name === 'room')
         :key="item.name"
         :to="item.path"
         class="nav-item"
-        :class="{ active: route.name === item.name }"
+        :class="{ active: isActive(item) }"
       >
         <i class="nav-num">{{ item.num }}</i>
         <span class="ico-slot"><Icon :name="item.icon" :size="18" /></span>
