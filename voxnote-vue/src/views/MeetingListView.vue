@@ -5,6 +5,7 @@ import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { DB } from '../data/mock'
 import { API } from '../data/api'
+import { statusMeta, fmtDuration } from '../utils/meeting'
 
 const router = useRouter()
 
@@ -25,14 +26,6 @@ const tabs = [
   { label: '我参与', value: 'member' }
 ]
 
-const STATUS = {
-  live: { label: '进行中', type: 'danger' },
-  scheduled: { label: '待开始', type: null },
-  processing: { label: '处理中', type: 'warning' },
-  ready: { label: '已完成', type: 'success' },
-  expired: { label: '已过期', type: null }
-}
-
 const AVATAR_COLORS = ['#007AFF', '#00C7BE', '#FF9500', '#FF375F', '#5856D6', '#34C759']
 
 const filtered = computed(() =>
@@ -46,19 +39,6 @@ const filtered = computed(() =>
 )
 
 const liveMeeting = computed(() => meetings.value.find((item) => item.status === 'live'))
-
-function statusMeta(status) {
-  return STATUS[status] || STATUS.ready
-}
-
-function fmtDuration(seconds) {
-  const total = Math.max(0, Math.round(seconds || 0))
-  const h = Math.floor(total / 3600)
-  const m = Math.floor((total % 3600) / 60)
-  const s = total % 60
-  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-}
 
 function memberColor(name, index) {
   const participant = DB.participants.find((item) => item.name === name)
@@ -188,7 +168,7 @@ onBeforeUnmount(() => {
 
         <div class="meeting-main">
           <div class="meeting-title">
-            <h3>{{ meeting.title }}</h3>
+            <RouterLink :to="`/meetings/${meeting.id}`" class="meeting-link">{{ meeting.title }}</RouterLink>
             <FpTag :type="statusMeta(meeting.status).type || undefined" size="sm">
               <span v-if="meeting.status === 'live'" class="live-dot" />{{ statusMeta(meeting.status).label }}
             </FpTag>
