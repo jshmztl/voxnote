@@ -1,0 +1,76 @@
+<script setup>
+import { computed } from 'vue'
+import { useRoute } from 'vue-router'
+import { themeItems, themeModel } from '../composables/useAppTheme'
+
+const route = useRoute()
+
+const navItems = [
+  { name: 'meetings', num: '01', label: '会议', icon: 'list', path: '/' },
+  { name: 'device', num: '02', label: '设备检测', icon: 'mic', path: '/device' },
+  { name: 'room', num: '03', label: '会议室', icon: 'users', path: '/room' },
+  { name: 'timeline', num: '04', label: '时间轴校对', icon: 'audio-lines', path: '/timeline' },
+  { name: 'export', num: '05', label: '导出', icon: 'download', path: '/export' }
+]
+
+const statusText = computed(() => {
+  if (route.name === 'room') return '会议进行中'
+  if (route.name === 'timeline') return '会议已结束'
+  if (route.name === 'device') return '会前准备'
+  return '未在会议中'
+})
+const isLive = computed(() => route.name === 'room')
+</script>
+
+<template>
+  <aside class="nav">
+    <div class="brand">
+      <div class="brand-mark"><Icon name="audio-lines" :size="20" /></div>
+      <div class="brand-text">
+        <strong>声笺</strong>
+        <span>VOXNOTE · 语音会议室</span>
+      </div>
+    </div>
+
+    <div class="nav-label">流程</div>
+    <nav class="nav-list">
+      <RouterLink
+        v-for="item in navItems"
+        :key="item.name"
+        :to="item.path"
+        class="nav-item"
+        :class="{ active: route.name === item.name }"
+      >
+        <i class="nav-num">{{ item.num }}</i>
+        <span class="ico-slot"><Icon :name="item.icon" :size="18" /></span>
+        <span>{{ item.label }}</span>
+      </RouterLink>
+    </nav>
+
+    <div class="nav-foot">
+      <RouterLink
+        to="/settings"
+        class="nav-util"
+        :class="{ active: route.name === 'settings' }"
+      >
+        <span class="ico-slot"><Icon name="settings" :size="16" /></span>
+        <span>设置</span>
+      </RouterLink>
+      <FpSegmented v-model="themeModel" :items="themeItems" size="sm" block />
+      <div class="nav-status" :class="{ live: isLive }">
+        <span class="dot" />{{ statusText }}
+      </div>
+      <div class="nav-user">
+        <div class="avatar sm" style="--c: #007AFF">林</div>
+        <div class="nav-user-meta">
+          <strong>林岸</strong>
+          <span>主持人</span>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <RouterView />
+  </main>
+</template>

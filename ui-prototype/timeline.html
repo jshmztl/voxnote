@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>时间轴校对 · 声笺 VOXNOTE</title>
+<script>
+(function () {
+  try {
+    var p = localStorage.getItem('fp-theme') || 'auto';
+    var dark = p === 'dark' || (p === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  } catch (e) {
+    document.documentElement.setAttribute('data-theme', 'light');
+  }
+})();
+</script>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body data-page="timeline">
+<aside class="nav">
+  <div class="brand">
+    <div class="brand-mark"><span class="ico-slot" data-icon="audio-lines" data-size="20"></span></div>
+    <div class="brand-text"><strong>声笺</strong><span>VOXNOTE · 语音会议室</span></div>
+  </div>
+  <div class="nav-label">流程</div>
+  <nav class="nav-list">
+    <a class="nav-item" data-nav="device" href="index.html"><i class="nav-num">01</i><span class="ico-slot" data-icon="mic"></span><span>设备检测</span></a>
+    <a class="nav-item" data-nav="room" href="room.html"><i class="nav-num">02</i><span class="ico-slot" data-icon="users"></span><span>会议室</span></a>
+    <a class="nav-item" data-nav="timeline" href="timeline.html"><i class="nav-num">03</i><span class="ico-slot" data-icon="audio-lines"></span><span>时间轴校对</span></a>
+    <a class="nav-item" data-nav="export" href="export.html"><i class="nav-num">04</i><span class="ico-slot" data-icon="download"></span><span>导出</span></a>
+  </nav>
+  <div class="nav-foot">
+    <div class="theme-seg" role="group" aria-label="主题">
+      <button class="theme-opt" type="button" data-theme-pref="auto">自动</button>
+      <button class="theme-opt" type="button" data-theme-pref="light">浅色</button>
+      <button class="theme-opt" type="button" data-theme-pref="dark">深色</button>
+    </div>
+    <div class="nav-status" id="navStatus"><span class="dot"></span><span class="nav-status-text">未在会议中</span></div>
+    <div class="nav-user">
+      <div class="avatar sm" style="--c:#007AFF">林</div>
+      <div class="nav-user-meta"><strong>林岸</strong><span>主持人</span></div>
+    </div>
+  </div>
+</aside>
+
+<main class="main">
+  <header class="page-head">
+    <div>
+      <div class="eyebrow">STEP 03 · 会后处理</div>
+      <h1>时间轴校对</h1>
+      <p class="page-sub">产品周会 · 12 月 14 日 · 后处理完成于 10:04。逐人音轨已对齐，实时与会后两套结果并列保留。</p>
+    </div>
+    <div class="page-actions">
+      <button class="btn ghost" id="rerunBtn"><span class="ico-slot" data-icon="refresh-cw"></span>重跑识别</button>
+      <a class="btn primary" href="export.html">导出<span class="ico-slot" data-icon="chevron-right"></span></a>
+    </div>
+  </header>
+
+  <div class="stat-strip reveal">
+    <div class="stat"><span>会议时长</span><strong>42:18</strong></div>
+    <div class="stat"><span>参会者</span><strong>10<em>人 · 10 路音轨</em></strong></div>
+    <div class="stat"><span>字幕段</span><strong>128<em>段</em></strong></div>
+    <div class="stat hot"><span>待确认</span><strong id="pendingStat">6<em>段</em></strong></div>
+  </div>
+
+  <div class="tl-toolbar reveal">
+    <div class="chips" id="speakerChips" style="display:flex;gap:6px;flex-wrap:wrap"></div>
+    <div class="spacer"></div>
+    <div class="search-wrap">
+      <span class="ico-slot" data-icon="search" data-size="15"></span>
+      <input class="input" id="searchInput" placeholder="搜索字幕内容" />
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--text-3)">
+      只看低置信度
+      <button class="switch" type="button" role="switch" aria-checked="false" id="lowSwitch"></button>
+    </div>
+    <button class="btn sm" id="playBtn"><span class="ico-slot" data-icon="play" data-size="14"></span><span id="playLabel">试听</span></button>
+    <span class="mono" id="playClock" style="font-size:11.5px;color:var(--text-3);width:46px">00:00</span>
+  </div>
+
+  <div class="tl-wrap">
+    <section class="tl reveal" aria-label="会议时间轴">
+      <div class="tl-labels">
+        <div class="tl-corner">参会者 / 时间</div>
+        <div id="laneLabels"></div>
+      </div>
+      <div class="tl-scroll" id="tlScroll">
+        <div class="tl-canvas" id="tlCanvas" style="width:1720px">
+          <div class="ruler" id="ruler"></div>
+          <div id="lanes"></div>
+          <div class="playhead" id="playhead" style="left:0"></div>
+        </div>
+      </div>
+    </section>
+
+    <aside class="card editor reveal" id="editor">
+      <div class="editor-head">
+        <div class="editor-who" id="editorWho">
+          <div class="avatar sm" style="--c:#007AFF">林</div>
+          <div><strong>未选择片段</strong><span>从左侧时间轴点选一段</span></div>
+        </div>
+        <span class="badge neutral" id="editorConf">—</span>
+      </div>
+      <div class="editor-body" id="editorBody">
+        <div class="editor-empty">
+          点击时间轴上的任意片段开始校对<br />
+          绿色圆点表示已经人工定稿
+        </div>
+      </div>
+      <div class="editor-foot" id="editorFoot" style="display:none">
+        <button class="btn sm ghost" id="prevBtn"><span class="ico-slot" data-icon="skip-back" data-size="14"></span>上一段</button>
+        <button class="btn sm primary" id="confirmBtn"><span class="ico-slot" data-icon="check" data-size="14"></span>定稿</button>
+        <button class="btn sm ghost" id="nextBtn"><span class="ico-slot" data-icon="skip-forward" data-size="14"></span>下一段</button>
+      </div>
+    </aside>
+  </div>
+
+  <p class="card-body-note" style="margin-top:14px">
+    原型仅渲染 17 段示例片段；真实会议为 128 段，缺口会以虚线标记并可追溯到重连或设备变更事件。
+  </p>
+</main>
+
+<script src="mock.js"></script>
+<script src="api.js"></script>
+<script src="app.js"></script>
+<script>
+(function () {
+  document.querySelector('#navStatus .nav-status-text').textContent = '会议已结束';
+
+  var DUR = DB.meeting.durationSec;
+  var W = 1720;
+  var scale = W / DUR;
+
+  var S = {
+    sel: null,
+    source: 'post',
+    speaker: 'all',
+    lowOnly: false,
+    q: '',
+    playing: false,
+    playT: 0
+  };
+
+  var pById = function (id) {
+    return DB.participants.find(function (p) { return p.id === id; });
+  };
+  var segsOf = function (pid) {
+    return DB.segments.filter(function (s) { return s.pid === pid; });
+  };
+
+  /* ---------- 标尺 ---------- */
+  var ruler = document.getElementById('ruler');
+  for (var t = 0; t <= DUR; t += 300) {
+    var tick = document.createElement('div');
+    tick.className = 'tick';
+    tick.style.left = (t * scale) + 'px';
+    if (t < DUR) {
+      var lb = document.createElement('span');
+      lb.textContent = fmtTime(t);
+      tick.appendChild(lb);
+    }
+    ruler.appendChild(tick);
+  }
+
+  /* ---------- 轨道 ---------- */
+  var laneLabels = document.getElementById('laneLabels');
+  var lanesEl = document.getElementById('lanes');
+  var laneRefs = {};
+
+  DB.participants.forEach(function (p) {
+    var label = document.createElement('div');
+    label.className = 'lane-label';
+    label.dataset.pid = p.id;
+    label.innerHTML =
+      '<div class="avatar" style="--c:' + p.c + '">' + p.name.charAt(0) + '</div>' +
+      '<div class="lane-name"><strong>' + p.name + '</strong><span>' + p.role + '</span></div>';
+    laneLabels.appendChild(label);
+
+    var lane = document.createElement('div');
+    lane.className = 'lane';
+    lane.dataset.pid = p.id;
+
+    segsOf(p.id).forEach(function (s) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'seg' + (s.conf < 0.82 ? ' low' : '') + (s.final ? ' done' : '');
+      btn.dataset.id = s.id;
+      btn.style.setProperty('--c', p.c);
+      btn.style.left = (s.start * scale) + 'px';
+      btn.style.width = Math.max(22, (s.end - s.start) * scale) + 'px';
+      btn.title = fmtTime(s.start) + ' · ' + s.post;
+      btn.textContent = s.post;
+      btn.addEventListener('click', function () { selectSeg(s.id); });
+      lane.appendChild(btn);
+    });
+
+    lanesEl.appendChild(lane);
+    laneRefs[p.id] = { lane: lane, label: label };
+  });
+
+  /* ---------- 说话人筛选 ---------- */
+  var chipsEl = document.getElementById('speakerChips');
+  var allChip = document.createElement('button');
+  allChip.className = 'chip active';
+  allChip.type = 'button';
+  allChip.textContent = '全部';
+  allChip.addEventListener('click', function () { setSpeaker('all'); });
+  chipsEl.appendChild(allChip);
+
+  DB.participants.forEach(function (p) {
+    var chip = document.createElement('button');
+    chip.className = 'chip';
+    chip.type = 'button';
+    chip.dataset.pid = p.id;
+    chip.innerHTML = '<span class="swatch" style="background:' + p.c + '"></span>' + p.name;
+    chip.addEventListener('click', function () { setSpeaker(p.id); });
+    chipsEl.appendChild(chip);
+  });
+
+  function setSpeaker(pid) {
+    S.speaker = pid;
+    document.querySelectorAll('#speakerChips .chip').forEach(function (c) {
+      var on = pid === 'all' ? c === allChip : c.dataset.pid === pid;
+      c.classList.toggle('active', on);
+    });
+    applyFilters();
+  }
+
+  /* ---------- 过滤 ---------- */
+  function applyFilters() {
+    DB.segments.forEach(function (s) {
+      var btn = document.querySelector('.seg[data-id="' + s.id + '"]');
+      if (!btn) return;
+      var okSpeaker = S.speaker === 'all' || s.pid === S.speaker;
+      var q = S.q.trim();
+      var okText = !q || (s.post + s.realtime + (s.final || '')).indexOf(q) > -1;
+      var okLow = !S.lowOnly || s.conf < 0.85;
+      btn.style.display = okSpeaker && okText && okLow ? '' : 'none';
+    });
+    DB.participants.forEach(function (p) {
+      var r = laneRefs[p.id];
+      var dim = S.speaker !== 'all' && S.speaker !== p.id;
+      r.lane.style.opacity = dim ? '.28' : '1';
+      r.label.style.opacity = dim ? '.35' : '1';
+    });
+  }
+
+  document.getElementById('searchInput').addEventListener('input', function (e) {
+    S.q = e.target.value;
+    applyFilters();
+  });
+
+  document.getElementById('lowSwitch').addEventListener('click', function () {
+    S.lowOnly = this.classList.contains('on');
+    applyFilters();
+  });
+
+  /* ---------- 选择与编辑 ---------- */
+  var editorWho = document.getElementById('editorWho');
+  var editorConf = document.getElementById('editorConf');
+  var editorBody = document.getElementById('editorBody');
+  var editorFoot = document.getElementById('editorFoot');
+  var currentId = null;
+
+  function findSeg(id) {
+    return DB.segments.find(function (s) { return s.id === id; });
+  }
+
+  function selectSeg(id) {
+    currentId = id;
+    S.sel = findSeg(id);
+    document.querySelectorAll('.seg').forEach(function (b) {
+      b.classList.toggle('sel', b.dataset.id === id);
+    });
+    movePlayhead(S.sel.start);
+    renderEditor();
+  }
+
+  function renderEditor() {
+    var s = S.sel;
+    if (!s) return;
+    var p = pById(s.pid);
+    editorWho.innerHTML =
+      '<div class="avatar sm" style="--c:' + p.c + '">' + p.name.charAt(0) + '</div>' +
+      '<div><strong>' + p.name + ' · ' + fmtTime(s.start) + ' – ' + fmtTime(s.end) + '</strong>' +
+      '<span>' + (s.final ? '已定稿 · 修订中' : '待确认') + ' · 置信度 ' + Math.round(s.conf * 100) + '%</span></div>';
+    editorConf.className = 'badge ' + (s.conf < 0.85 ? 'warn' : 'ok');
+    editorConf.textContent = s.conf < 0.85 ? '低置信度' : '高置信度';
+
+    editorBody.innerHTML =
+      '<div>' +
+        '<div class="field-row">' +
+          '<span class="label">识别原文</span>' +
+          '<div class="source-tabs">' +
+            '<button type="button" class="source-tab' + (S.source === 'post' ? ' active' : '') + '" data-source="post">会后识别</button>' +
+            '<button type="button" class="source-tab' + (S.source === 'realtime' ? ' active' : '') + '" data-source="realtime">实时识别</button>' +
+          '</div>' +
+        '</div>' +
+        '<textarea class="textarea" rows="3" readonly id="rawBox"></textarea>' +
+      '</div>' +
+      '<div>' +
+        '<div class="field-row"><span class="label">自动校正</span><span class="tiny">专有词表 v3 · 未被人工覆盖</span></div>' +
+        '<textarea class="textarea" rows="3" id="correctedBox"></textarea>' +
+      '</div>' +
+      '<div>' +
+        '<div class="field-row"><span class="label">人工定稿</span><span class="tiny">定稿后自动锁定</span></div>' +
+        '<textarea class="textarea" rows="3" id="finalBox" placeholder="确认无误可直接定稿，或在此改写"></textarea>' +
+      '</div>' +
+      '<div class="conf">' +
+        '<span>置信度</span>' +
+        '<div class="conf-bar"><i class="' + (s.conf < 0.85 ? 'warn' : '') + '" style="width:' + Math.round(s.conf * 100) + '%"></i></div>' +
+        '<span class="mono">' + Math.round(s.conf * 100) + '%</span>' +
+      '</div>' +
+      '<div class="time-tune">' +
+        '<span class="label" style="margin:0">时间</span>' +
+        '<input class="input" id="startBox" value="' + fmtTime(s.start) + '" aria-label="开始时间" />' +
+        '<span class="text-dim">—</span>' +
+        '<input class="input" id="endBox" value="' + fmtTime(s.end) + '" aria-label="结束时间" />' +
+        '<button class="btn sm ghost" type="button" id="applyTime">应用</button>' +
+      '</div>';
+
+    document.getElementById('rawBox').value = S.source === 'post' ? s.post : s.realtime;
+    document.getElementById('correctedBox').value = s.post;
+    document.getElementById('finalBox').value = s.final || s.post;
+
+    editorBody.querySelectorAll('.source-tab').forEach(function (tab) {
+      tab.addEventListener('click', function () {
+        S.source = tab.dataset.source;
+        renderEditor();
+      });
+    });
+
+    document.getElementById('applyTime').addEventListener('click', function () {
+      var a = parseTime(document.getElementById('startBox').value);
+      var b = parseTime(document.getElementById('endBox').value);
+      if (a === null || b === null || b <= a) {
+        toast('时间格式应为 mm:ss，且结束晚于开始', 'warn');
+        return;
+      }
+      s.start = a;
+      s.end = b;
+      var btn = document.querySelector('.seg[data-id="' + s.id + '"]');
+      if (btn) {
+        btn.style.left = (a * scale) + 'px';
+        btn.style.width = Math.max(22, (b - a) * scale) + 'px';
+      }
+      renderEditor();
+      toast('时间已更新，字幕对齐已复核');
+    });
+
+    editorFoot.style.display = 'flex';
+    paintIcons(editorBody);
+    paintIcons(editorFoot);
+    paintIcons(editorWho);
+  }
+
+  function parseTime(str) {
+    var m = String(str).trim().match(/^(\d{1,2}):(\d{2})$/);
+    if (!m) return null;
+    return Number(m[1]) * 60 + Number(m[2]);
+  }
+
+  /* ---------- 定稿 / 前后切换 ---------- */
+  document.getElementById('confirmBtn').addEventListener('click', async function () {
+    if (!S.sel) return;
+    var text = document.getElementById('finalBox').value.trim();
+    if (!text) {
+      toast('定稿内容不能为空，可直接使用自动校正结果', 'warn');
+      document.getElementById('finalBox').focus();
+      return;
+    }
+    var btn = this;
+    btn.disabled = true;
+    await API.saveSegment({ id: S.sel.id, finalText: text, revision: S.sel.revision || 1 });
+    S.sel.final = text;
+    S.sel.revision = (S.sel.revision || 1) + 1;
+    document.querySelector('.seg[data-id="' + S.sel.id + '"]').classList.add('done');
+    updatePending();
+    btn.disabled = false;
+    toast('已定稿并锁定第 ' + (DB.segments.indexOf(S.sel) + 1) + ' 段');
+    goNext();
+  });
+
+  function goNext() {
+    var idx = DB.segments.indexOf(S.sel);
+    var next = DB.segments[idx + 1];
+    if (next) selectSeg(next.id);
+    else toast('已经是最后一段');
+  }
+  function goPrev() {
+    var idx = DB.segments.indexOf(S.sel);
+    var prev = DB.segments[idx - 1];
+    if (prev) selectSeg(prev.id);
+    else toast('已经是第一段');
+  }
+  document.getElementById('nextBtn').addEventListener('click', function () { if (S.sel) goNext(); });
+  document.getElementById('prevBtn').addEventListener('click', function () { if (S.sel) goPrev(); });
+
+  function updatePending() {
+    var n = DB.segments.filter(function (s) { return s.conf < 0.85 && !s.final; }).length;
+    document.getElementById('pendingStat').innerHTML = n + '<em>段</em>';
+  }
+
+  /* ---------- 播放头 ---------- */
+  var playhead = document.getElementById('playhead');
+  function movePlayhead(t) {
+    S.playT = Math.max(0, Math.min(DUR, t));
+    playhead.style.left = (S.playT * scale) + 'px';
+    document.getElementById('playClock').textContent = fmtTime(S.playT);
+  }
+
+  var playBtn = document.getElementById('playBtn');
+  playBtn.addEventListener('click', function () {
+    S.playing = !S.playing;
+    var slot = playBtn.querySelector('[data-icon]');
+    slot.dataset.icon = S.playing ? 'pause' : 'play';
+    slot.dataset.painted = '0';
+    paintIcons(playBtn);
+    document.getElementById('playLabel').textContent = S.playing ? '暂停' : '试听';
+    if (S.playing) {
+      if (S.sel) movePlayhead(S.sel.start);
+      tickPlay();
+    }
+  });
+
+  function tickPlay() {
+    if (!S.playing) return;
+    movePlayhead(S.playT + 0.5);
+    if (S.playT >= DUR) {
+      S.playing = false;
+      return;
+    }
+    setTimeout(tickPlay, 500);
+  }
+
+  /* ---------- 重跑识别 ---------- */
+  document.getElementById('rerunBtn').addEventListener('click', async function () {
+    var btn = this;
+    btn.disabled = true;
+    var old = btn.innerHTML;
+    btn.innerHTML = '<span class="ico-slot">' + iconSvg('refresh-cw', 16) + '</span>已加入队列';
+    var res = await API.rerunAsr();
+    toast('重识别任务已排队：' + res.data.queued + ' 路音轨，完成后会通知');
+    setTimeout(function () {
+      btn.disabled = false;
+      btn.innerHTML = old;
+      paintIcons(btn);
+    }, 1200);
+  });
+
+  /* ---------- 初始化 ---------- */
+  applyFilters();
+  updatePending();
+  selectSeg('s4');
+})();
+</script>
+</body>
+</html>
