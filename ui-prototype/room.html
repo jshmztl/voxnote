@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>会议室 · 声笺 VOXNOTE</title>
+<script>
+(function () {
+  try {
+    var p = localStorage.getItem('fp-theme') || 'auto';
+    var dark = p === 'dark' || (p === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  } catch (e) {
+    document.documentElement.setAttribute('data-theme', 'light');
+  }
+})();
+</script>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body data-page="room">
+<aside class="nav">
+  <div class="brand">
+    <div class="brand-mark"><span class="ico-slot" data-icon="audio-lines" data-size="20"></span></div>
+    <div class="brand-text"><strong>声笺</strong><span>VOXNOTE · 语音会议室</span></div>
+  </div>
+  <div class="nav-label">流程</div>
+  <nav class="nav-list">
+    <a class="nav-item" data-nav="device" href="index.html"><i class="nav-num">01</i><span class="ico-slot" data-icon="mic"></span><span>设备检测</span></a>
+    <a class="nav-item" data-nav="room" href="room.html"><i class="nav-num">02</i><span class="ico-slot" data-icon="users"></span><span>会议室</span></a>
+    <a class="nav-item" data-nav="timeline" href="timeline.html"><i class="nav-num">03</i><span class="ico-slot" data-icon="audio-lines"></span><span>时间轴校对</span></a>
+    <a class="nav-item" data-nav="export" href="export.html"><i class="nav-num">04</i><span class="ico-slot" data-icon="download"></span><span>导出</span></a>
+  </nav>
+  <div class="nav-foot">
+    <div class="theme-seg" role="group" aria-label="主题">
+      <button class="theme-opt" type="button" data-theme-pref="auto">自动</button>
+      <button class="theme-opt" type="button" data-theme-pref="light">浅色</button>
+      <button class="theme-opt" type="button" data-theme-pref="dark">深色</button>
+    </div>
+    <div class="nav-status" id="navStatus"><span class="dot"></span><span class="nav-status-text">未在会议中</span></div>
+    <div class="nav-user">
+      <div class="avatar sm" style="--c:#007AFF">林</div>
+      <div class="nav-user-meta"><strong>林岸</strong><span>主持人</span></div>
+    </div>
+  </div>
+</aside>
+
+<main class="main">
+  <header class="page-head">
+    <div>
+      <div class="eyebrow">STEP 02 · 会议中</div>
+      <h1>产品周会 · 12 月 14 日</h1>
+      <div class="meta-line">
+        <span class="mono">房间 m_0912</span>
+        <span class="sep"></span>
+        <span class="mono" id="liveTime">42:18</span>
+        <span class="sep"></span>
+        <span>10 人 · 纯语音</span>
+        <span class="sep"></span>
+        <span>中文（普通话）</span>
+      </div>
+    </div>
+    <div class="page-actions">
+      <span class="badge live"><span class="dot"></span>录音中</span>
+      <button class="btn ghost" id="inviteBtn"><span class="ico-slot" data-icon="link"></span>邀请</button>
+      <button class="btn danger" id="leaveBtn"><span class="ico-slot" data-icon="phone-off"></span>离开</button>
+    </div>
+  </header>
+
+  <div class="room-grid">
+    <section class="tiles" id="tiles" aria-label="参会者"></section>
+
+    <aside class="card subs-panel reveal">
+      <div class="subs-head">
+        <div class="seg-tabs" data-tabs>
+          <button class="seg-tab active" type="button" data-tab="subs">实时字幕</button>
+          <button class="seg-tab" type="button" data-tab="members">参会者</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="text-dim" style="font-size:11px">字幕</span>
+          <button class="switch on" type="button" role="switch" aria-checked="true" aria-label="字幕开关" id="capSwitch"></button>
+        </div>
+      </div>
+
+      <div class="subs-list" id="subsList"></div>
+      <div class="subs-list" id="membersList" style="display:none"></div>
+
+      <div class="subs-foot">
+        <span class="ico-slot" data-icon="radio" data-size="13"></span>
+        实时结果仅用于会中提示，会后将用录音重新识别
+      </div>
+    </aside>
+  </div>
+
+  <div class="ctrlbar">
+    <button class="ctrl" id="selfMute" type="button">
+      <span class="ctrl-ico"><span class="ico-slot" data-icon="mic" data-size="20"></span></span>
+      <span>静音</span>
+    </button>
+    <button class="ctrl active" id="denoiseCtrl" type="button">
+      <span class="ctrl-ico"><span class="ico-slot" data-icon="headphones" data-size="20"></span></span>
+      <span>降噪</span>
+    </button>
+    <button class="ctrl" id="deviceCtrl" type="button">
+      <span class="ctrl-ico"><span class="ico-slot" data-icon="sliders" data-size="20"></span></span>
+      <span>设备</span>
+    </button>
+    <button class="ctrl rec on" id="recCtrl" type="button">
+      <span class="ctrl-ico"><span class="ico-slot" data-icon="radio" data-size="20"></span></span>
+      <span id="recLabel">录音中</span>
+    </button>
+    <button class="ctrl active" id="capCtrl" type="button">
+      <span class="ctrl-ico"><span class="ico-slot" data-icon="captions" data-size="20"></span></span>
+      <span>字幕</span>
+    </button>
+    <button class="ctrl" id="inviteCtrl2" type="button">
+      <span class="ctrl-ico"><span class="ico-slot" data-icon="link" data-size="20"></span></span>
+      <span>邀请</span>
+    </button>
+    <span class="ctrl-bar-sep"></span>
+    <div class="ctrl-status"><span class="rec-dot"></span><span id="recStatus">录音中 · 10 路音轨</span></div>
+    <button class="ctrl danger" id="leaveCtrl" type="button">
+      <span class="ctrl-ico"><span class="ico-slot" data-icon="phone-off" data-size="20"></span></span>
+      <span>离开</span>
+    </button>
+  </div>
+</main>
+
+<div class="modal-mask" id="inviteModal">
+  <div class="modal">
+    <h3>邀请参会者</h3>
+    <p>对方打开链接即可入会，无需注册。链接 24 小时内有效，仅限 10 人房间。</p>
+    <label class="label" for="inviteLink">邀请链接</label>
+    <input class="input mono" id="inviteLink" value="https://voxnote.app/j/m_0912?k=7f3a" readonly />
+    <div class="modal-actions" style="margin-top:18px">
+      <button class="btn ghost" data-close="inviteModal">关闭</button>
+      <button class="btn primary" id="copyLink">复制链接</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="leaveModal">
+  <div class="modal">
+    <h3>离开会议室？</h3>
+    <p>你离开后会议继续，录音与实时字幕不会中断。主持人离开会结束整场会议。</p>
+    <div class="modal-actions">
+      <button class="btn ghost" data-close="leaveModal">取消</button>
+      <a class="btn danger" href="index.html">确认离开</a>
+    </div>
+  </div>
+</div>
+
+<script src="mock.js"></script>
+<script src="api.js"></script>
+<script src="app.js"></script>
+<script>
+(function () {
+  var navStatus = document.getElementById('navStatus');
+  navStatus.classList.add('live');
+  navStatus.querySelector('.nav-status-text').textContent = '会议进行中';
+
+  var tilesEl = document.getElementById('tiles');
+  var refs = {};
+
+  /* ---- 席位 ---- */
+  DB.participants.forEach(function (p, idx) {
+    var el = document.createElement('article');
+    el.className = 'tile reveal' + (p.speaking ? ' speaking' : '') + (p.muted ? ' muted' : '') + (idx === 0 ? ' self' : '');
+    el.style.animationDelay = (idx * 0.035) + 's';
+    el.innerHTML =
+      '<div class="tile-top">' +
+        '<div class="avatar" style="--c:' + p.c + '">' + p.name.charAt(0) + '</div>' +
+        '<div class="tile-id"><strong>' + p.name + '</strong><span>' + p.role + '</span></div>' +
+      '</div>' +
+      '<div class="tile-bottom">' +
+        '<div class="tile-tags"></div>' +
+        '<div class="vol-bars">' + '<i></i>'.repeat(7) + '</div>' +
+      '</div>';
+    tilesEl.appendChild(el);
+    refs[p.id] = { el: el, p: p, tags: el.querySelector('.tile-tags'), bars: el.querySelectorAll('.vol-bars i') };
+    renderTags(p.id);
+  });
+
+  function renderTags(pid) {
+    var r = refs[pid];
+    r.tags.innerHTML = '';
+    if (r.p.speaking) {
+      var live = document.createElement('span');
+      live.className = 'tile-tag live';
+      live.textContent = '发言中';
+      r.tags.appendChild(live);
+    }
+    if (r.p.muted) {
+      var m = document.createElement('span');
+      m.className = 'tile-tag mute';
+      m.innerHTML = '<span class="ico-slot" data-size="11" data-icon="mic-off"></span>已静音';
+      r.tags.appendChild(m);
+    }
+    if (!r.p.speaking && !r.p.muted && r.p.tag) {
+      var t = document.createElement('span');
+      t.className = 'tile-tag';
+      t.textContent = r.p.tag;
+      r.tags.appendChild(t);
+    }
+    if (!r.tags.children.length) {
+      var idle = document.createElement('span');
+      idle.className = 'tile-tag';
+      idle.textContent = '在线';
+      r.tags.appendChild(idle);
+    }
+    paintIcons(r.tags);
+  }
+
+  /* ---- 说话人轮换 ---- */
+  setInterval(function () {
+    var alive = DB.participants.filter(function (p) { return !p.muted; });
+    DB.participants.forEach(function (p) { p.speaking = false; });
+    var next = alive[Math.floor(Math.random() * alive.length)];
+    if (next) next.speaking = true;
+    DB.participants.forEach(function (p) {
+      refs[p.id].el.classList.toggle('speaking', p.speaking);
+      renderTags(p.id);
+    });
+  }, 3200);
+
+  /* ---- 音量条 ---- */
+  setInterval(function () {
+    DB.participants.forEach(function (p) {
+      var bars = refs[p.id].bars;
+      bars.forEach(function (b, i) {
+        var on = p.speaking && Math.random() > (i / bars.length) * 0.75;
+        b.classList.toggle('on', on);
+        b.style.height = on ? (40 + Math.random() * 60) + '%' : '26%';
+      });
+    });
+  }, 160);
+
+  /* ---- 字幕流 ---- */
+  var subsList = document.getElementById('subsList');
+  var membersList = document.getElementById('membersList');
+
+  function pById(id) {
+    return DB.participants.find(function (p) { return p.id === id; });
+  }
+
+  function subNode(item, draft) {
+    var p = pById(item.pid);
+    var node = document.createElement('div');
+    node.className = 'sub-item';
+    node.innerHTML =
+      '<div class="avatar" style="--c:' + p.c + '">' + p.name.charAt(0) + '</div>' +
+      '<div>' +
+        '<div class="sub-meta"><strong>' + p.name + '</strong><time>' + fmtTime(item.t) + '</time></div>' +
+        '<div class="sub-text' + (draft ? ' draft' : '') + '"></div>' +
+      '</div>';
+    node.querySelector('.sub-text').textContent = item.text;
+    return node;
+  }
+
+  function renderFeed() {
+    subsList.innerHTML = '';
+    DB.subsFeed.forEach(function (s) { subsList.appendChild(subNode(s, s.draft)); });
+    subsList.scrollTop = subsList.scrollHeight;
+  }
+  renderFeed();
+
+  var pool = [
+    { pid: 'p6', text: '这周的访谈我们约了六个用户，重点问录音重听的习惯。' },
+    { pid: 'p7', text: '断线重连的场景我再补一个用例，模拟电梯里掉线。' },
+    { pid: 'p4', text: '字幕的字号我想再小一档，现在有点抢注意力。' },
+    { pid: 'p3', text: '会后处理的队列我加一个失败重试，最多三次。' }
+  ];
+  var poolIdx = 0;
+  setInterval(function () {
+    if (subsList.querySelector('.subs-empty')) return;
+    var raw = pool[poolIdx % pool.length];
+    poolIdx++;
+    var draft = { pid: raw.pid, t: 2538 + poolIdx * 6, text: raw.text, draft: true };
+    var node = subNode(draft, true);
+    subsList.appendChild(node);
+    subsList.scrollTop = subsList.scrollHeight;
+    setTimeout(function () {
+      node.querySelector('.sub-text').classList.remove('draft');
+    }, 2600);
+    if (subsList.children.length > 12) subsList.removeChild(subsList.firstChild);
+  }, 8000);
+
+  /* ---- 参会者列表 ---- */
+  DB.participants.forEach(function (p) {
+    var row = document.createElement('div');
+    row.className = 'member-row';
+    row.innerHTML =
+      '<div class="avatar sm" style="--c:' + p.c + '">' + p.name.charAt(0) + '</div>' +
+      '<div class="member-id"><strong>' + p.name + '</strong><span>' + p.role + '</span></div>' +
+      (p.muted
+        ? '<span class="ico-slot text-dim" data-icon="mic-off" data-size="15"></span>'
+        : '<span class="ico-slot" style="color:var(--color-accent)" data-icon="mic" data-size="15"></span>');
+    membersList.appendChild(row);
+  });
+  paintIcons(membersList);
+
+  /* ---- Tabs ---- */
+  document.querySelectorAll('.seg-tab').forEach(function (tab) {
+    tab.addEventListener('click', function () {
+      document.querySelectorAll('.seg-tab').forEach(function (t) { t.classList.remove('active'); });
+      tab.classList.add('active');
+      var isSubs = tab.dataset.tab === 'subs';
+      subsList.style.display = isSubs ? 'flex' : 'none';
+      membersList.style.display = isSubs ? 'none' : 'flex';
+    });
+  });
+
+  /* ---- 控制条 ---- */
+  document.getElementById('selfMute').addEventListener('click', function () {
+    var on = this.classList.toggle('active');
+    var me = DB.participants[0];
+    me.muted = on;
+    me.speaking = false;
+    refs.p1.el.classList.toggle('muted', on);
+    refs.p1.el.classList.remove('speaking');
+    this.querySelector('[data-icon]').dataset.icon = on ? 'mic-off' : 'mic';
+    this.querySelector('[data-icon]').dataset.painted = '0';
+    paintIcons(this);
+    this.lastElementChild.textContent = on ? '已静音' : '静音';
+    renderTags('p1');
+    toast(on ? '已静音，其他人听不到你' : '已取消静音');
+  });
+
+  document.getElementById('denoiseCtrl').addEventListener('click', function () {
+    var on = this.classList.toggle('active');
+    toast(on ? '增强降噪已开启' : '降噪已关闭', on ? 'ok' : 'warn');
+  });
+
+  document.getElementById('deviceCtrl').addEventListener('click', function () {
+    toast('会议中切换设备会记录一次音轨事件', 'warn');
+  });
+
+  var recOn = true;
+  var recCtrl = document.getElementById('recCtrl');
+  recCtrl.addEventListener('click', function () {
+    recOn = !recOn;
+    this.classList.toggle('on', recOn);
+    document.getElementById('recLabel').textContent = recOn ? '录音中' : '已停止';
+    document.getElementById('recStatus').textContent = recOn ? '录音中 · 10 路音轨' : '录音已停止 · 参会者仍可继续';
+    document.getElementById('recStatus').previousElementSibling.style.background = recOn ? 'var(--danger)' : 'var(--text-3)';
+    var liveBadge = document.querySelector('.page-actions .badge.live');
+    liveBadge.style.display = recOn ? 'inline-flex' : 'none';
+    toast(recOn ? '已恢复录音' : '录音已停止，本场结束后仍可对已有片段重识别', recOn ? 'ok' : 'warn');
+  });
+
+  var capOn = true;
+  var capCtrl = document.getElementById('capCtrl');
+  capCtrl.addEventListener('click', function () {
+    capOn = !capOn;
+    this.classList.toggle('active', capOn);
+    document.getElementById('capSwitch').classList.toggle('on', capOn);
+    subsList.style.display = capOn ? 'flex' : 'none';
+    if (!capOn) {
+      subsList.innerHTML = '<div class="subs-empty">字幕已关闭<br />实时识别仍在后台进行，会后可使用重识别结果</div>';
+    } else {
+      renderFeed();
+    }
+  });
+
+  document.getElementById('capSwitch').addEventListener('click', function () {
+    capCtrl.click();
+  });
+
+  /* ---- 邀请 / 离开 ---- */
+  document.getElementById('inviteBtn').addEventListener('click', function () { openModal('inviteModal'); });
+  document.getElementById('inviteCtrl2').addEventListener('click', function () { openModal('inviteModal'); });
+  document.getElementById('leaveBtn').addEventListener('click', function () { openModal('leaveModal'); });
+  document.getElementById('leaveCtrl').addEventListener('click', function () { openModal('leaveModal'); });
+
+  document.getElementById('copyLink').addEventListener('click', async function () {
+    var val = document.getElementById('inviteLink').value;
+    try {
+      await navigator.clipboard.writeText(val);
+      toast('邀请链接已复制');
+    } catch (e) {
+      var input = document.getElementById('inviteLink');
+      input.select();
+      document.execCommand('copy');
+      toast('邀请链接已复制');
+    }
+    closeModal('inviteModal');
+  });
+
+  /* ---- 计时 ---- */
+  var elapsed = DB.meeting.durationSec;
+  setInterval(function () {
+    elapsed++;
+    document.getElementById('liveTime').textContent = fmtTime(elapsed);
+  }, 1000);
+})();
+</script>
+</body>
+</html>

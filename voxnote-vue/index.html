@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>声笺 VOXNOTE · 语音会议室</title>
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('fluidpill-theme') || 'auto'
+        document.documentElement.dataset.theme = t === 'auto' ? '' : t
+      } catch (e) {
+        document.documentElement.dataset.theme = ''
+      }
+    })()
+  </script>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

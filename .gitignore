@@ -1,0 +1,18 @@
+# 依赖
+node_modules/
+
+# 构建产物（vendor 下的本地库产物需要提交，不做忽略）
+/voxnote-vue/dist/
+
+# 日志与系统文件
+*.log
+.DS_Store
+Thumbs.db
+
+# 编辑器
+.idea/
+.vscode/
+.trae/
+
+# 工具生成的分享包
+.trae-html-share-packages/

@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>设备检测 · 声笺 VOXNOTE</title>
+<script>
+(function () {
+  try {
+    var p = localStorage.getItem('fp-theme') || 'auto';
+    var dark = p === 'dark' || (p === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  } catch (e) {
+    document.documentElement.setAttribute('data-theme', 'light');
+  }
+})();
+</script>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body data-page="device">
+<aside class="nav">
+  <div class="brand">
+    <div class="brand-mark"><span class="ico-slot" data-icon="audio-lines" data-size="20"></span></div>
+    <div class="brand-text"><strong>声笺</strong><span>VOXNOTE · 语音会议室</span></div>
+  </div>
+  <div class="nav-label">流程</div>
+  <nav class="nav-list">
+    <a class="nav-item" data-nav="device" href="index.html"><i class="nav-num">01</i><span class="ico-slot" data-icon="mic"></span><span>设备检测</span></a>
+    <a class="nav-item" data-nav="room" href="room.html"><i class="nav-num">02</i><span class="ico-slot" data-icon="users"></span><span>会议室</span></a>
+    <a class="nav-item" data-nav="timeline" href="timeline.html"><i class="nav-num">03</i><span class="ico-slot" data-icon="audio-lines"></span><span>时间轴校对</span></a>
+    <a class="nav-item" data-nav="export" href="export.html"><i class="nav-num">04</i><span class="ico-slot" data-icon="download"></span><span>导出</span></a>
+  </nav>
+  <div class="nav-foot">
+    <div class="theme-seg" role="group" aria-label="主题">
+      <button class="theme-opt" type="button" data-theme-pref="auto">自动</button>
+      <button class="theme-opt" type="button" data-theme-pref="light">浅色</button>
+      <button class="theme-opt" type="button" data-theme-pref="dark">深色</button>
+    </div>
+    <div class="nav-status" id="navStatus"><span class="dot"></span><span class="nav-status-text">未在会议中</span></div>
+    <div class="nav-user">
+      <div class="avatar sm" style="--c:#007AFF">林</div>
+      <div class="nav-user-meta"><strong>林岸</strong><span>主持人</span></div>
+    </div>
+  </div>
+</aside>
+
+<main class="main">
+  <header class="page-head">
+    <div>
+      <div class="eyebrow">STEP 01 · 会前检查</div>
+      <h1>设备检测</h1>
+      <p class="page-sub">入会前确认麦克风、回声消除和网络状态。检测只在本机进行，不会上传任何音频。</p>
+    </div>
+    <div class="page-actions">
+      <button class="btn ghost" id="recheckBtn"><span class="ico-slot" data-icon="refresh-cw"></span>重新检测</button>
+      <a class="btn primary" href="room.html">进入会议室<span class="ico-slot" data-icon="chevron-right"></span></a>
+    </div>
+  </header>
+
+  <div class="device-grid">
+    <section class="card reveal">
+      <div class="card-head">
+        <div>
+          <h2>输入设备</h2>
+          <p>说话时电平条应有明显起伏</p>
+        </div>
+        <span class="badge ok"><span class="ico-slot" data-icon="check" data-size="13"></span>已授权</span>
+      </div>
+
+      <label class="label" for="micSelect">麦克风</label>
+      <div class="select-wrap">
+        <select id="micSelect" class="select">
+          <option value="mic-array">麦克风阵列 (Realtek(R) Audio) · 内置</option>
+          <option value="airpods">AirPods Pro · 蓝牙</option>
+          <option value="usb-conf">USB Conference Mic (Jabra 410) · USB</option>
+        </select>
+        <span class="ico-slot" data-icon="chevron-down"></span>
+      </div>
+
+      <div class="meter-row">
+        <div class="meter" id="levelMeter"></div>
+        <span class="meter-db mono" id="levelDb">-∞ dB</span>
+      </div>
+
+      <div class="toggle-row">
+        <div>
+          <div class="t-label">回声消除 AEC</div>
+          <div class="t-sub">外放时避免对方听到自己的回声</div>
+        </div>
+        <button class="switch on" type="button" role="switch" aria-checked="true" aria-label="回声消除"></button>
+      </div>
+      <div class="toggle-row">
+        <div>
+          <div class="t-label">自动增益 AGC</div>
+          <div class="t-sub">自动拉平远近场音量，建议保持开启</div>
+        </div>
+        <button class="switch on" type="button" role="switch" aria-checked="true" aria-label="自动增益"></button>
+      </div>
+      <div class="toggle-row">
+        <div>
+          <div class="t-label">基础降噪 ANS</div>
+          <div class="t-sub">抑制风扇、空调等稳态噪声</div>
+        </div>
+        <button class="switch on" type="button" role="switch" aria-checked="true" aria-label="基础降噪"></button>
+      </div>
+
+      <div class="divider"></div>
+      <p class="card-body-note">会议中切换设备会中断当前音轨约 1 秒，系统会在时间轴里记录一次「设备变更」事件，便于事后解释录音缺口。</p>
+    </section>
+
+    <section class="card reveal">
+      <div class="card-head">
+        <div>
+          <h2>实时波形</h2>
+          <p>请用正常音量说一句话</p>
+        </div>
+        <span class="badge neutral mono">48 kHz · 单声道</span>
+      </div>
+
+      <div class="wave" id="wave"></div>
+
+      <div class="checklist" id="checklist"></div>
+    </section>
+
+    <section class="card span-2 reveal">
+      <div class="card-head">
+        <div>
+          <h2>降噪档位</h2>
+          <p>同一时间只启用一套降噪，叠加会导致断字与发闷</p>
+        </div>
+        <span class="badge warn"><span class="ico-slot" data-icon="alert-triangle" data-size="13"></span>增强降噪约增加 20 ms 延迟</span>
+      </div>
+
+      <div class="denoise-options" id="denoiseOptions">
+        <button class="denoise-opt" type="button" data-mode="off">
+          <strong>关闭</strong>
+          <span>保持原始声音，适合录音棚或独立安静房间。</span>
+        </button>
+        <button class="denoise-opt on" type="button" data-mode="basic">
+          <strong>基础降噪</strong>
+          <span>SDK 内置，几乎无额外延迟，覆盖键盘、风扇、空调。</span>
+        </button>
+        <button class="denoise-opt" type="button" data-mode="ai">
+          <strong>增强降噪</strong>
+          <span>本地 AI 模型，抑制瞬态噪声更彻底，需要额外打包插件资源。</span>
+          <span class="tag badge neutral">rtc-ai-denoiser</span>
+        </button>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script src="mock.js"></script>
+<script src="api.js"></script>
+<script src="app.js"></script>
+<script>
+(function () {
+  /* ---- 电平与波形 ---- */
+  var meter = document.getElementById('levelMeter');
+  var wave = document.getElementById('wave');
+  var dbEl = document.getElementById('levelDb');
+  var M = 30, W = 64;
+  for (var i = 0; i < M; i++) meter.appendChild(document.createElement('i'));
+  for (var j = 0; j < W; j++) wave.appendChild(document.createElement('i'));
+
+  var meterBars = meter.querySelectorAll('i');
+  var waveBars = wave.querySelectorAll('i');
+  var phase = 0;
+  var muted = false;
+
+  function levelAt(t) {
+    var speech = Math.sin(t * 1.6) * 0.5 + 0.5;
+    var syll = Math.abs(Math.sin(t * 7.3)) * 0.55;
+    var noise = Math.random() * 0.12;
+    return Math.min(1, speech * 0.55 + syll * 0.4 + noise);
+  }
+
+  function tick() {
+    phase += 0.045;
+    var lv = muted ? 0.02 : levelAt(phase);
+    var count = Math.round(lv * M);
+    meterBars.forEach(function (b, idx) {
+      b.classList.toggle('on', idx < count);
+      b.classList.toggle('hot', idx < count && lv > 0.86 && idx > M * 0.7);
+    });
+    dbEl.textContent = lv < 0.04 ? '-∞ dB' : '-' + Math.round(60 - lv * 58) + ' dB';
+
+    waveBars.forEach(function (b, idx) {
+      var d = Math.abs(idx - W / 2) / (W / 2);
+      var env = 1 - d * d * 0.55;
+      var n = 0.35 + Math.random() * 0.65;
+      var h = Math.max(4, lv * 104 * env * n);
+      b.style.height = h.toFixed(1) + 'px';
+      b.style.opacity = String(0.35 + lv * env * 0.65);
+    });
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+
+  /* ---- 检测清单 ---- */
+  var list = document.getElementById('checklist');
+  DB.checks.forEach(function (c) {
+    var row = document.createElement('div');
+    row.className = 'check-item' + (c.ok ? '' : ' warn');
+    row.innerHTML =
+      '<span class="ico-slot" data-icon="' + c.icon + '" data-size="16"></span>' +
+      '<span>' + c.label + '</span>' +
+      '<span class="check-val">' + c.value + '</span>';
+    list.appendChild(row);
+  });
+  paintIcons(list);
+
+  /* ---- 重新检测 ---- */
+  var btn = document.getElementById('recheckBtn');
+  btn.addEventListener('click', async function () {
+    btn.disabled = true;
+    var old = btn.innerHTML;
+    btn.innerHTML = '<span class="ico-slot">' + iconSvg('refresh-cw', 16) + '</span>检测中…';
+    var res = await API.checkDevices();
+    var item = list.querySelectorAll('.check-item')[3];
+    item.querySelector('.check-val').textContent = res.data.latencyMs + ' ms · ' + res.data.packetLoss + '% 丢包';
+    btn.disabled = false;
+    btn.innerHTML = old;
+    paintIcons(btn);
+    toast('检测完成：回声消除与网络均正常');
+  });
+
+  /* ---- 设备切换 ---- */
+  document.getElementById('micSelect').addEventListener('change', function (e) {
+    var name = e.target.options[e.target.selectedIndex].text.split(' · ')[0];
+    toast('已切换到 ' + name, 'warn');
+  });
+
+  /* ---- 降噪档位 ---- */
+  var opts = document.querySelectorAll('.denoise-opt');
+  opts.forEach(function (o) {
+    o.addEventListener('click', function () {
+      opts.forEach(function (x) { x.classList.remove('on'); });
+      o.classList.add('on');
+      muted = o.dataset.mode === 'off';
+      wave.classList.toggle('paused', muted);
+      toast(o.dataset.mode === 'ai' ? '增强降噪已开启，首帧加载约需 1 秒' : '降噪档位：' + o.querySelector('strong').textContent);
+    });
+  });
+})();
+</script>
+</body>
+</html>

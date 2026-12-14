@@ -1,0 +1,18 @@
+{
+  "name": "fluidpill",
+  "version": "0.1.0",
+  "description": "Local build of FluidPill used by the Voxnote prototype",
+  "type": "module",
+  "main": "./dist/fluidpill.es.js",
+  "module": "./dist/fluidpill.es.js",
+  "exports": {
+    ".": "./dist/fluidpill.es.js",
+    "./style.css": "./dist/fluidpill.css"
+  },
+  "files": [
+    "dist"
+  ],
+  "peerDependencies": {
+    "vue": "^3.3.0"
+  }
+}
