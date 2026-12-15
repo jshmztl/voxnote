@@ -1380,3 +1380,30 @@ html[data-theme="dark"] .modal-mask { background: rgba(0, 0, 0, 0.55); }
   .home-hero { grid-template-columns: 1fr; }
   .prejoin-grid { grid-template-columns: 1fr; }
 }
+
+/* ---- 会议中：页面背景 + 操作台沉底 ---- */
+.main-room {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  padding-bottom: var(--s5);
+}
+/* 一层很淡的色晕，让会议页比列表页更像“房间” */
+.main-room::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(52% 42% at 6% -6%, var(--color-accent), transparent 58%),
+    radial-gradient(46% 36% at 98% -4%, var(--color-ai), transparent 60%),
+    radial-gradient(50% 42% at 52% 112%, var(--color-success), transparent 62%);
+  opacity: 0.14;
+}
+html[data-theme="dark"] .main-room::before { opacity: 0.22; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .main-room::before { opacity: 0.22; }
+}
+.main-room .room-grid { margin-bottom: var(--s3); }
+.main-room .ctrlbar { margin-top: auto; }

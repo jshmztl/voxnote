@@ -93,7 +93,7 @@ function isActive(item) {
     </div>
   </aside>
 
-  <main class="main">
+  <main class="main" :class="{ 'main-room': route.name === 'room' }">
     <RouterView />
   </main>
 </template>
