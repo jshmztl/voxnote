@@ -179,6 +179,7 @@ function createMeeting(db, body) {
   const id = `m_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${hh}${mm}${pad(now.getSeconds())}`
   const roomId = `m_${String(now.getTime()).slice(-6)}`
   const inviteCode = randomCode(6)
+  const host = typeof body.host === 'string' && body.host.trim() ? body.host.trim() : '我'
 
   const meeting = {
     id,
@@ -196,7 +197,7 @@ function createMeeting(db, body) {
     inviteCode,
     roomId,
     invite: `https://voxnote.app/j/${inviteCode}`,
-    members: ['林岸']
+    members: [host]
   }
 
   const seq = (db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM meetings').get()).seq
@@ -242,6 +243,46 @@ function createMeeting(db, body) {
 
 function bool(value) {
   return value ? 1 : 0
+}
+
+function updateMeeting(db, meetingId, patch) {
+  const columns = Object.keys(patch)
+  if (!columns.length) return findMeeting(db, meetingId)
+  const assignments = columns.map((column) => `${column} = ?`).join(', ')
+  const values = columns.map((column) => patch[column])
+  db.prepare(`UPDATE meetings SET ${assignments} WHERE id = ?`).run(...values, meetingId)
+  return findMeeting(db, meetingId)
+}
+
+function setCurrentMeeting(db, meetingId, durationSec) {
+  db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(
+    JSON.stringify({ id: meetingId, durationSec }),
+    'current_meeting'
+  )
+}
+
+function startMeeting(db, meeting) {
+  const now = new Date()
+  const updated = updateMeeting(db, meeting.id, {
+    status: 'live',
+    started_at: `今天 ${pad(now.getHours())}:${pad(now.getMinutes())}`,
+    duration_sec: 0,
+    participants: Math.max(1, meetingMembers(db, meeting.id).length)
+  })
+  setCurrentMeeting(db, meeting.id, 0)
+  return ok({ meeting: updated })
+}
+
+function endMeeting(db, meeting, body) {
+  const raw = Number(body.durationSec)
+  const durationSec = Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0
+  const updated = updateMeeting(db, meeting.id, {
+    status: 'ready',
+    duration_sec: durationSec,
+    participants: Math.max(1, meetingMembers(db, meeting.id).length)
+  })
+  setCurrentMeeting(db, '', durationSec)
+  return ok({ meeting: updated })
 }
 
 function saveSegment(db, id, body) {
@@ -376,6 +417,16 @@ function handleMeetings(db, method, rest, query) {
         assets: detail.assets,
         events: detail.events
       })
+    }
+
+    if (sub === 'start') {
+      if (method !== 'POST') return METHOD_NOT_ALLOWED()
+      return startMeeting(db, meeting)
+    }
+
+    if (sub === 'end') {
+      if (method !== 'POST') return METHOD_NOT_ALLOWED()
+      return endMeeting(db, meeting, query.body || {})
     }
 
     if (sub === 'timeline') {

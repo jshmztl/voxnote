@@ -1,11 +1,15 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
+import TRTC from 'trtc-sdk-v5'
 import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
 import { activeMeeting } from '../data/session'
+import { displayName, fetchRtcCredential } from '../data/auth'
+import { avatarColor } from '../utils/meeting'
 
+const route = useRoute()
 const router = useRouter()
 
 const meeting = ref(null)
@@ -13,7 +17,6 @@ const participants = ref([])
 const subs = ref([])
 const loading = ref(true)
 const error = ref('')
-const speakingId = ref('')
 const elapsed = ref(0)
 const tab = ref('subs')
 const captions = ref(true)
@@ -23,9 +26,14 @@ const inviteOpen = ref(false)
 const leaveOpen = ref(false)
 const inviteLink = ref('')
 const subListRef = ref(null)
-const volTick = ref(0)
+const volumes = ref({})
+const selfMuted = ref(false)
+const connectionState = ref('')
+const roomReady = ref(false)
 
 let subCursor = 0
+let trtc = null
+let localUserId = ''
 
 const tabItems = [
   { label: '实时字幕', value: 'subs' },
@@ -34,15 +42,28 @@ const tabItems = [
 
 const meta = computed(() => {
   if (!meeting.value) return []
-  return [
+  const items = [
     { text: `房间 ${meeting.value.roomId || meeting.value.id}`, mono: true },
     { text: fmtTime(elapsed.value), mono: true },
     { text: `${participants.value.length} 人 · 纯语音` },
     { text: meeting.value.languages || '中文（普通话）' }
   ]
+  if (connectionState.value) items.push({ text: connectionState.value })
+  return items
 })
 
-const selfMuted = computed(() => !!(participants.value[0] && participants.value[0].muted))
+const speakingId = computed(() => {
+  let top = ''
+  let max = 0
+  Object.keys(volumes.value).forEach((id) => {
+    const value = volumes.value[id] || 0
+    if (value > max) {
+      max = value
+      top = id
+    }
+  })
+  return max > 10 ? top : ''
+})
 
 function fmtTime(seconds) {
   const total = Math.max(0, Math.round(seconds))
@@ -58,13 +79,18 @@ function pById(id) {
   )
 }
 
-function volOn(pid, index) {
-  if (pid !== speakingId.value) return false
-  return ((volTick.value * 7 + index * 13) % 10) > index * 0.9
+function volumeOf(pid) {
+  const value = volumes.value[pid]
+  return typeof value === 'number' ? value : 0
 }
 
-function volHeight(pid, index) {
-  return volOn(pid, index) ? 40 + ((volTick.value * 11 + index * 17) % 60) : 26
+function volOn(pid, bar) {
+  return bar <= Math.round((volumeOf(pid) / 100) * 7)
+}
+
+function volHeight(pid, bar) {
+  if (!volOn(pid, bar)) return 26
+  return 32 + Math.min(58, volumeOf(pid))
 }
 
 function scrollSubs() {
@@ -84,35 +110,139 @@ function applySubtitles(items, replace) {
   }))
   subs.value = replace ? mapped : subs.value.concat(mapped)
   if (subs.value.length > 40) subs.value = subs.value.slice(-40)
-  if (items.length) speakingId.value = items[items.length - 1].pid
   scrollSubs()
+}
+
+function upsertRemote(userId) {
+  if (!userId || userId === localUserId) return
+  if (participants.value.some((item) => item.id === userId)) return
+  participants.value.push({
+    id: userId,
+    name: `参会者 ${userId.slice(-4)}`,
+    role: '参会者',
+    c: avatarColor(userId),
+    muted: false
+  })
+}
+
+function attachTrtcEvents() {
+  const EVT = TRTC.EVENT || {}
+  trtc.on(EVT.REMOTE_USER_ENTER, ({ userId }) => {
+    upsertRemote(userId)
+    showToast({ message: `有人进入房间（${userId.slice(-4)}）`, tone: 'info' })
+  })
+  trtc.on(EVT.REMOTE_USER_EXIT, ({ userId }) => {
+    participants.value = participants.value.filter((item) => item.id !== userId)
+    delete volumes.value[userId]
+  })
+  trtc.on(EVT.REMOTE_AUDIO_AVAILABLE, ({ userId }) => {
+    upsertRemote(userId)
+  })
+  trtc.on(EVT.AUDIO_VOLUME, (payload) => {
+    const list = payload && Array.isArray(payload.result) ? payload.result : []
+    const next = { ...volumes.value }
+    list.forEach((info) => {
+      if (!info) return
+      next[info.userId || localUserId] = Number(info.volume) || 0
+    })
+    volumes.value = next
+  })
+  trtc.on(EVT.CONNECTION_STATE_CHANGED, (payload) => {
+    const state = typeof payload === 'string' ? payload : (payload && payload.state) || ''
+    connectionState.value = state === 'CONNECTED' || state === 'RECONNECTED' ? '' : '连接中…'
+  })
+}
+
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label}超时`)), ms)
+    Promise.resolve(promise).then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (err) => {
+        clearTimeout(timer)
+        reject(err)
+      }
+    )
+  })
+}
+
+async function enterRoom(target) {
+  const credential = await fetchRtcCredential()
+  localUserId = credential.userId
+
+  trtc = TRTC.create()
+  attachTrtcEvents()
+  trtc.enableAudioVolumeEvaluation(200)
+
+  const numericRoomId = Number(String(target.roomId || target.id).replace(/\D/g, '')) || 1001
+  // 信令不可达时 SDK 会一直重试，这里必须自己收口，否则页面永远停在“正在接入会议”
+  await withTimeout(
+    trtc.enterRoom({
+      sdkAppId: credential.sdkAppId,
+      userId: credential.userId,
+      userSig: credential.userSig,
+      roomId: numericRoomId,
+      scene: 'rtc'
+    }),
+    20000,
+    '进房'
+  )
+  await withTimeout(
+    trtc.startLocalAudio({ publish: true, audioQuality: 'speech' }),
+    25000,
+    '打开麦克风'
+  )
+  roomReady.value = true
+
+  participants.value = [
+    {
+      id: credential.userId,
+      name: credential.displayName || displayName(),
+      role: '主持人',
+      c: '#0A84FF',
+      muted: false
+    },
+    ...participants.value
+  ]
 }
 
 async function load() {
   loading.value = true
   error.value = ''
   try {
-    const data = await API.fetchLiveMeeting()
-    meeting.value = data.meeting
-    activeMeeting.set(data.meeting.id)
-    participants.value = data.participants.map((item) => ({ ...item, muted: !!item.muted }))
-    elapsed.value = data.meeting.durationSec || 0
-    inviteLink.value = `https://voxnote.app/j/${data.meeting.roomId || data.meeting.id}`
-    subCursor = data.subtitles.length
-    applySubtitles(data.subtitles, true)
-    if (!speakingId.value && participants.value.length) {
-      speakingId.value = participants.value[0].id
+    const target = route.query.id || activeMeeting.get()
+    if (!target) throw new Error('还没有选中的会议，请先在会议列表里新建或进入一场')
+
+    let current = await API.fetchMeeting(target)
+    if (current.status !== 'live') {
+      const started = await API.startMeeting(current.id)
+      current = started.meeting
     }
+    meeting.value = current
+    activeMeeting.set(current.id)
+    elapsed.value = current.durationSec || 0
+    inviteLink.value = current.invite || `https://voxnote.app/j/${current.inviteCode || current.id}`
+    recording.value = Boolean(current.recording)
+
+    await enterRoom(current)
+
+    const feed = await API.fetchSubtitles(current.id, 0).catch(() => ({ items: [], cursor: 0 }))
+    subCursor = feed.cursor || 0
+    applySubtitles(feed.items || [], true)
   } catch (e) {
     error.value = e.message
     meeting.value = null
+    teardown()
   } finally {
     loading.value = false
   }
 }
 
 async function pollSubtitles() {
-  if (!meeting.value) return
+  if (!meeting.value || !roomReady.value) return
   try {
     const data = await API.fetchSubtitles(meeting.value.id, subCursor)
     if (data && data.items && data.items.length) {
@@ -124,33 +254,33 @@ async function pollSubtitles() {
   }
 }
 
-function toggleMute() {
-  const me = participants.value[0]
-  if (!me) return
-  me.muted = !me.muted
-  if (me.muted && speakingId.value === me.id) speakingId.value = ''
-  showToast({
-    message: me.muted ? '已静音，其他人听不到你' : '已取消静音',
-    tone: me.muted ? 'warning' : 'success'
-  })
+async function toggleMute() {
+  if (!trtc || !roomReady.value) return
+  const next = !selfMuted.value
+  try {
+    if (next) await trtc.muteLocalAudio()
+    else await trtc.unmuteLocalAudio()
+    selfMuted.value = next
+    participants.value = participants.value.map((item) =>
+      item.id === localUserId ? { ...item, muted: next } : item
+    )
+    showToast({
+      message: next ? '已静音，其他人听不到你' : '已取消静音',
+      tone: next ? 'warning' : 'success'
+    })
+  } catch (e) {
+    showToast({ message: `操作失败：${e.message}`, tone: 'error' })
+  }
 }
 
 function toggleDenoise() {
   denoiseOn.value = !denoiseOn.value
-  showToast({
-    message: denoiseOn.value ? '增强降噪已开启' : '降噪已关闭',
-    tone: denoiseOn.value ? 'success' : 'warning'
-  })
+  showToast({ message: 'AI 降噪插件尚未随包分发，暂不生效', tone: 'warning' })
 }
 
 function toggleRecording() {
   recording.value = !recording.value
-  showToast({
-    message: recording.value
-      ? '已恢复录音，本场结束后可重识别'
-      : '录音已停止，本场结束后可对已有片段重识别',
-    tone: recording.value ? 'success' : 'warning'
-  })
+  showToast({ message: '云端录制未接入，本场不会生成录音文件', tone: 'warning' })
 }
 
 function toggleCaptions() {
@@ -167,8 +297,34 @@ async function copyLink() {
   inviteOpen.value = false
 }
 
-function leaveMeeting() {
+function teardown() {
+  if (!trtc) return
+  const current = trtc
+  trtc = null
+  roomReady.value = false
+  Promise.resolve()
+    .then(() => current.exitRoom())
+    .catch(() => {})
+    .then(() => current.destroy())
+    .catch(() => {})
+}
+
+async function leaveMeeting() {
   leaveOpen.value = false
+  const current = meeting.value
+  teardown()
+  if (current) {
+    if (current.role === 'host') {
+      try {
+        await API.endMeeting(current.id, elapsed.value)
+        activeMeeting.set('')
+      } catch (e) {
+        showToast({ message: `结束会议失败：${e.message}`, tone: 'error' })
+      }
+    } else {
+      activeMeeting.set('')
+    }
+  }
   router.push('/')
 }
 
@@ -176,7 +332,6 @@ let timers = []
 onMounted(() => {
   load()
   timers = [
-    setInterval(() => { volTick.value += 1 }, 160),
     setInterval(() => { if (meeting.value) elapsed.value += 1 }, 1000),
     setInterval(pollSubtitles, 5000)
   ]
@@ -185,6 +340,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   timers.forEach((timer) => clearInterval(timer))
   timers = []
+  teardown()
 })
 </script>
 

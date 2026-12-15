@@ -219,6 +219,20 @@ html[data-theme="dark"] .brand-mark {
 .nav-user-meta { min-width: 0; flex: 1; }
 .nav-user-meta strong { display: block; font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .nav-user-meta span { display: block; font-size: 10.5px; color: var(--color-text-tertiary); margin-top: 2px; }
+.nav-logout {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--color-border);
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  transition: color 0.18s ease, border-color 0.18s ease;
+}
+.nav-logout:hover { color: var(--color-danger); border-color: var(--color-danger); }
 .theme-seg {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

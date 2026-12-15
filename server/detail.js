@@ -21,7 +21,7 @@ export function buildMeetingDetail(meeting, participants = []) {
 
   if (!meeting || meeting.status === 'scheduled') return base
 
-  const names = meeting.members && meeting.members.length ? meeting.members : ['林岸']
+  const names = meeting.members && meeting.members.length ? meeting.members : []
   const isLive = meeting.status === 'live'
   const isProcessing = meeting.status === 'processing'
   const isExpired = meeting.status === 'expired'

@@ -1,9 +1,22 @@
 <script setup>
 import { computed } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import { showToast } from 'fluidpill'
 import { themeItems, themeModel } from '../composables/useAppTheme'
+import { auth, displayName, logout } from '../data/auth'
 
 const route = useRoute()
+const router = useRouter()
+
+const userName = computed(() => displayName())
+const userInitial = computed(() => userName.value.charAt(0))
+const userRole = computed(() => (route.name === 'room' ? '主持人 · 会议中' : '主持人'))
+
+function signOut() {
+  logout()
+  showToast({ message: '已退出登录', tone: 'info' })
+  router.replace('/login')
+}
 
 const navItems = [
   { name: 'meetings', num: '01', label: '会议', icon: 'list', path: '/' },
@@ -69,11 +82,14 @@ function isActive(item) {
         <span class="dot" />{{ statusText }}
       </div>
       <div class="nav-user">
-        <div class="avatar sm" style="--c: #007AFF">林</div>
+        <div class="avatar sm" style="--c: #007AFF">{{ userInitial }}</div>
         <div class="nav-user-meta">
-          <strong>林岸</strong>
-          <span>主持人</span>
+          <strong>{{ userName }}</strong>
+          <span>{{ userRole }}</span>
         </div>
+        <button type="button" class="nav-logout" title="退出登录" @click="signOut">
+          <Icon name="log-out" :size="15" />
+        </button>
       </div>
     </div>
   </aside>
