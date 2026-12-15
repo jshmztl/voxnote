@@ -279,7 +279,6 @@ onBeforeUnmount(() => {
   <PageHeader
     eyebrow="SETTINGS · 设备自检"
     title="设备检测"
-    sub="会前预览里会自动做同样的检测；这里是完整的诊断工具，改动只影响本机。"
   >
     <template #actions>
       <FpButton variant="glass" :loading="checking" @click="recheck">
@@ -303,7 +302,6 @@ onBeforeUnmount(() => {
       <div class="card-head">
         <div>
           <h2>输入设备</h2>
-          <p>说话时电平条应有明显起伏</p>
         </div>
         <FpTag :type="permissionLabel === '已授权' ? 'success' : 'warning'" size="sm">
           {{ permissionLabel }}
@@ -335,36 +333,29 @@ onBeforeUnmount(() => {
       <div class="toggle-row">
         <div>
           <div class="t-label">回声消除 AEC</div>
-          <div class="t-sub">外放时避免对方听到自己的回声</div>
         </div>
         <FpSwitch :model-value="aec" @update:model-value="toggleAec" />
       </div>
       <div class="toggle-row">
         <div>
           <div class="t-label">自动增益 AGC</div>
-          <div class="t-sub">自动拉平远近场音量，建议保持开启</div>
         </div>
         <FpSwitch :model-value="agc" @update:model-value="toggleAgc" />
       </div>
       <div class="toggle-row">
         <div>
           <div class="t-label">基础降噪 ANS</div>
-          <div class="t-sub">抑制风扇、空调等稳态噪声</div>
         </div>
         <FpSwitch :model-value="ans" @update:model-value="toggleAns" />
       </div>
 
       <div class="divider" />
-      <p class="card-body-note">
-        会议中切换设备会中断当前音轨约 1 秒，系统会在时间轴里记录一次「设备变更」事件，便于事后解释录音缺口。
-      </p>
     </FpCard>
 
     <FpCard class="glass-card reveal" :bordered="false" shadow="never">
       <div class="card-head">
         <div>
           <h2>实时波形</h2>
-          <p>请用正常音量说一句话</p>
         </div>
         <span class="badge neutral mono">48 kHz · 单声道</span>
       </div>
@@ -395,7 +386,6 @@ onBeforeUnmount(() => {
       <div class="card-head">
         <div>
           <h2>降噪档位</h2>
-          <p>同一时间只启用一套降噪，叠加会导致断字与发闷</p>
         </div>
         <FpTag type="warning" size="sm">增强降噪需插件支持</FpTag>
       </div>

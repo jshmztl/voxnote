@@ -723,7 +723,6 @@ onBeforeUnmount(() => {
     <template #header>
       <h3 class="modal-title">邀请参会者</h3>
     </template>
-    <p class="modal-note">把会议号或链接发给对方，对方在首页输入会议号即可加入，无需注册。</p>
     <div class="invite-no">
       <div>
         <span class="label">会议号</span>
@@ -749,11 +748,10 @@ onBeforeUnmount(() => {
       <h3 class="modal-title">{{ isHost ? '结束这场会议？' : '离开会议？' }}</h3>
     </template>
     <p v-if="isHost" class="modal-note">
-      结束会议会停止所有录音与实时字幕，参会者一起退出，会议记录进入会后整理。
-      只想临时退出可以选「暂时离开」，会议会继续进行。
+      结束会议会停止录音与字幕，所有参会者一起退出。
     </p>
     <p v-else class="modal-note">
-      离开后会议继续，录音与实时字幕不会中断。之后可以用会议号重新加入。
+      离开后会议继续进行，可以用会议号重新加入。
     </p>
     <template #footer>
       <FpButton variant="ghost" @click="leaveOpen = false">取消</FpButton>

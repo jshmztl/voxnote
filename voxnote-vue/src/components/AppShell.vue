@@ -1,18 +1,25 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import { themeItems, themeModel } from '../composables/useAppTheme'
 import { auth, displayName, logout } from '../data/auth'
+import logoUrl from '../assets/logo.png'
 
 const route = useRoute()
 const router = useRouter()
 
+const logoutOpen = ref(false)
+
 const userName = computed(() => displayName())
 const userInitial = computed(() => userName.value.charAt(0))
-const userRole = computed(() => (route.name === 'room' ? '主持人 · 会议中' : '主持人'))
 
 function signOut() {
+  logoutOpen.value = true
+}
+
+function confirmSignOut() {
+  logoutOpen.value = false
   logout()
   showToast({ message: '已退出登录', tone: 'info' })
   router.replace('/login')
@@ -45,10 +52,9 @@ function isActive(item) {
 <template>
   <aside class="nav">
     <div class="brand">
-      <div class="brand-mark"><Icon name="audio-lines" :size="20" /></div>
+      <div class="brand-mark"><img :src="logoUrl" alt="声笺" /></div>
       <div class="brand-text">
         <strong>声笺</strong>
-        <span>VOXNOTE · 语音会议室</span>
       </div>
     </div>
 
@@ -84,7 +90,6 @@ function isActive(item) {
         <div class="avatar sm" style="--c: #007AFF">{{ userInitial }}</div>
         <div class="nav-user-meta">
           <strong>{{ userName }}</strong>
-          <span>{{ userRole }}</span>
         </div>
         <button type="button" class="nav-logout" title="退出登录" @click="signOut">
           <Icon name="log-out" :size="15" />
@@ -96,4 +101,15 @@ function isActive(item) {
   <main class="main" :class="{ 'main-room': route.name === 'room' }">
     <RouterView />
   </main>
+
+  <FpModal v-model:visible="logoutOpen" title="退出登录">
+    <template #header>
+      <h3 class="modal-title">退出登录？</h3>
+    </template>
+    <p class="modal-note">退出后需要重新输入账号密码才能进入工作台。</p>
+    <template #footer>
+      <FpButton variant="ghost" @click="logoutOpen = false">取消</FpButton>
+      <FpButton variant="danger" @click="confirmSignOut">退出登录</FpButton>
+    </template>
+  </FpModal>
 </template>
