@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TRTC × Electron 兼容性 POC</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="poc"></div>
+
+  <!-- 诊断套件与渲染器用普通脚本，避免被 Vite 打包成 ESM，便于和 file:// 版本共用 -->
+  <script src="/suite.js"></script>
+  <script src="/ui.js"></script>
+  <!-- ESM 入口：import trtc-sdk-v5（官方 npm 接入方式），由 Vite 处理依赖 -->
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
