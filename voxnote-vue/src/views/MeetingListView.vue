@@ -5,6 +5,7 @@ import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
 import { activeMeeting } from '../data/session'
+import { displayName } from '../data/auth'
 import { statusMeta, fmtDuration, avatarColor } from '../utils/meeting'
 
 const router = useRouter()
@@ -77,7 +78,8 @@ async function createMeeting() {
     const data = await API.createMeeting({
       title: form.title.trim(),
       recording: form.recording,
-      captions: form.captions
+      captions: form.captions,
+      host: displayName()
     })
     activeMeeting.set(data.meetingId)
     createOpen.value = false

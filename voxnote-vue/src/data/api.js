@@ -29,8 +29,19 @@ export const API = {
     return http.post('/v1/meetings', {
       title: payload.title,
       recording: payload.recording,
-      captions: payload.captions
+      captions: payload.captions,
+      host: payload.host
     })
+  },
+
+  /* POST /v1/meetings/:id/start */
+  startMeeting(id) {
+    return http.post(`/v1/meetings/${encodeURIComponent(id)}/start`)
+  },
+
+  /* POST /v1/meetings/:id/end  { durationSec } */
+  endMeeting(id, durationSec) {
+    return http.post(`/v1/meetings/${encodeURIComponent(id)}/end`, { durationSec })
   },
 
   /* POST /v1/meetings/join  { code } */

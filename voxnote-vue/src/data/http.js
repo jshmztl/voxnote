@@ -21,14 +21,27 @@ export class ApiError extends Error {
 
 const DEFAULT_TIMEOUT = 10000
 
+export const TOKEN_KEY = 'voxnote-token'
+
+function authHeaders() {
+  try {
+    const token = localStorage.getItem(TOKEN_KEY)
+    return token ? { Authorization: `Bearer ${token}` } : {}
+  } catch (e) {
+    return {}
+  }
+}
+
 async function requestViaHttp(path, { method, body, timeout }) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeout)
 
   try {
+    const headers = { ...authHeaders() }
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
     const res = await fetch(`${API_BASE}${path}`, {
       method,
-      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal
     })
@@ -81,6 +94,41 @@ export const http = {
   get: (path, options) => request(path, options),
   post: (path, body, options) => request(path, { ...options, method: 'POST', body }),
   patch: (path, body, options) => request(path, { ...options, method: 'PATCH', body })
+}
+
+/* 账号与入会凭证固定在服务端：桌面端也直连 HTTP，不走主进程 IPC */
+export async function serverRequest(path, { method = 'GET', body, timeout = DEFAULT_TIMEOUT } = {}) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeout)
+  try {
+    const headers = { ...authHeaders() }
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
+    const res = await fetch(`${API_BASE}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal
+    })
+    let payload = null
+    try {
+      payload = await res.json()
+    } catch (e) {
+      payload = null
+    }
+    if (!res.ok || !payload || payload.code !== 0) {
+      const message = payload && payload.message ? payload.message : `请求失败（HTTP ${res.status}）`
+      throw new ApiError(message, payload ? payload.code : res.status, res.status)
+    }
+    return payload.data
+  } catch (err) {
+    if (err instanceof ApiError) throw err
+    if (err && err.name === 'AbortError') {
+      throw new ApiError('请求超时，服务端可能未启动', 0, 0)
+    }
+    throw new ApiError('无法连接账号服务，请确认 server 已启动', 0, 0)
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /* 用健康检查端点测一次往返延迟（桌面端即 IPC 往返） */

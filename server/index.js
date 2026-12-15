@@ -5,12 +5,14 @@ import http from 'node:http'
 import { buildMeetingDetail } from './detail.js'
 import { buildSrt, buildAss } from './exporters.js'
 import { read, write } from './store.js'
+import { login, register, userFromToken } from './auth.js'
+import { genUserSig, readTrtcConfig } from './sig.js'
 
 const PORT = Number(process.env.PORT) || 8787
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
   'Access-Control-Allow-Methods': 'GET,POST,PATCH,DELETE,OPTIONS'
 }
 
@@ -116,6 +118,7 @@ function createMeeting(body, data) {
   const id = `m_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${hh}${mm}${pad(now.getSeconds())}`
   const roomId = `m_${String(now.getTime()).slice(-6)}`
   const inviteCode = randomCode(6)
+  const host = typeof body.host === 'string' && body.host.trim() ? body.host.trim() : '我'
 
   const meeting = {
     id,
@@ -133,7 +136,7 @@ function createMeeting(body, data) {
     inviteCode,
     roomId,
     invite: `https://voxnote.app/j/${inviteCode}`,
-    members: ['林岸']
+    members: [host]
   }
 
   data.meetings.unshift(meeting)
@@ -208,6 +211,28 @@ async function handleMeetings(req, res, rest, url) {
         assets: detail.assets,
         events: detail.events
       })
+    }
+
+    /* /v1/meetings/:id/start | /v1/meetings/:id/end */
+    if (sub === 'start' || sub === 'end') {
+      if (method !== 'POST') return methodNotAllowed(res)
+      const now = new Date()
+      if (sub === 'start') {
+        meeting.status = 'live'
+        meeting.startedAt = `今天 ${pad(now.getHours())}:${pad(now.getMinutes())}`
+        meeting.durationSec = 0
+        meeting.participants = Math.max(1, (meeting.members || []).length)
+        data.currentMeeting = { id: meeting.id, durationSec: 0 }
+      } else {
+        const body = (await readBody(req)) || {}
+        const raw = Number(body.durationSec)
+        meeting.status = 'ready'
+        meeting.durationSec = Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0
+        meeting.participants = Math.max(1, (meeting.members || []).length)
+        data.currentMeeting = { id: '', durationSec: meeting.durationSec }
+      }
+      write(data)
+      return sendOk(res, { meeting })
     }
 
     /* /v1/meetings/:id/timeline?source=post|realtime */
@@ -299,6 +324,50 @@ const server = http.createServer(async (req, res) => {
     if (resource === 'health' && rest.length === 0) {
       if (req.method !== 'GET') return methodNotAllowed(res)
       return sendOk(res, { ok: true, ts: Date.now() })
+    }
+
+    /* 账号：注册 / 登录 / 当前用户 */
+    if (resource === 'auth' && rest.length === 1 && (rest[0] === 'register' || rest[0] === 'login')) {
+      if (req.method !== 'POST') return methodNotAllowed(res)
+      const body = await readBody(req)
+      if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+      const data = read()
+      try {
+        const result = rest[0] === 'register' ? register(data, body) : login(data, body)
+        write(data)
+        return sendOk(res, result)
+      } catch (err) {
+        return sendError(res, err.status || 400, 40101, err.message)
+      }
+    }
+
+    if (resource === 'auth' && rest.length === 1 && rest[0] === 'me') {
+      if (req.method !== 'GET') return methodNotAllowed(res)
+      const data = read()
+      const user = userFromToken(data, req.headers.authorization)
+      if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
+      write(data)
+      return sendOk(res, { user })
+    }
+
+    /* 入会凭证：UserSig 只由服务端签发，SecretKey 不出服务端 */
+    if (resource === 'rtc' && rest.length === 1 && rest[0] === 'credential') {
+      if (req.method !== 'POST' && req.method !== 'GET') return methodNotAllowed(res)
+      const data = read()
+      const user = userFromToken(data, req.headers.authorization)
+      if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
+      const config = readTrtcConfig()
+      if (!config) return sendError(res, 503, 50002, '服务端未配置 TRTC 凭据（TRTC_SDK_APP_ID / TRTC_SECRET_KEY）')
+      const trtcUserId = `u_${user.id.replace(/-/g, '').slice(0, 16)}`
+      const expireSec = 3600
+      write(data)
+      return sendOk(res, {
+        sdkAppId: config.sdkAppId,
+        userId: trtcUserId,
+        userSig: genUserSig({ sdkAppId: config.sdkAppId, secretKey: config.secretKey, userId: trtcUserId, expireSec }),
+        expireSec,
+        displayName: user.displayName
+      })
     }
 
     if (resource === 'meetings') return await handleMeetings(req, res, rest, url)

@@ -1,11 +1,12 @@
 /* 主进程入口：应用生命周期 + 单实例 + 低占用配置 */
-import { app, Menu } from 'electron'
+import { app, Menu, session } from 'electron'
 import { appendFileSync } from 'node:fs'
 import { createMainWindow, getMainWindow, isDevRuntimeMode } from './window.js'
 import { registerIpc } from './ipc.js'
 import { initDatabase, closeDatabase } from './db.js'
 import { registerAppScheme, serveAppProtocol } from './protocol.js'
 import { configurePermissions } from './permissions.js'
+import { ensureServer, stopServer } from './server.js'
 
 /* 诊断模式：Windows 下 electron.exe 是 GUI 子系统，重定向后拿不到 stdout，
  * 指定了 VOXNOTE_POC_REPORT 时把主进程日志同步写一份到 <报告路径>.log。 */
@@ -53,9 +54,16 @@ if (!hasLock) {
     win.focus()
   })
 
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
     // 生产态移除菜单栏；开发态保留默认菜单便于使用 DevTools 快捷键
     if (!isDevRuntimeMode()) Menu.setApplicationMenu(null)
+
+    // 系统代理会让 TRTC 的信令 WSS 握手超时（进房一直重试），媒体/信令必须直连；
+    // 确实需要代理的环境可用 VOXNOTE_PROXY=host:port 显式指定
+    const proxy = process.env.VOXNOTE_PROXY
+    await session.defaultSession.setProxy(
+      proxy ? { mode: 'fixed_servers', proxyRules: proxy } : { mode: 'direct' }
+    )
 
     serveAppProtocol()
     configurePermissions()
@@ -63,12 +71,16 @@ if (!hasLock) {
     registerIpc()
     createMainWindow()
 
+    // 账号 / UserSig 需要账号服务；探活失败则后台拉起 server/index.js
+    ensureServer()
+
     app.on('activate', () => {
       if (!getMainWindow()) createMainWindow()
     })
   })
 
   app.on('will-quit', () => {
+    stopServer()
     closeDatabase()
   })
 

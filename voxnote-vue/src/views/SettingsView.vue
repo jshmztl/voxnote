@@ -4,6 +4,7 @@ import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { themeModel, themeItems } from '../composables/useAppTheme'
 import { listAudioInputs } from '../utils/audio'
+import { displayName } from '../data/auth'
 
 const STORAGE_KEY = 'voxnote-settings'
 
@@ -234,7 +235,7 @@ function openPolicy(name) {
         </div>
       </div>
       <div class="caption-preview" :style="{ fontSize: `${settings.captionSize}px` }">
-        <span class="who">林岸</span>时间轴一定要能看出来是谁在说。
+        <span class="who">{{ displayName() }}</span>时间轴一定要能看出来是谁在说。
       </div>
     </FpCard>
 
