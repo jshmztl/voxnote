@@ -1,8 +1,9 @@
 /* 声笺 · 账号与令牌
- * 用户存在 store 的 users 里，密码走 scrypt 加盐哈希；令牌是 HMAC-SHA256 的 JWT（HS256），
- * 签名密钥首次启动随机生成并落到 data.json，避免重启后所有人被登出。
+ * 用户存 SQLite 的 users 表，密码走 scrypt 加盐哈希；令牌是 HMAC-SHA256 的 JWT（HS256），
+ * 签名密钥首次启动随机生成并存进 meta 表，避免重启后所有人被登出。
  */
 import { createHmac, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto'
+import { findUserById, findUserByUsername, getAuthSecret, insertUser } from './db.js'
 
 const TOKEN_TTL_SEC = 7 * 24 * 3600
 
@@ -18,18 +19,11 @@ function hashPassword(password, salt) {
   return scryptSync(password, salt, 64).toString('hex')
 }
 
-function secretOf(data) {
-  if (!data.authSecret) {
-    data.authSecret = randomBytes(32).toString('hex')
-  }
-  return data.authSecret
-}
-
-function sign(data, payload) {
+function sign(payload) {
   const body = base64url(JSON.stringify(payload))
   const header = base64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))
   const content = `${header}.${body}`
-  const signature = createHmac('sha256', secretOf(data)).update(content).digest('base64')
+  const signature = createHmac('sha256', getAuthSecret()).update(content).digest('base64')
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
   return `${content}.${signature}`
 }
@@ -49,8 +43,7 @@ function validateCredentials(username, password) {
   return ''
 }
 
-export function register(data, { username, password, displayName }) {
-  if (!Array.isArray(data.users)) data.users = []
+export function register({ username, password, displayName }) {
   const name = normalizeUsername(username)
   const problem = validateCredentials(name, password)
   if (problem) {
@@ -58,7 +51,7 @@ export function register(data, { username, password, displayName }) {
     error.status = 400
     throw error
   }
-  if (data.users.some((item) => item.username.toLowerCase() === name.toLowerCase())) {
+  if (findUserByUsername(name)) {
     const error = new Error('该用户名已被注册')
     error.status = 409
     throw error
@@ -73,13 +66,13 @@ export function register(data, { username, password, displayName }) {
     passwordHash: hashPassword(String(password), salt),
     createdAt: new Date().toISOString()
   }
-  data.users.push(user)
-  return { user: publicUser(user), token: sign(data, { sub: user.id, exp: Date.now() + TOKEN_TTL_SEC * 1000 }) }
+  insertUser(user)
+  return { user: publicUser(user), token: sign({ sub: user.id, exp: Date.now() + TOKEN_TTL_SEC * 1000 }) }
 }
 
-export function login(data, { username, password }) {
+export function login({ username, password }) {
   const name = normalizeUsername(username)
-  const user = (data.users || []).find((item) => item.username.toLowerCase() === name.toLowerCase())
+  const user = findUserByUsername(name)
   if (!user) {
     const error = new Error('用户名或密码不正确')
     error.status = 401
@@ -92,18 +85,18 @@ export function login(data, { username, password }) {
     error.status = 401
     throw error
   }
-  return { user: publicUser(user), token: sign(data, { sub: user.id, exp: Date.now() + TOKEN_TTL_SEC * 1000 }) }
+  return { user: publicUser(user), token: sign({ sub: user.id, exp: Date.now() + TOKEN_TTL_SEC * 1000 }) }
 }
 
 /* 校验 Authorization: Bearer <token>，失败返回 null */
-export function userFromToken(data, authorization) {
+export function userFromToken(authorization) {
   const match = /^Bearer\s+(.+)$/i.exec(String(authorization || '').trim())
   if (!match) return null
   const parts = match[1].split('.')
   if (parts.length !== 3) return null
 
   const content = `${parts[0]}.${parts[1]}`
-  const expected = createHmac('sha256', secretOf(data)).update(content).digest('base64')
+  const expected = createHmac('sha256', getAuthSecret()).update(content).digest('base64')
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
   if (expected !== parts[2]) return null
 
@@ -115,6 +108,6 @@ export function userFromToken(data, authorization) {
   }
   if (!payload || !payload.sub || Number(payload.exp) < Date.now()) return null
 
-  const user = (data.users || []).find((item) => item.id === payload.sub)
+  const user = findUserById(payload.sub)
   return user ? publicUser(user) : null
 }

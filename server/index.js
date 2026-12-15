@@ -1,10 +1,29 @@
-/* 声笺 · 本地接口服务（仅 Node 内置模块）
- * 启动：node index.js   端口：process.env.PORT || 8787
+/* 声笺 · 接口服务（Node 内置模块 + node:sqlite）
+ * 启动：node index.js   端口：process.env.PORT || 8787   数据库：VOXNOTE_DB 或同目录 voxnote.db
  */
 import http from 'node:http'
 import { buildMeetingDetail } from './detail.js'
 import { buildSrt, buildAss } from './exporters.js'
-import { read, write } from './store.js'
+import {
+  addMeetingMember,
+  findExport,
+  findLiveMeetingForUser,
+  findMeetingByCode,
+  getCurrentMeeting,
+  getExportContent,
+  getMeeting,
+  insertExport,
+  insertMeeting,
+  listExports,
+  listMeetingNos,
+  listMeetingsForUser,
+  listParticipants,
+  listSegments,
+  listSubtitles,
+  setCurrentMeeting,
+  updateMeeting,
+  updateSegment
+} from './db.js'
 import { login, register, userFromToken } from './auth.js'
 import { genUserSig, readTrtcConfig } from './sig.js'
 import { newMeetingNo, parseJoinCode } from './meetingNo.js'
@@ -92,10 +111,6 @@ function forbidden(res, message = '无权访问该会议') {
   return sendError(res, 403, 40302, message)
 }
 
-function segmentsOf(data, meetingId) {
-  return meetingId === data.currentMeeting.id ? data.segments : []
-}
-
 function titleBase(meeting) {
   const base = String((meeting && meeting.title) || '会议').split('·')[0].trim()
   const safe = base.replace(/[\\/:*?"<>|]/g, '')
@@ -131,20 +146,19 @@ function randomCode(len) {
   return out
 }
 
-function createMeeting(body, data, user) {
+function createMeeting(body, user) {
   const now = new Date()
   const hh = pad(now.getHours())
   const mm = pad(now.getMinutes())
   const id = `m_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${hh}${mm}${pad(now.getSeconds())}`
-  const meetingNo = newMeetingNo(data.meetings.map((item) => item.meetingNo))
+  const meetingNo = newMeetingNo(listMeetingNos())
   const inviteCode = randomCode(6)
   const host = user.displayName || user.username
 
-  const meeting = {
+  const meeting = insertMeeting({
     id,
     title: (typeof body.title === 'string' && body.title.trim()) || `${host}的会议`,
     status: 'scheduled',
-    role: 'host',
     ownerId: user.id,
     memberIds: [user.id],
     day: String(now.getDate()),
@@ -161,32 +175,23 @@ function createMeeting(body, data, user) {
     locked: false,
     invite: `https://voxnote.app/j/${inviteCode}`,
     members: [host]
-  }
+  })
 
-  data.meetings.unshift(meeting)
-  write(data)
-
-  return { meetingId: id, roomId: meeting.roomId, inviteCode, meetingNo, meeting }
+  return { meetingId: meeting.id, roomId: meeting.roomId, inviteCode, meetingNo, meeting }
 }
 
 async function handleMeetings(req, res, rest, url, user) {
-  const data = read()
   const method = req.method
 
   /* /v1/meetings：只返回当前账号发起或参与过的会议 */
   if (rest.length === 0) {
     if (method === 'GET') {
-      return sendOk(
-        res,
-        data.meetings
-          .filter((item) => isMember(item, user))
-          .map((item) => forUser(item, user))
-      )
+      return sendOk(res, listMeetingsForUser(user.id).map((item) => forUser(item, user)))
     }
     if (method === 'POST') {
       const body = await readBody(req)
       if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
-      return sendOk(res, createMeeting(body, data, user))
+      return sendOk(res, createMeeting(body, user))
     }
     return methodNotAllowed(res)
   }
@@ -198,38 +203,28 @@ async function handleMeetings(req, res, rest, url, user) {
     if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
     const raw = String(body.code || '').trim()
     const code = parseJoinCode(raw)
-    const meeting = code
-      ? data.meetings.find(
-          (item) => item.meetingNo === code || item.inviteCode === code || item.id === raw
-        )
-      : null
+    const meeting = code ? findMeetingByCode(code, raw) : null
     if (!meeting) return sendError(res, 404, 40403, '会议号或邀请码无效，请与主持人确认')
     if (meeting.locked && !isMember(meeting, user)) {
       return sendError(res, 403, 40303, '主持人已锁定会议，暂时无法加入')
     }
-    if (!Array.isArray(meeting.memberIds)) meeting.memberIds = []
-    if (!meeting.memberIds.includes(user.id)) meeting.memberIds.push(user.id)
-    if (!Array.isArray(meeting.members)) meeting.members = []
-    const displayName = user.displayName || user.username
-    if (!meeting.members.includes(displayName)) meeting.members.push(displayName)
-    write(data)
-    return sendOk(res, { meetingId: meeting.id, meeting: forUser(meeting, user) })
+    const updated = addMeetingMember(meeting.id, user.id, user.displayName || user.username)
+    return sendOk(res, { meetingId: updated.id, meeting: forUser(updated, user) })
   }
 
   /* /v1/meetings/live —— 必须排在 /v1/meetings/:id 之前 */
   if (rest[0] === 'live' && rest.length === 1) {
     if (method !== 'GET') return methodNotAllowed(res)
-    const meeting = data.meetings.find((item) => item.status === 'live' && isMember(item, user))
+    const meeting = findLiveMeetingForUser(user.id)
     if (!meeting) return sendError(res, 404, 40402, '当前没有进行中的会议')
     return sendOk(res, {
       meeting: forUser(meeting, user),
-      participants: meetingParticipants(meeting, data.participants),
-      subtitles: data.subtitles
+      participants: meetingParticipants(meeting, listParticipants()),
+      subtitles: listSubtitles(meeting.id, 0).items
     })
   }
 
-  const meetingId = rest[0]
-  const meeting = data.meetings.find((item) => item.id === meetingId)
+  const meeting = getMeeting(rest[0])
 
   /* /v1/meetings/:id */
   if (rest.length === 1) {
@@ -248,7 +243,7 @@ async function handleMeetings(req, res, rest, url, user) {
     /* /v1/meetings/:id/detail */
     if (sub === 'detail') {
       if (method !== 'GET') return methodNotAllowed(res)
-      const detail = buildMeetingDetail(meeting, data.participants)
+      const detail = buildMeetingDetail(meeting, listParticipants())
       return sendOk(res, {
         meeting: forUser(meeting, user),
         stats: detail.stats,
@@ -264,22 +259,26 @@ async function handleMeetings(req, res, rest, url, user) {
       if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以开始或结束会议')
       const now = new Date()
       if (sub === 'start') {
-        meeting.status = 'live'
-        meeting.startedAt = `今天 ${pad(now.getHours())}:${pad(now.getMinutes())}`
-        meeting.durationSec = 0
-        meeting.participants = Math.max(1, (meeting.members || []).length)
-        data.currentMeeting = { id: meeting.id, durationSec: 0 }
-      } else {
-        const body = (await readBody(req)) || {}
-        const raw = Number(body.durationSec)
-        meeting.status = 'ready'
-        meeting.durationSec = Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0
-        meeting.participants = Math.max(1, (meeting.members || []).length)
-        meeting.locked = false
-        data.currentMeeting = { id: '', durationSec: meeting.durationSec }
+        const updated = updateMeeting(meeting.id, {
+          status: 'live',
+          startedAt: `今天 ${pad(now.getHours())}:${pad(now.getMinutes())}`,
+          durationSec: 0,
+          participants: Math.max(1, meeting.members.length)
+        })
+        setCurrentMeeting(meeting.id, 0)
+        return sendOk(res, { meeting: forUser(updated, user) })
       }
-      write(data)
-      return sendOk(res, { meeting: forUser(meeting, user) })
+      const body = (await readBody(req)) || {}
+      const raw = Number(body.durationSec)
+      const durationSec = Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0
+      const updated = updateMeeting(meeting.id, {
+        status: 'ready',
+        durationSec,
+        participants: Math.max(1, meeting.members.length),
+        locked: false
+      })
+      setCurrentMeeting('', durationSec)
+      return sendOk(res, { meeting: forUser(updated, user) })
     }
 
     /* /v1/meetings/:id/lock  主持人锁定后其他人无法加入 */
@@ -287,19 +286,18 @@ async function handleMeetings(req, res, rest, url, user) {
       if (method !== 'POST') return methodNotAllowed(res)
       if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以锁定会议')
       const body = (await readBody(req)) || {}
-      meeting.locked = Boolean(body.locked)
-      write(data)
-      return sendOk(res, { meeting: forUser(meeting, user) })
+      const updated = updateMeeting(meeting.id, { locked: Boolean(body.locked) })
+      return sendOk(res, { meeting: forUser(updated, user) })
     }
 
     /* /v1/meetings/:id/timeline?source=post|realtime */
     if (sub === 'timeline') {
       if (method !== 'GET') return methodNotAllowed(res)
-      const durationSec = meeting.durationSec || data.currentMeeting.durationSec
+      const durationSec = meeting.durationSec || getCurrentMeeting().durationSec
       return sendOk(res, {
         meeting: forUser(meeting, user),
-        participants: meetingParticipants(meeting, data.participants),
-        segments: segmentsOf(data, meeting.id),
+        participants: meetingParticipants(meeting, listParticipants()),
+        segments: listSegments(meeting.id),
         durationSec
       })
     }
@@ -307,15 +305,14 @@ async function handleMeetings(req, res, rest, url, user) {
     /* /v1/meetings/:id/subtitles?after=<cursor> */
     if (sub === 'subtitles') {
       if (method !== 'GET') return methodNotAllowed(res)
-      const feed = meeting.id === data.currentMeeting.id ? data.subtitles : []
       const raw = Number(url.searchParams.get('after'))
       const start = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0
-      return sendOk(res, { items: feed.slice(start), cursor: feed.length })
+      return sendOk(res, listSubtitles(meeting.id, start))
     }
 
     /* /v1/meetings/:id/exports */
     if (sub === 'exports') {
-      if (method === 'GET') return sendOk(res, data.exports)
+      if (method === 'GET') return sendOk(res, listExports(meeting.id))
       if (method === 'POST') {
         const body = await readBody(req)
         if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
@@ -323,27 +320,30 @@ async function handleMeetings(req, res, rest, url, user) {
         if (type === 'png') return sendError(res, 400, 40001, 'PNG 导出尚未实现')
         if (type !== 'srt' && type !== 'ass') return sendError(res, 400, 40001, '不支持的导出格式')
 
-        const segments = segmentsOf(data, meeting.id)
+        const segments = listSegments(meeting.id)
+        const participants = listParticipants()
         const options = { range: body.range, content: body.content, showWho: body.showWho }
         const content = type === 'srt'
-          ? buildSrt(segments, data.participants, options)
-          : buildAss(segments, data.participants, { ...options, title: meeting.title })
+          ? buildSrt(segments, participants, options)
+          : buildAss(segments, participants, { ...options, title: meeting.title })
 
         const now = new Date()
         const fileName = `${titleBase(meeting)}_${monthDay(meeting)}.${type}`
         const size = formatSize(Buffer.byteLength(content, 'utf8'))
         const exportId = `exp_${stamp(now)}`
 
-        data.exports.unshift({
-          id: exportId,
-          name: fileName,
-          type: type === 'srt' ? 'SRT' : 'ASS',
-          size,
-          at: `${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`,
-          status: 'done'
-        })
-        data.exportFiles[exportId] = content
-        write(data)
+        insertExport(
+          meeting.id,
+          {
+            id: exportId,
+            name: fileName,
+            type: type === 'srt' ? 'SRT' : 'ASS',
+            size,
+            at: `${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`,
+            status: 'done'
+          },
+          content
+        )
 
         return sendOk(res, { exportId, fileName, size, content })
       }
@@ -388,10 +388,8 @@ const server = http.createServer(async (req, res) => {
       if (req.method !== 'POST') return methodNotAllowed(res)
       const body = await readBody(req)
       if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
-      const data = read()
       try {
-        const result = rest[0] === 'register' ? register(data, body) : login(data, body)
-        write(data)
+        const result = rest[0] === 'register' ? register(body) : login(body)
         return sendOk(res, result)
       } catch (err) {
         return sendError(res, err.status || 400, 40101, err.message)
@@ -400,24 +398,20 @@ const server = http.createServer(async (req, res) => {
 
     if (resource === 'auth' && rest.length === 1 && rest[0] === 'me') {
       if (req.method !== 'GET') return methodNotAllowed(res)
-      const data = read()
-      const user = userFromToken(data, req.headers.authorization)
+      const user = userFromToken(req.headers.authorization)
       if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
-      write(data)
       return sendOk(res, { user })
     }
 
     /* 入会凭证：UserSig 只由服务端签发，SecretKey 不出服务端 */
     if (resource === 'rtc' && rest.length === 1 && rest[0] === 'credential') {
       if (req.method !== 'POST' && req.method !== 'GET') return methodNotAllowed(res)
-      const data = read()
-      const user = userFromToken(data, req.headers.authorization)
+      const user = userFromToken(req.headers.authorization)
       if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
       const config = readTrtcConfig()
       if (!config) return sendError(res, 503, 50002, '服务端未配置 TRTC 凭据（TRTC_SDK_APP_ID / TRTC_SECRET_KEY）')
       const trtcUserId = `u_${user.id.replace(/-/g, '').slice(0, 16)}`
       const expireSec = 3600
-      write(data)
       return sendOk(res, {
         sdkAppId: config.sdkAppId,
         userId: trtcUserId,
@@ -429,7 +423,7 @@ const server = http.createServer(async (req, res) => {
 
     if (resource === 'meetings') {
       /* 会议是账号数据：所有会议接口都要求登录，按账号隔离 */
-      const user = userFromToken(read(), req.headers.authorization)
+      const user = userFromToken(req.headers.authorization)
       if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
       return await handleMeetings(req, res, rest, url, user)
     }
@@ -439,27 +433,27 @@ const server = http.createServer(async (req, res) => {
       if (req.method !== 'PATCH') return methodNotAllowed(res)
       const body = await readBody(req)
       if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
-      const data = read()
-      const segment = data.segments.find((item) => item.id === rest[0])
-      if (!segment) return sendError(res, 404, 40401, '片段不存在')
-      if (typeof body.finalText === 'string') segment.final = body.finalText
+      const patch = {}
+      if (typeof body.finalText === 'string') patch.final = body.finalText
       const revision = Number(body.revision)
-      segment.revision = Number.isFinite(revision) ? revision : (Number(segment.revision) || 0) + 1
-      write(data)
+      patch.revision = Number.isFinite(revision) ? revision : undefined
+      const segment = updateSegment(rest[0], patch)
+      if (!segment) return sendError(res, 404, 40401, '片段不存在')
       return sendOk(res, { id: segment.id, revision: segment.revision, final: segment.final })
     }
 
     /* GET /v1/exports/:id/download */
     if (resource === 'exports' && rest.length === 2 && rest[1] === 'download') {
       if (req.method !== 'GET') return methodNotAllowed(res)
-      const data = read()
-      const item = data.exports.find((entry) => entry.id === rest[0])
+      const item = findExport(rest[0])
       if (!item) return sendError(res, 404, 40401, '导出文件不存在')
 
-      let content = data.exportFiles[item.id]
+      let content = getExportContent(item.id)
       if (typeof content !== 'string') {
-        if (item.type === 'SRT') content = buildSrt(data.segments, data.participants, {})
-        else if (item.type === 'ASS') content = buildAss(data.segments, data.participants, {})
+        const segments = listSegments(item.meeting_id)
+        const participants = listParticipants()
+        if (item.type === 'SRT') content = buildSrt(segments, participants, {})
+        else if (item.type === 'ASS') content = buildAss(segments, participants, {})
         else return sendError(res, 404, 40401, '导出文件不存在')
       }
 
