@@ -1,9 +1,10 @@
 /* 主进程 · IPC 入口
- * 当前只暴露桌面壳自身的最小契约（应用信息 + 窗口控制）。
- * 后续 server 逻辑迁入主进程时，在此 registerIpc 内继续注册业务通道。
+ * 桌面壳契约：应用信息 + 窗口控制 + 数据接口（voxnote:api）。
+ * 数据接口按请求路径复用 server 的 REST 契约，渲染层无需感知 HTTP。
  */
 import { app, BrowserWindow, ipcMain } from 'electron'
 import { getMainWindow } from './window.js'
+import { handleApiRequest } from './api.js'
 
 function handleWindow(channel, action) {
   ipcMain.on(channel, (event) => {
@@ -23,6 +24,8 @@ export function registerIpc() {
     chrome: process.versions.chrome,
     node: process.versions.node
   }))
+
+  ipcMain.handle('voxnote:api', (_event, payload) => handleApiRequest(payload || {}))
 
   handleWindow('window:minimize', (win) => win.minimize())
 
