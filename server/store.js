@@ -4,6 +4,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { newMeetingNo } from './meetingNo.js'
 
 export const DATA_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'data.json')
 
@@ -34,6 +35,12 @@ export function read() {
   const data = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'))
   if (!data.exportFiles) data.exportFiles = {}
   if (!Array.isArray(data.users)) data.users = []
+  if (!Array.isArray(data.meetings)) data.meetings = []
+  /* 老数据没有会议号，读入时补齐，下次写入即落盘 */
+  data.meetings.forEach((meeting) => {
+    if (meeting.meetingNo) return
+    meeting.meetingNo = newMeetingNo(data.meetings.map((item) => item.meetingNo))
+  })
   return data
 }
 

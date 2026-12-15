@@ -7,6 +7,7 @@ import { buildSrt, buildAss } from './exporters.js'
 import { read, write } from './store.js'
 import { login, register, userFromToken } from './auth.js'
 import { genUserSig, readTrtcConfig } from './sig.js'
+import { newMeetingNo, parseJoinCode } from './meetingNo.js'
 
 const PORT = Number(process.env.PORT) || 8787
 
@@ -116,13 +117,13 @@ function createMeeting(body, data) {
   const hh = pad(now.getHours())
   const mm = pad(now.getMinutes())
   const id = `m_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${hh}${mm}${pad(now.getSeconds())}`
-  const roomId = `m_${String(now.getTime()).slice(-6)}`
+  const meetingNo = newMeetingNo(data.meetings.map((item) => item.meetingNo))
   const inviteCode = randomCode(6)
   const host = typeof body.host === 'string' && body.host.trim() ? body.host.trim() : '我'
 
   const meeting = {
     id,
-    title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : '未命名会议',
+    title: (typeof body.title === 'string' && body.title.trim()) || `${host}的会议`,
     status: 'scheduled',
     role: 'host',
     day: String(now.getDate()),
@@ -134,7 +135,9 @@ function createMeeting(body, data) {
     recording: Boolean(body.recording),
     captions: Boolean(body.captions),
     inviteCode,
-    roomId,
+    meetingNo,
+    roomId: meetingNo,
+    locked: false,
     invite: `https://voxnote.app/j/${inviteCode}`,
     members: [host]
   }
@@ -165,11 +168,15 @@ async function handleMeetings(req, res, rest, url) {
     if (method !== 'POST') return methodNotAllowed(res)
     const body = await readBody(req)
     if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
-    const code = String(body.code || '').trim()
+    const raw = String(body.code || '').trim()
+    const code = parseJoinCode(raw)
     const meeting = code
-      ? data.meetings.find((item) => item.inviteCode === code || item.id === code)
+      ? data.meetings.find(
+          (item) => item.meetingNo === code || item.inviteCode === code || item.id === raw
+        )
       : null
-    if (!meeting) return sendError(res, 404, 40403, '邀请码无效或已过期')
+    if (!meeting) return sendError(res, 404, 40403, '会议号或邀请码无效，请与主持人确认')
+    if (meeting.locked) return sendError(res, 403, 40303, '主持人已锁定会议，暂时无法加入')
     return sendOk(res, { meetingId: meeting.id, meeting })
   }
 
@@ -229,8 +236,18 @@ async function handleMeetings(req, res, rest, url) {
         meeting.status = 'ready'
         meeting.durationSec = Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0
         meeting.participants = Math.max(1, (meeting.members || []).length)
+        meeting.locked = false
         data.currentMeeting = { id: '', durationSec: meeting.durationSec }
       }
+      write(data)
+      return sendOk(res, { meeting })
+    }
+
+    /* /v1/meetings/:id/lock  主持人锁定后其他人无法加入 */
+    if (sub === 'lock') {
+      if (method !== 'POST') return methodNotAllowed(res)
+      const body = (await readBody(req)) || {}
+      meeting.locked = Boolean(body.locked)
       write(data)
       return sendOk(res, { meeting })
     }
