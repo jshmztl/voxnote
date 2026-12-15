@@ -11,6 +11,10 @@ node_modules/
 .env.local
 .env.*.local
 
+# 本地 TRTC 凭据（含 SDKSecretKey，禁止入库）
+/trtc.md
+/desktop/trtc.md
+
 # 日志与系统文件
 *.log
 .DS_Store
@@ -30,6 +34,9 @@ Thumbs.db
 
 # 诊断页从 node_modules 复制的 SDK 产物
 /desktop/poc/vendor/
+
+# 诊断页 --report 落盘的结果与主进程日志
+/desktop/poc-report*.json
 
 # 本地数据库文件
 *.sqlite3

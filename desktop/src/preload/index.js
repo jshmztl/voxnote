@@ -17,7 +17,9 @@ contextBridge.exposeInMainWorld('voxnote', {
   },
   poc: {
     // 仅兼容性诊断页使用：运行环境信息 + 环境变量注入的 TRTC 凭据
-    getConfig: () => ipcRenderer.invoke('poc:config')
+    getConfig: () => ipcRenderer.invoke('poc:config'),
+    // 结果落盘仅当启动时显式给了 VOXNOTE_POC_REPORT 路径
+    saveReport: (report) => ipcRenderer.invoke('poc:report', report)
   },
   window: {
     minimize: () => ipcRenderer.send('window:minimize'),

@@ -1,12 +1,30 @@
 /* 主进程入口：应用生命周期 + 单实例 + 低占用配置 */
 import { app, Menu } from 'electron'
-import { createMainWindow, getMainWindow } from './window.js'
+import { appendFileSync } from 'node:fs'
+import { createMainWindow, getMainWindow, isDevRuntimeMode } from './window.js'
 import { registerIpc } from './ipc.js'
 import { initDatabase, closeDatabase } from './db.js'
 import { registerAppScheme, serveAppProtocol } from './protocol.js'
 import { configurePermissions } from './permissions.js'
 
+/* 诊断模式：Windows 下 electron.exe 是 GUI 子系统，重定向后拿不到 stdout，
+ * 指定了 VOXNOTE_POC_REPORT 时把主进程日志同步写一份到 <报告路径>.log。 */
+if (process.env.VOXNOTE_POC_REPORT) {
+  const logFile = `${process.env.VOXNOTE_POC_REPORT}.log`
+  const stdout = console.log.bind(console)
+  console.log = (...args) => {
+    stdout(...args)
+    try {
+      appendFileSync(logFile, `${new Date().toISOString()} ${args.join(' ')}\n`, 'utf8')
+    } catch (err) {
+      /* 日志写失败不影响主流程 */
+    }
+  }
+}
+
 const APP_ID = 'com.voxnote.desktop'
+
+console.log(`[voxnote] boot poc=${process.env.VOXNOTE_POC || ''} report=${process.env.VOXNOTE_POC_REPORT || ''}`)
 
 // Windows 通知/任务栏分组依赖 AppUserModelID，必须在 ready 前设置
 app.setAppUserModelId(APP_ID)
@@ -19,8 +37,11 @@ if (process.env.VOXNOTE_POC === '1' && process.env.VOXNOTE_POC_FAKE_MIC === '1')
   app.commandLine.appendSwitch('use-fake-device-for-media-stream')
 }
 
+// 诊断页要双开验证双端互通，POC 模式跳过单实例锁
+const isPocMode = process.env.VOXNOTE_POC === '1'
+
 // 单实例：重复启动时聚焦已有窗口
-const hasLock = app.requestSingleInstanceLock()
+const hasLock = isPocMode ? true : app.requestSingleInstanceLock()
 if (!hasLock) {
   app.quit()
 } else {
@@ -34,7 +55,7 @@ if (!hasLock) {
 
   app.whenReady().then(() => {
     // 生产态移除菜单栏；开发态保留默认菜单便于使用 DevTools 快捷键
-    if (app.isPackaged) Menu.setApplicationMenu(null)
+    if (!isDevRuntimeMode()) Menu.setApplicationMenu(null)
 
     serveAppProtocol()
     configurePermissions()
