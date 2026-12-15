@@ -223,7 +223,10 @@ async function join() {
     }
     saveSettings({ mic: mic.value, autoMute: muteOnJoin.value })
     closeMic()
-    armedMeeting.arm(meeting.value.id)
+    armedMeeting.arm(meeting.value.id, {
+      recording: recordOnJoin.value && meeting.value.recording !== false,
+      captions: captionOnJoin.value
+    })
     router.push(`/room/${meeting.value.id}`)
   } catch (e) {
     showToast({ message: `加入失败：${e.message}`, tone: 'error' })
