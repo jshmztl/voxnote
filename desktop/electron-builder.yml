@@ -1,0 +1,32 @@
+# electron-builder 打包配置（Windows 首发）
+appId: com.voxnote.desktop
+productName: VoxNote
+copyright: Copyright © 2026 LeonAmour
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - out/**/*
+  - package.json
+  - '!**/*.map'
+
+asar: true
+compression: normal
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: ${productName}-${version}-${arch}-setup.${ext}
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 声笺 VOXNOTE
+  deleteAppDataOnUninstall: false

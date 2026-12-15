@@ -23,3 +23,7 @@ Thumbs.db
 
 # 工具生成的分享包
 .trae-html-share-packages/
+
+# Electron 桌面壳构建 / 打包产物
+/desktop/out/
+/desktop/release/
