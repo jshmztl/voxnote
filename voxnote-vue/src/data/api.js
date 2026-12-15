@@ -1,7 +1,5 @@
-/* 真实接口层：所有调用走 server（默认 http://localhost:8787）
- * 会议 / 参会者 / 音轨 / 字幕 / 导出的数据都以服务端为准。
- */
-import { http, ping, downloadText, API_BASE } from './http'
+/* 数据接口层：桌面端走 IPC、浏览器走 HTTP，两者契约一致（详见 ./http） */
+import { http, ping, downloadExportFile, API_BASE } from './http'
 
 export { API_BASE }
 
@@ -72,7 +70,7 @@ export const API = {
 
   /* GET /v1/exports/:id/download */
   downloadExport(item) {
-    return downloadText(`/v1/exports/${encodeURIComponent(item.id)}/download`, item.name)
+    return downloadExportFile(item)
   },
 
   /* 接口连通性与往返延迟 */
