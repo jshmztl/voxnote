@@ -11,6 +11,14 @@ contextBridge.exposeInMainWorld('voxnote', {
     // 与服务端同构的请求信封：成功 { code: 0, data }，失败 { code, message }
     request: (payload) => ipcRenderer.invoke('voxnote:api', payload)
   },
+  media: {
+    // 系统麦克风授权状态 + 最近的权限请求记录（设置页/诊断页展示用）
+    getStatus: () => ipcRenderer.invoke('media:status')
+  },
+  poc: {
+    // 仅兼容性诊断页使用：运行环境信息 + 环境变量注入的 TRTC 凭据
+    getConfig: () => ipcRenderer.invoke('poc:config')
+  },
   window: {
     minimize: () => ipcRenderer.send('window:minimize'),
     toggleMaximize: () => ipcRenderer.send('window:toggle-maximize'),
