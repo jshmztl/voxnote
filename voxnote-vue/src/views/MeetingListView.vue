@@ -85,8 +85,7 @@ async function startMeeting() {
     const data = await API.createMeeting({
       title: form.title.trim(),
       recording: form.recording,
-      captions: form.captions,
-      host: displayName()
+      captions: form.captions
     })
     startOpen.value = false
     showToast({ message: `会议已创建，会议号 ${fmtMeetingNo(data.meetingNo)}`, tone: 'success' })

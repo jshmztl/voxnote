@@ -73,6 +73,25 @@ function meetingParticipants(meeting, participants) {
   return list.length ? list : participants.map((item) => ({ ...item }))
 }
 
+/* ---------- 会议权限：主持人 / 参会者 ---------- */
+
+function isHost(meeting, user) {
+  return !meeting.ownerId || meeting.ownerId === user.id
+}
+
+function isMember(meeting, user) {
+  return isHost(meeting, user) || (meeting.memberIds || []).includes(user.id)
+}
+
+/* 返回给调用方的会议带上当前用户的角色，列表和详情共用 */
+function forUser(meeting, user) {
+  return { ...meeting, role: isHost(meeting, user) ? 'host' : 'member' }
+}
+
+function forbidden(res, message = '无权访问该会议') {
+  return sendError(res, 403, 40302, message)
+}
+
 function segmentsOf(data, meetingId) {
   return meetingId === data.currentMeeting.id ? data.segments : []
 }
@@ -112,20 +131,22 @@ function randomCode(len) {
   return out
 }
 
-function createMeeting(body, data) {
+function createMeeting(body, data, user) {
   const now = new Date()
   const hh = pad(now.getHours())
   const mm = pad(now.getMinutes())
   const id = `m_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${hh}${mm}${pad(now.getSeconds())}`
   const meetingNo = newMeetingNo(data.meetings.map((item) => item.meetingNo))
   const inviteCode = randomCode(6)
-  const host = typeof body.host === 'string' && body.host.trim() ? body.host.trim() : '我'
+  const host = user.displayName || user.username
 
   const meeting = {
     id,
     title: (typeof body.title === 'string' && body.title.trim()) || `${host}的会议`,
     status: 'scheduled',
     role: 'host',
+    ownerId: user.id,
+    memberIds: [user.id],
     day: String(now.getDate()),
     month: `${now.getMonth() + 1}月`,
     startedAt: `今天 ${hh}:${mm}`,
@@ -145,25 +166,32 @@ function createMeeting(body, data) {
   data.meetings.unshift(meeting)
   write(data)
 
-  return { meetingId: id, roomId, inviteCode, meeting }
+  return { meetingId: id, roomId: meeting.roomId, inviteCode, meetingNo, meeting }
 }
 
-async function handleMeetings(req, res, rest, url) {
+async function handleMeetings(req, res, rest, url, user) {
   const data = read()
   const method = req.method
 
-  /* /v1/meetings */
+  /* /v1/meetings：只返回当前账号发起或参与过的会议 */
   if (rest.length === 0) {
-    if (method === 'GET') return sendOk(res, data.meetings)
+    if (method === 'GET') {
+      return sendOk(
+        res,
+        data.meetings
+          .filter((item) => isMember(item, user))
+          .map((item) => forUser(item, user))
+      )
+    }
     if (method === 'POST') {
       const body = await readBody(req)
       if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
-      return sendOk(res, createMeeting(body, data))
+      return sendOk(res, createMeeting(body, data, user))
     }
     return methodNotAllowed(res)
   }
 
-  /* /v1/meetings/join */
+  /* /v1/meetings/join：按会议号加入即登记成员，锁定后只有成员能回会 */
   if (rest[0] === 'join' && rest.length === 1) {
     if (method !== 'POST') return methodNotAllowed(res)
     const body = await readBody(req)
@@ -176,17 +204,25 @@ async function handleMeetings(req, res, rest, url) {
         )
       : null
     if (!meeting) return sendError(res, 404, 40403, '会议号或邀请码无效，请与主持人确认')
-    if (meeting.locked) return sendError(res, 403, 40303, '主持人已锁定会议，暂时无法加入')
-    return sendOk(res, { meetingId: meeting.id, meeting })
+    if (meeting.locked && !isMember(meeting, user)) {
+      return sendError(res, 403, 40303, '主持人已锁定会议，暂时无法加入')
+    }
+    if (!Array.isArray(meeting.memberIds)) meeting.memberIds = []
+    if (!meeting.memberIds.includes(user.id)) meeting.memberIds.push(user.id)
+    if (!Array.isArray(meeting.members)) meeting.members = []
+    const displayName = user.displayName || user.username
+    if (!meeting.members.includes(displayName)) meeting.members.push(displayName)
+    write(data)
+    return sendOk(res, { meetingId: meeting.id, meeting: forUser(meeting, user) })
   }
 
   /* /v1/meetings/live —— 必须排在 /v1/meetings/:id 之前 */
   if (rest[0] === 'live' && rest.length === 1) {
     if (method !== 'GET') return methodNotAllowed(res)
-    const meeting = data.meetings.find((item) => item.status === 'live')
+    const meeting = data.meetings.find((item) => item.status === 'live' && isMember(item, user))
     if (!meeting) return sendError(res, 404, 40402, '当前没有进行中的会议')
     return sendOk(res, {
-      meeting,
+      meeting: forUser(meeting, user),
       participants: meetingParticipants(meeting, data.participants),
       subtitles: data.subtitles
     })
@@ -199,20 +235,22 @@ async function handleMeetings(req, res, rest, url) {
   if (rest.length === 1) {
     if (method !== 'GET') return methodNotAllowed(res)
     if (!meeting) return sendError(res, 404, 40401, '会议不存在')
-    return sendOk(res, meeting)
+    if (!isMember(meeting, user)) return forbidden(res)
+    return sendOk(res, forUser(meeting, user))
   }
 
   const sub = rest[1]
 
   if (rest.length === 2) {
     if (!meeting) return sendError(res, 404, 40401, '会议不存在')
+    if (!isMember(meeting, user)) return forbidden(res)
 
     /* /v1/meetings/:id/detail */
     if (sub === 'detail') {
       if (method !== 'GET') return methodNotAllowed(res)
       const detail = buildMeetingDetail(meeting, data.participants)
       return sendOk(res, {
-        meeting,
+        meeting: forUser(meeting, user),
         stats: detail.stats,
         participants: detail.participants,
         assets: detail.assets,
@@ -223,6 +261,7 @@ async function handleMeetings(req, res, rest, url) {
     /* /v1/meetings/:id/start | /v1/meetings/:id/end */
     if (sub === 'start' || sub === 'end') {
       if (method !== 'POST') return methodNotAllowed(res)
+      if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以开始或结束会议')
       const now = new Date()
       if (sub === 'start') {
         meeting.status = 'live'
@@ -240,16 +279,17 @@ async function handleMeetings(req, res, rest, url) {
         data.currentMeeting = { id: '', durationSec: meeting.durationSec }
       }
       write(data)
-      return sendOk(res, { meeting })
+      return sendOk(res, { meeting: forUser(meeting, user) })
     }
 
     /* /v1/meetings/:id/lock  主持人锁定后其他人无法加入 */
     if (sub === 'lock') {
       if (method !== 'POST') return methodNotAllowed(res)
+      if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以锁定会议')
       const body = (await readBody(req)) || {}
       meeting.locked = Boolean(body.locked)
       write(data)
-      return sendOk(res, { meeting })
+      return sendOk(res, { meeting: forUser(meeting, user) })
     }
 
     /* /v1/meetings/:id/timeline?source=post|realtime */
@@ -257,7 +297,7 @@ async function handleMeetings(req, res, rest, url) {
       if (method !== 'GET') return methodNotAllowed(res)
       const durationSec = meeting.durationSec || data.currentMeeting.durationSec
       return sendOk(res, {
-        meeting,
+        meeting: forUser(meeting, user),
         participants: meetingParticipants(meeting, data.participants),
         segments: segmentsOf(data, meeting.id),
         durationSec
@@ -387,7 +427,12 @@ const server = http.createServer(async (req, res) => {
       })
     }
 
-    if (resource === 'meetings') return await handleMeetings(req, res, rest, url)
+    if (resource === 'meetings') {
+      /* 会议是账号数据：所有会议接口都要求登录，按账号隔离 */
+      const user = userFromToken(read(), req.headers.authorization)
+      if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
+      return await handleMeetings(req, res, rest, url, user)
+    }
 
     /* PATCH /v1/segments/:id */
     if (resource === 'segments' && rest.length === 1) {

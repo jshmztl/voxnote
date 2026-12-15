@@ -27,7 +27,15 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const data = await API.fetchMeetingDetail(route.params.id)
+    let data
+    try {
+      data = await API.fetchMeetingDetail(route.params.id)
+    } catch (err) {
+      /* 会议在别的设备创建、本机还没镜像时，先同步一次再读本地详情 */
+      if (err.code !== 40401) throw err
+      await API.fetchMeeting(route.params.id)
+      data = await API.fetchMeetingDetail(route.params.id)
+    }
     meeting.value = data.meeting
     detail.value = data
     tab.value = 'overview'

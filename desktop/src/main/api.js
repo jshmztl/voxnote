@@ -272,6 +272,80 @@ function setCurrentMeeting(db, meetingId, durationSec) {
   )
 }
 
+/* 服务端会议的本地镜像：会议元数据以服务端为准，详情/时间轴/导出仍读本机库 */
+function mirrorMeeting(db, payload) {
+  const id = String(payload.id || '').trim()
+  if (!id) return fail(40001, '缺少会议 id')
+  const values = {
+    title: String(payload.title || '会议'),
+    status: String(payload.status || 'scheduled'),
+    role: payload.role === 'member' ? 'member' : 'host',
+    day: String(payload.day || ''),
+    month: String(payload.month || ''),
+    started_at: String(payload.startedAt || ''),
+    duration_sec: Number(payload.durationSec) || 0,
+    participants: Number(payload.participants) || 0,
+    recording: bool(payload.recording),
+    captions: bool(payload.captions),
+    invite: payload.invite ? String(payload.invite) : null,
+    invite_code: payload.inviteCode ? String(payload.inviteCode) : null,
+    room_id: payload.roomId ? String(payload.roomId) : null,
+    meeting_no: payload.meetingNo ? String(payload.meetingNo) : null,
+    locked: bool(payload.locked)
+  }
+  const members = Array.isArray(payload.members)
+    ? payload.members.map((name) => String(name)).filter(Boolean).slice(0, 20)
+    : []
+
+  db.exec('BEGIN')
+  try {
+    const exists = db.prepare('SELECT id FROM meetings WHERE id = ?').get(id)
+    if (exists) {
+      const columns = Object.keys(values)
+      const assignments = columns.map((column) => `${column} = ?`).join(', ')
+      db.prepare(`UPDATE meetings SET ${assignments} WHERE id = ?`).run(
+        ...columns.map((column) => values[column]),
+        id
+      )
+    } else {
+      const seq = db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM meetings').get().seq
+      db.prepare(`
+        INSERT INTO meetings (
+          id, seq, title, status, role, day, month, started_at, duration_sec, participants, segments,
+          recording, captions, invite, invite_code, room_id, meeting_no, locked, progress, done_tracks, total_tracks
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
+      `).run(
+        id,
+        seq,
+        values.title,
+        values.status,
+        values.role,
+        values.day,
+        values.month,
+        values.started_at,
+        values.duration_sec,
+        values.participants,
+        values.recording,
+        values.captions,
+        values.invite,
+        values.invite_code,
+        values.room_id,
+        values.meeting_no,
+        values.locked
+      )
+    }
+    db.prepare('DELETE FROM meeting_members WHERE meeting_id = ?').run(id)
+    members.forEach((name, index) => {
+      db.prepare('INSERT INTO meeting_members (meeting_id, seq, name) VALUES (?, ?, ?)').run(id, index, name)
+    })
+    db.exec('COMMIT')
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+  return ok({ id })
+}
+
 /* 本地录音登记：文件在磁盘上，库里只存元信息 */
 function listRecordings(db, meetingId) {
   return db
@@ -412,6 +486,12 @@ function handleMeetings(db, method, rest, query) {
     if (row.locked) return fail(40303, '主持人已锁定会议，暂时无法加入')
     const built = rowToMeeting(db, row)
     return ok({ meetingId: built.id, meeting: built })
+  }
+
+  /* /v1/meetings/mirror：把服务端会议元数据同步到本机库 */
+  if (rest[0] === 'mirror' && rest.length === 1) {
+    if (method !== 'POST') return METHOD_NOT_ALLOWED()
+    return mirrorMeeting(db, query.body || {})
   }
 
   if (rest[0] === 'live' && rest.length === 1) {
