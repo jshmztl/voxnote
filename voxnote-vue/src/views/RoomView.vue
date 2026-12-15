@@ -5,9 +5,10 @@ import { showToast } from 'fluidpill'
 import TRTC from 'trtc-sdk-v5'
 import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
-import { activeMeeting } from '../data/session'
+import { activeMeeting, armedMeeting } from '../data/session'
 import { displayName, fetchRtcCredential } from '../data/auth'
-import { avatarColor } from '../utils/meeting'
+import { loadSettings } from '../data/settings'
+import { avatarColor, fmtMeetingNo } from '../utils/meeting'
 
 const route = useRoute()
 const router = useRouter()
@@ -30,6 +31,7 @@ const volumes = ref({})
 const selfMuted = ref(false)
 const connectionState = ref('')
 const roomReady = ref(false)
+const locking = ref(false)
 
 let subCursor = 0
 let trtc = null
@@ -43,14 +45,25 @@ const tabItems = [
   { label: '参会者', value: 'members' }
 ]
 
+const isHost = computed(() => Boolean(meeting.value && meeting.value.role === 'host'))
+const meetingNoText = computed(() => fmtMeetingNo(meeting.value && meeting.value.meetingNo) || '—')
+const locked = computed(() => Boolean(meeting.value && meeting.value.locked))
+
+/* 会前预览选好的麦克风直接带进会议 */
+const micId = computed(() => {
+  const value = loadSettings().mic
+  return value && value !== 'default' ? value : ''
+})
+
 const meta = computed(() => {
   if (!meeting.value) return []
   const items = [
-    { text: `房间 ${meeting.value.roomId || meeting.value.id}`, mono: true },
+    { text: `会议号 ${meetingNoText.value}`, mono: true },
     { text: fmtTime(elapsed.value), mono: true },
     { text: `${participants.value.length} 人 · 纯语音` },
     { text: meeting.value.languages || '中文（普通话）' }
   ]
+  if (locked.value) items.push({ text: '已锁定' })
   if (connectionState.value) items.push({ text: connectionState.value })
   return items
 })
@@ -194,11 +207,22 @@ async function enterRoom(target) {
     '进房'
   )
   await withTimeout(
-    trtc.startLocalAudio({ publish: true, audioQuality: 'speech' }),
+    trtc.startLocalAudio({
+      publish: true,
+      audioQuality: 'speech',
+      option: micId.value ? { microphoneId: micId.value } : undefined
+    }),
     25000,
     '打开麦克风'
   )
   roomReady.value = true
+
+  /* 会前预览勾了「入会时静音」就直接以静音状态进房 */
+  const startMuted = Boolean(loadSettings().autoMute)
+  if (startMuted) {
+    await trtc.muteLocalAudio().catch(() => {})
+    selfMuted.value = true
+  }
 
   participants.value = [
     {
@@ -206,7 +230,7 @@ async function enterRoom(target) {
       name: credential.displayName || displayName(),
       role: '主持人',
       c: '#0A84FF',
-      muted: false
+      muted: startMuted
     },
     ...participants.value
   ]
@@ -216,10 +240,25 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const target = route.query.id || activeMeeting.get()
-    if (!target) throw new Error('还没有选中的会议，请先在会议列表里新建或进入一场')
+    const target = route.params.id
+    if (!target) {
+      router.replace('/')
+      return
+    }
 
     let current = await API.fetchMeeting(target)
+    if (current.status === 'ready' || current.status === 'expired') {
+      showToast({ message: '这场会议已经结束', tone: 'info' })
+      router.replace(`/meetings/${current.id}`)
+      return
+    }
+
+    /* 没有经过会前预览就不允许直接进房，避免导航直达开出一场空会议 */
+    if (armedMeeting.get() !== current.id) {
+      router.replace(`/prejoin/${current.id}`)
+      return
+    }
+
     if (current.status !== 'live') {
       const started = await API.startMeeting(current.id)
       current = started.meeting
@@ -297,7 +336,9 @@ async function startLocalRecording() {
     return
   }
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: micId.value ? { deviceId: { exact: micId.value } } : true
+    })
     const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
       ? 'audio/webm;codecs=opus'
       : 'audio/webm'
@@ -375,6 +416,39 @@ async function copyLink() {
   inviteOpen.value = false
 }
 
+async function copyMeetingNo() {
+  const no = meeting.value && meeting.value.meetingNo
+  if (!no) {
+    showToast({ message: '这场会议没有会议号', tone: 'warning' })
+    return
+  }
+  try {
+    await navigator.clipboard.writeText(String(no))
+    showToast({ message: `会议号 ${fmtMeetingNo(no)} 已复制`, tone: 'success' })
+  } catch (e) {
+    showToast({ message: '复制失败，请手动记录会议号', tone: 'error' })
+  }
+}
+
+/* 锁定会议：锁定后其他人拿会议号也进不来，已在会中的不受影响 */
+async function toggleLock() {
+  if (!meeting.value || !isHost.value) return
+  locking.value = true
+  try {
+    const next = !locked.value
+    const data = await API.lockMeeting(meeting.value.id, next)
+    meeting.value = { ...meeting.value, ...data.meeting }
+    showToast({
+      message: next ? '会议已锁定，其他人无法加入' : '已解除锁定',
+      tone: next ? 'warning' : 'success'
+    })
+  } catch (e) {
+    showToast({ message: `操作失败：${e.message}`, tone: 'error' })
+  } finally {
+    locking.value = false
+  }
+}
+
 function teardown() {
   if (!trtc) return
   const current = trtc
@@ -387,38 +461,53 @@ function teardown() {
     .catch(() => {})
 }
 
+/* 收尾：先把本地录音落盘，再断开 TRTC */
+async function finishRecording() {
+  if (!recorder) return
+  try {
+    const saved = await stopLocalRecording()
+    if (saved) {
+      showToast({
+        message: `本地录音已保存（${Math.max(1, Math.round(saved.sizeBytes / 1024))} KB）`,
+        tone: 'success'
+      })
+    }
+  } catch (e) {
+    showToast({ message: `保存录音失败：${e.message}`, tone: 'error' })
+  }
+}
+
+/* 暂时离开：会议继续，允许再回来 */
 async function leaveMeeting() {
   leaveOpen.value = false
   const current = meeting.value
-
-  if (recorder) {
-    try {
-      const saved = await stopLocalRecording()
-      if (saved) {
-        showToast({
-          message: `本地录音已保存（${Math.max(1, Math.round(saved.sizeBytes / 1024))} KB）`,
-          tone: 'success'
-        })
-      }
-    } catch (e) {
-      showToast({ message: `保存录音失败：${e.message}`, tone: 'error' })
-    }
-  }
-
+  await finishRecording()
   teardown()
-  if (current) {
-    if (current.role === 'host') {
-      try {
-        await API.endMeeting(current.id, elapsed.value)
-        activeMeeting.set('')
-      } catch (e) {
-        showToast({ message: `结束会议失败：${e.message}`, tone: 'error' })
-      }
-    } else {
-      activeMeeting.set('')
-    }
-  }
+  armedMeeting.clear()
+  if (current) activeMeeting.set(current.id)
+  showToast({ message: '已离开会议，会议仍在进行', tone: 'info' })
   router.push('/')
+}
+
+/* 结束会议：主持人收尾，会议进入已完成状态 */
+async function endMeeting() {
+  leaveOpen.value = false
+  const current = meeting.value
+  await finishRecording()
+  teardown()
+  armedMeeting.clear()
+  if (!current) {
+    router.push('/')
+    return
+  }
+  try {
+    await API.endMeeting(current.id, elapsed.value)
+    showToast({ message: '会议已结束，录音与文字稿已保存', tone: 'success' })
+  } catch (e) {
+    showToast({ message: `结束会议失败：${e.message}`, tone: 'error' })
+  }
+  activeMeeting.set(current.id)
+  router.push(`/meetings/${current.id}`)
 }
 
 let timers = []
@@ -448,11 +537,23 @@ onBeforeUnmount(() => {
       <FpTag v-if="meeting && recording" type="danger" size="md">
         <span class="rec-dot-sm" />录音中
       </FpTag>
+      <FpButton v-if="meeting" variant="ghost" size="sm" @click="copyMeetingNo">
+        <Icon name="copy" :size="15" />{{ meetingNoText }}
+      </FpButton>
+      <FpButton
+        v-if="meeting && isHost"
+        variant="glass"
+        size="sm"
+        :loading="locking"
+        @click="toggleLock"
+      >
+        <Icon :name="locked ? 'unlock' : 'lock'" :size="15" />{{ locked ? '解除锁定' : '锁定会议' }}
+      </FpButton>
       <FpButton variant="glass" :disabled="!meeting" @click="inviteOpen = true">
         <Icon name="link" :size="16" />邀请
       </FpButton>
       <FpButton variant="danger" :disabled="!meeting" @click="leaveOpen = true">
-        <Icon name="phone-off" :size="16" />离开
+        <Icon name="phone-off" :size="16" />{{ isHost ? '结束' : '离开' }}
       </FpButton>
     </template>
   </PageHeader>
@@ -604,7 +705,7 @@ onBeforeUnmount(() => {
       </div>
       <button type="button" class="ctrl danger" @click="leaveOpen = true">
         <span class="ctrl-ico"><Icon name="phone-off" :size="20" /></span>
-        <span>离开</span>
+        <span>{{ isHost ? '结束' : '离开' }}</span>
       </button>
     </div>
   </template>
@@ -613,23 +714,44 @@ onBeforeUnmount(() => {
     <template #header>
       <h3 class="modal-title">邀请参会者</h3>
     </template>
-    <p class="modal-note">对方打开链接即可入会，无需注册。链接 24 小时内有效，仅限 10 人房间。</p>
+    <p class="modal-note">把会议号或链接发给对方，对方在首页输入会议号即可加入，无需注册。</p>
+    <div class="invite-no">
+      <div>
+        <span class="label">会议号</span>
+        <strong class="invite-no-value mono">{{ meetingNoText }}</strong>
+      </div>
+      <FpButton size="sm" variant="glass" @click="copyMeetingNo">
+        <Icon name="copy" :size="14" />复制
+      </FpButton>
+    </div>
     <div class="label">邀请链接</div>
     <FpInput v-model="inviteLink" readonly />
+    <p class="modal-note" style="margin: 12px 0 0">
+      {{ locked ? '当前已锁定会议，需先解除锁定对方才能加入。' : '链接长期有效，会议结束后自动失效。' }}
+    </p>
     <template #footer>
       <FpButton variant="ghost" @click="inviteOpen = false">关闭</FpButton>
       <FpButton variant="primary" @click="copyLink">复制链接</FpButton>
     </template>
   </FpModal>
 
-  <FpModal v-model:visible="leaveOpen" title="离开会议室">
+  <FpModal v-model:visible="leaveOpen" :title="isHost ? '结束会议' : '离开会议'">
     <template #header>
-      <h3 class="modal-title">离开会议室？</h3>
+      <h3 class="modal-title">{{ isHost ? '结束这场会议？' : '离开会议？' }}</h3>
     </template>
-    <p class="modal-note">你离开后会议继续，录音与实时字幕不会中断。主持人离开会结束整场会议。</p>
+    <p v-if="isHost" class="modal-note">
+      结束会议会停止所有录音与实时字幕，参会者一起退出，会议记录进入会后整理。
+      只想临时退出可以选「暂时离开」，会议会继续进行。
+    </p>
+    <p v-else class="modal-note">
+      离开后会议继续，录音与实时字幕不会中断。之后可以用会议号重新加入。
+    </p>
     <template #footer>
       <FpButton variant="ghost" @click="leaveOpen = false">取消</FpButton>
-      <FpButton variant="danger" @click="leaveMeeting">确认离开</FpButton>
+      <FpButton v-if="isHost" variant="glass" @click="leaveMeeting">暂时离开</FpButton>
+      <FpButton variant="danger" @click="isHost ? endMeeting() : leaveMeeting()">
+        {{ isHost ? '结束会议' : '离开会议' }}
+      </FpButton>
     </template>
   </FpModal>
 </template>

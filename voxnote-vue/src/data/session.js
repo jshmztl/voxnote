@@ -21,6 +21,34 @@ export const activeMeeting = {
   }
 }
 
+/* 会前进房许可：只有从会前预览点过「加入」才允许进入 /room，
+ * 用 sessionStorage 存，刷新保留、重开应用失效，避免导航直达空会议 */
+const ARM_KEY = 'voxnote-armed-meeting'
+
+export const armedMeeting = {
+  arm(id) {
+    try {
+      sessionStorage.setItem(ARM_KEY, String(id))
+    } catch (e) {
+      /* 隐私模式下忽略 */
+    }
+  },
+  get() {
+    try {
+      return sessionStorage.getItem(ARM_KEY) || ''
+    } catch (e) {
+      return ''
+    }
+  },
+  clear() {
+    try {
+      sessionStorage.removeItem(ARM_KEY)
+    } catch (e) {
+      /* 隐私模式下忽略 */
+    }
+  }
+}
+
 /**
  * 解析要操作的会议 ID：
  * 1. 路由 query.id

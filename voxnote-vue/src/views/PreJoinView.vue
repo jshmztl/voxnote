@@ -1,0 +1,403 @@
+<script setup>
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { showToast } from 'fluidpill'
+import PageHeader from '../components/PageHeader.vue'
+import { API } from '../data/api'
+import { activeMeeting, armedMeeting } from '../data/session'
+import { displayName } from '../data/auth'
+import { loadSettings, saveSettings } from '../data/settings'
+import { listAudioInputs, stopStream } from '../utils/audio'
+import { fmtMeetingNo } from '../utils/meeting'
+
+const route = useRoute()
+const router = useRouter()
+
+const meeting = ref(null)
+const loading = ref(true)
+const error = ref('')
+const joining = ref(false)
+const deviceError = ref('')
+
+const prefs = loadSettings()
+const mic = ref(prefs.mic || 'default')
+const muteOnJoin = ref(Boolean(prefs.autoMute))
+const recordOnJoin = ref(true)
+const captionOnJoin = ref(true)
+
+const deviceOptions = ref([{ label: '系统默认麦克风', value: 'default' }])
+
+const checks = ref([
+  { key: 'permission', label: '麦克风权限', value: '待授权', ok: false, icon: 'shield-check' },
+  { key: 'device', label: '输入设备', value: '—', ok: false, icon: 'mic' },
+  { key: 'echo', label: '回声消除', value: '—', ok: false, icon: 'check-circle' },
+  { key: 'network', label: '网络质量', value: '检测中…', ok: false, icon: 'wifi' },
+  { key: 'env', label: '环境噪声', value: '等待采样', ok: false, icon: 'volume-2' }
+])
+
+const level = ref(0)
+const rmsDb = ref(-100)
+let audioStream = null
+let audioCtx = null
+let analyser = null
+let rafId = null
+let sampleBuf = null
+
+const meterCount = 26
+const activeBars = computed(() => Math.round(level.value * meterCount))
+const dbText = computed(() => (rmsDb.value <= -99 ? '-∞ dB' : `${Math.round(rmsDb.value)} dB`))
+const permissionLabel = computed(() => {
+  const item = checks.value.find((entry) => entry.key === 'permission')
+  return item && item.ok ? '已授权' : '待授权'
+})
+
+const meta = computed(() => {
+  if (!meeting.value) return []
+  const items = []
+  if (meeting.value.meetingNo) items.push({ text: `会议号 ${fmtMeetingNo(meeting.value.meetingNo)}`, mono: true })
+  items.push({ text: meeting.value.role === 'host' ? '我主持' : '我参与' })
+  items.push({ text: meeting.value.members && meeting.value.members.length ? `主持人 ${meeting.value.members[0]}` : `主持人 ${displayName()}` })
+  items.push({ text: '纯语音' })
+  return items
+})
+
+const readyCount = computed(() => checks.value.filter((item) => item.ok).length)
+
+function setCheck(key, patch) {
+  const item = checks.value.find((entry) => entry.key === key)
+  if (item) Object.assign(item, patch)
+}
+
+function micIdOf(stream) {
+  if (!stream) return ''
+  const track = stream.getAudioTracks()[0]
+  const settings = track && track.getSettings ? track.getSettings() : {}
+  return settings.deviceId || ''
+}
+
+async function refreshDevices() {
+  try {
+    const inputs = await listAudioInputs()
+    if (inputs.length) {
+      deviceOptions.value = inputs.map((device) => ({
+        label: `${device.name} · ${device.kind}`,
+        value: device.id
+      }))
+    }
+  } catch (e) {
+    /* 无权限时保留默认项 */
+  }
+  const current = micIdOf(audioStream)
+  if (current && deviceOptions.value.some((item) => item.value === current)) {
+    mic.value = current
+  } else if (!deviceOptions.value.some((item) => item.value === mic.value)) {
+    mic.value = deviceOptions.value[0].value
+  }
+}
+
+let quietFrames = []
+let envReported = false
+
+function loop() {
+  rafId = requestAnimationFrame(loop)
+  if (!analyser) return
+  analyser.getFloatTimeDomainData(sampleBuf)
+  let sum = 0
+  for (let i = 0; i < sampleBuf.length; i += 1) sum += sampleBuf[i] * sampleBuf[i]
+  const rms = Math.sqrt(sum / sampleBuf.length)
+  level.value = level.value * 0.72 + Math.min(1, rms * 6) * 0.28
+  rmsDb.value = rms > 0.00001 ? 20 * Math.log10(rms) : -100
+
+  quietFrames.push(rms)
+  if (quietFrames.length > 240) quietFrames.shift()
+  if (!envReported && quietFrames.length >= 120) {
+    envReported = true
+    const sorted = [...quietFrames].sort((a, b) => a - b)
+    const floor = sorted[Math.floor(sorted.length * 0.1)]
+    const db = floor > 0.00001 ? 20 * Math.log10(floor) : -100
+    setCheck('env', { value: `${Math.round(db)} dB FS · ${db < -45 ? '安静' : '略高'}`, ok: db < -45 })
+  }
+}
+
+function closeMic() {
+  stopStream(audioStream)
+  audioStream = null
+  analyser = null
+}
+
+async function openMic(deviceId) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    deviceError.value = '当前环境不支持麦克风采集，请用桌面端或 localhost 打开'
+    return
+  }
+  closeMic()
+  try {
+    const exact = deviceId && deviceId !== 'default' ? { exact: deviceId } : undefined
+    audioStream = await navigator.mediaDevices.getUserMedia({
+      audio: { deviceId: exact, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    })
+    deviceError.value = ''
+    const track = audioStream.getAudioTracks()[0]
+    const settings = track && track.getSettings ? track.getSettings() : {}
+    setCheck('permission', { value: '已授权', ok: true })
+    setCheck('device', {
+      value: `${Math.round((settings.sampleRate || 48000) / 1000)} kHz · ${settings.channelCount || 1} 声道`,
+      ok: true
+    })
+    setCheck('echo', {
+      value: settings.echoCancellation === false ? '未启用' : '已启用',
+      ok: settings.echoCancellation !== false
+    })
+
+    if (!audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext
+      audioCtx = new Ctx()
+    }
+    if (audioCtx.state === 'suspended') audioCtx.resume()
+    analyser = audioCtx.createAnalyser()
+    analyser.fftSize = 1024
+    sampleBuf = new Float32Array(analyser.fftSize)
+    audioCtx.createMediaStreamSource(audioStream).connect(analyser)
+    if (!rafId) rafId = requestAnimationFrame(loop)
+    await refreshDevices()
+  } catch (err) {
+    const denied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError')
+    deviceError.value = denied
+      ? '麦克风权限被拒绝，请在系统设置里允许后重新检测'
+      : `无法打开麦克风：${err && err.message ? err.message : '未知错误'}`
+    setCheck('permission', { value: '未授权', ok: false })
+  }
+}
+
+async function probeNetwork() {
+  try {
+    const rtt = await API.ping()
+    setCheck('network', { value: `${rtt} ms · ${rtt < 120 ? '良好' : rtt < 300 ? '一般' : '较差'}`, ok: rtt < 300 })
+  } catch (e) {
+    setCheck('network', { value: '接口不可达', ok: false })
+  }
+}
+
+async function recheck() {
+  envReported = false
+  quietFrames = []
+  await probeNetwork()
+  await openMic(mic.value)
+  const failed = checks.value.filter((item) => !item.ok)
+  showToast({
+    message: failed.length ? `${failed.map((item) => item.label).join('、')} 需要处理` : '检测完成：设备与网络正常',
+    tone: failed.length ? 'warning' : 'success'
+  })
+}
+
+async function load() {
+  loading.value = true
+  error.value = ''
+  try {
+    const id = route.params.id
+    const current = await API.fetchMeeting(id)
+    if (current.status === 'ready' || current.status === 'expired') {
+      showToast({ message: '这场会议已经结束，可以查看会议记录', tone: 'info' })
+      router.replace(`/meetings/${current.id}`)
+      return
+    }
+    meeting.value = current
+    activeMeeting.set(current.id)
+    recordOnJoin.value = current.recording !== false
+    captionOnJoin.value = current.captions !== false
+    await openMic(mic.value)
+    await probeNetwork()
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    loading.value = false
+  }
+}
+
+async function join() {
+  if (!meeting.value) return
+  joining.value = true
+  try {
+    if (meeting.value.status === 'scheduled') {
+      await API.startMeeting(meeting.value.id)
+    }
+    saveSettings({ mic: mic.value, autoMute: muteOnJoin.value })
+    closeMic()
+    armedMeeting.arm(meeting.value.id)
+    router.push(`/room/${meeting.value.id}`)
+  } catch (e) {
+    showToast({ message: `加入失败：${e.message}`, tone: 'error' })
+  } finally {
+    joining.value = false
+  }
+}
+
+function cancel() {
+  closeMic()
+  router.push('/')
+}
+
+async function copyInvite() {
+  if (!meeting.value) return
+  const link = meeting.value.invite || `https://voxnote.app/j/${meeting.value.inviteCode || meeting.value.id}`
+  try {
+    await navigator.clipboard.writeText(link)
+    showToast({ message: '邀请链接已复制', tone: 'success' })
+  } catch (e) {
+    showToast({ message: '复制失败，请手动复制', tone: 'error' })
+  }
+}
+
+onMounted(load)
+
+onBeforeUnmount(() => {
+  if (rafId) cancelAnimationFrame(rafId)
+  rafId = null
+  closeMic()
+  if (audioCtx) {
+    audioCtx.close()
+    audioCtx = null
+  }
+})
+</script>
+
+<template>
+  <PageHeader
+    eyebrow="PRE-JOIN · 会前预览"
+    :title="meeting ? meeting.title : '会前预览'"
+    :meta="meta"
+    sub="确认麦克风与网络后再进入会议，检测只在本机进行，不会上传音频。"
+  >
+    <template #actions>
+      <FpButton variant="ghost" @click="cancel">取消</FpButton>
+      <FpButton variant="glass" :disabled="!meeting" @click="recheck">
+        <Icon name="refresh-cw" :size="16" />重新检测
+      </FpButton>
+    </template>
+  </PageHeader>
+
+  <div v-if="loading" class="state-panel">
+    <span class="spinner" />
+    <span>正在准备会前预览…</span>
+  </div>
+
+  <div v-else-if="error" class="state-panel error">
+    <Icon name="alert-triangle" :size="20" />
+    <strong>无法打开这场会议</strong>
+    <span>{{ error }}</span>
+    <div class="state-actions">
+      <FpButton size="sm" variant="glass" @click="load">重试</FpButton>
+      <FpButton size="sm" variant="ghost" @click="router.push('/')">返回首页</FpButton>
+    </div>
+  </div>
+
+  <div v-else-if="meeting" class="prejoin-grid">
+    <FpCard class="glass-card reveal" :bordered="false" shadow="never">
+      <div class="card-head">
+        <div>
+          <h2>麦克风</h2>
+          <p>说话时电平条应有明显起伏</p>
+        </div>
+        <FpTag :type="permissionLabel === '已授权' ? 'success' : 'warning'" size="sm">
+          {{ permissionLabel }}
+        </FpTag>
+      </div>
+
+      <div class="label">输入设备</div>
+      <FpSelect v-model="mic" :options="deviceOptions" @change="openMic" />
+
+      <div class="meter-row">
+        <div class="meter">
+          <i
+            v-for="index in meterCount"
+            :key="index"
+            :class="{
+              on: index <= activeBars,
+              hot: index <= activeBars && level > 0.86 && index > meterCount * 0.7
+            }"
+          />
+        </div>
+        <span class="meter-db mono">{{ dbText }}</span>
+      </div>
+
+      <div v-if="deviceError" class="prejoin-warn">
+        <Icon name="alert-triangle" :size="15" />
+        <span>{{ deviceError }}</span>
+      </div>
+
+      <div class="toggle-row">
+        <div>
+          <div class="t-label">入会时静音</div>
+          <div class="t-sub">先进房间旁听，需要发言时再取消静音</div>
+        </div>
+        <FpSwitch v-model="muteOnJoin" size="sm" />
+      </div>
+      <div class="toggle-row">
+        <div>
+          <div class="t-label">本地录音</div>
+          <div class="t-sub">
+            {{ meeting.recording === false ? '这场会议没有开启录音' : '只录自己的麦克风，文件保存在本机' }}
+          </div>
+        </div>
+        <FpSwitch v-model="recordOnJoin" size="sm" :disabled="meeting.recording === false" />
+      </div>
+      <div class="toggle-row">
+        <div>
+          <div class="t-label">实时字幕</div>
+          <div class="t-sub">会中显示逐句字幕，会在时间轴留下分段</div>
+        </div>
+        <FpSwitch v-model="captionOnJoin" size="sm" />
+      </div>
+
+      <div class="prejoin-join">
+        <FpButton class="prejoin-primary" variant="primary" size="lg" :loading="joining" @click="join">
+          {{ meeting.status === 'live' ? '回到会议' : '加入会议' }}
+        </FpButton>
+        <span class="prejoin-hint">
+          {{ readyCount }}/{{ checks.length }} 项检测通过，{{ meeting.status === 'live' ? '会议已在进行中' : '加入后会议立即开始' }}
+        </span>
+      </div>
+    </FpCard>
+
+    <FpCard class="glass-card reveal" :bordered="false" shadow="never">
+      <div class="card-head">
+        <div>
+          <h2>会前自检</h2>
+          <p>进入会议前自动检测一次</p>
+        </div>
+        <FpTag :type="readyCount === checks.length ? 'success' : 'warning'" size="sm">
+          {{ readyCount }}/{{ checks.length }} 通过
+        </FpTag>
+      </div>
+
+      <div class="checklist">
+        <div v-for="item in checks" :key="item.key" class="check-item" :class="{ warn: !item.ok }">
+          <span class="ico-slot"><Icon :name="item.icon" :size="16" /></span>
+          <span>{{ item.label }}</span>
+          <span class="check-val">{{ item.value }}</span>
+        </div>
+      </div>
+
+      <div class="divider" />
+
+      <div class="prejoin-info">
+        <div class="info-row">
+          <span>会议号</span>
+          <strong class="mono">{{ meeting.meetingNo ? fmtMeetingNo(meeting.meetingNo) : '—' }}</strong>
+        </div>
+        <div class="info-row">
+          <span>主持人</span>
+          <strong>{{ meeting.members && meeting.members.length ? meeting.members[0] : displayName() }}</strong>
+        </div>
+        <div class="info-row">
+          <span>身份</span>
+          <strong>{{ meeting.role === 'host' ? '主持人' : '参会者' }}</strong>
+        </div>
+        <div class="info-row">
+          <span>邀请</span>
+          <button type="button" class="link-btn" @click="copyInvite">复制邀请链接</button>
+        </div>
+      </div>
+    </FpCard>
+  </div>
+</template>

@@ -1299,3 +1299,72 @@ html[data-theme="dark"] .modal-mask { background: rgba(0, 0, 0, 0.55); }
   animation: spin 0.9s linear infinite;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* ---- 首页：加入会议 / 发起会议 ---- */
+.home-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
+  gap: 16px;
+  margin-bottom: 22px;
+}
+.hero-card { padding: 20px 22px; display: flex; flex-direction: column; gap: 14px; }
+.hero-head { display: flex; gap: 12px; align-items: flex-start; }
+.hero-head h2 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -0.01em; }
+.hero-head p { margin: 4px 0 0; font-size: 12px; line-height: 1.6; color: var(--color-text-tertiary); }
+.hero-ico {
+  width: 38px; height: 38px; border-radius: 12px;
+  display: grid; place-items: center; flex: 0 0 auto;
+  background: var(--color-accent-soft); color: var(--color-accent);
+}
+.hero-ico.accent { background: var(--color-success-soft); color: var(--color-success); }
+.join-row { display: flex; align-items: center; gap: 10px; }
+.join-row .fp-field, .join-row .fp-input-wrap { flex: 1; }
+.hero-hint { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--color-text-tertiary); }
+.start-body { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.start-meta { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--color-text-tertiary); }
+.start-meta .mono { font-size: 13px; color: var(--color-text-secondary); }
+.section-head { display: flex; align-items: baseline; justify-content: space-between; margin: 4px 0 10px; }
+.section-head h2 { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
+.section-sub { font-size: 11.5px; color: var(--color-text-tertiary); }
+
+/* ---- 会前预览 ---- */
+.prejoin-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
+  gap: 16px;
+  align-items: start;
+}
+.prejoin-warn {
+  display: flex; align-items: center; gap: 8px;
+  margin-top: 12px; padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--color-warning-soft);
+  color: var(--color-warning);
+  font-size: 12px;
+}
+.prejoin-join {
+  margin-top: 18px; padding-top: 16px;
+  border-top: 1px solid var(--color-border);
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+}
+.prejoin-primary { width: 100%; justify-content: center; }
+.prejoin-hint { font-size: 11.5px; color: var(--color-text-tertiary); }
+.prejoin-info { display: flex; flex-direction: column; gap: 10px; }
+.info-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12.5px; }
+.info-row > span { color: var(--color-text-tertiary); }
+.info-row strong { font-weight: 500; }
+
+/* ---- 会议中：邀请面板的会议号 ---- */
+.invite-no {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 14px; margin-bottom: 16px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--r-md);
+}
+.invite-no .label { margin-bottom: 2px; }
+.invite-no-value { font-size: 20px; letter-spacing: 0.06em; }
+
+@media (max-width: 1080px) {
+  .home-hero { grid-template-columns: 1fr; }
+  .prejoin-grid { grid-template-columns: 1fr; }
+}

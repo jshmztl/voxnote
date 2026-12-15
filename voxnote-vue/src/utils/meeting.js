@@ -33,3 +33,11 @@ export function fmtDuration(seconds) {
   if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 }
+
+/* 9 位会议号按 3-3-3 分组，便于口头播报 */
+export function fmtMeetingNo(no) {
+  const digits = String(no || '').replace(/\D/g, '')
+  if (!digits) return ''
+  if (digits.length !== 9) return digits
+  return `${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 9)}`
+}
