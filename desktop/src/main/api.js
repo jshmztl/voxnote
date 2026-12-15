@@ -6,6 +6,7 @@
 import { getDatabase } from './db.js'
 import { buildMeetingDetail } from '../../../server/detail.js'
 import { buildSrt, buildAss } from '../../../server/exporters.js'
+import { newMeetingNo, parseJoinCode } from '../../../server/meetingNo.js'
 
 function pad(value) {
   return String(value).padStart(2, '0')
@@ -110,6 +111,8 @@ function rowToMeeting(db, row) {
   if (row.invite !== null) meeting.invite = row.invite
   if (row.invite_code !== null) meeting.inviteCode = row.invite_code
   if (row.room_id !== null) meeting.roomId = row.room_id
+  if (row.meeting_no !== null) meeting.meetingNo = row.meeting_no
+  if (row.locked !== null) meeting.locked = Boolean(row.locked)
   meeting.members = meetingMembers(db, row.id)
   return meeting
 }
@@ -177,13 +180,17 @@ function createMeeting(db, body) {
   const hh = pad(now.getHours())
   const mm = pad(now.getMinutes())
   const id = `m_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${hh}${mm}${pad(now.getSeconds())}`
-  const roomId = `m_${String(now.getTime()).slice(-6)}`
+  const taken = db
+    .prepare('SELECT meeting_no FROM meetings WHERE meeting_no IS NOT NULL')
+    .all()
+    .map((row) => row.meeting_no)
+  const meetingNo = newMeetingNo(taken)
   const inviteCode = randomCode(6)
   const host = typeof body.host === 'string' && body.host.trim() ? body.host.trim() : '我'
 
   const meeting = {
     id,
-    title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : '未命名会议',
+    title: (typeof body.title === 'string' && body.title.trim()) || `${host}的会议`,
     status: 'scheduled',
     role: 'host',
     day: String(now.getDate()),
@@ -195,7 +202,9 @@ function createMeeting(db, body) {
     recording: Boolean(body.recording),
     captions: Boolean(body.captions),
     inviteCode,
-    roomId,
+    meetingNo,
+    roomId: meetingNo,
+    locked: false,
     invite: `https://voxnote.app/j/${inviteCode}`,
     members: [host]
   }
@@ -206,8 +215,8 @@ function createMeeting(db, body) {
     db.prepare(`
       INSERT INTO meetings (
         id, seq, title, status, role, day, month, started_at, duration_sec, participants, segments,
-        recording, captions, invite, invite_code, room_id, progress, done_tracks, total_tracks
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        recording, captions, invite, invite_code, room_id, meeting_no, locked, progress, done_tracks, total_tracks
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       meeting.id,
       seq,
@@ -225,6 +234,8 @@ function createMeeting(db, body) {
       meeting.invite,
       meeting.inviteCode,
       meeting.roomId,
+      meeting.meetingNo,
+      bool(meeting.locked),
       null,
       null,
       null
@@ -238,7 +249,7 @@ function createMeeting(db, body) {
     throw err
   }
 
-  return { meetingId: id, roomId, inviteCode, meeting }
+  return { meetingId: id, roomId: meeting.roomId, inviteCode, meetingNo, meeting }
 }
 
 function bool(value) {
@@ -297,7 +308,8 @@ function endMeeting(db, meeting, body) {
   const updated = updateMeeting(db, meeting.id, {
     status: 'ready',
     duration_sec: durationSec,
-    participants: Math.max(1, meetingMembers(db, meeting.id).length)
+    participants: Math.max(1, meetingMembers(db, meeting.id).length),
+    locked: 0
   })
   setCurrentMeeting(db, '', durationSec)
   return ok({ meeting: updated })
@@ -389,12 +401,16 @@ function handleMeetings(db, method, rest, query) {
 
   if (rest[0] === 'join' && rest.length === 1) {
     if (method !== 'POST') return METHOD_NOT_ALLOWED()
-    const code = String((query.body || {}).code || '').trim()
-    const meeting = code
-      ? db.prepare('SELECT * FROM meetings WHERE invite_code = ? OR id = ?').get(code, code)
+    const raw = String((query.body || {}).code || '').trim()
+    const code = parseJoinCode(raw)
+    const row = code
+      ? db
+          .prepare('SELECT * FROM meetings WHERE meeting_no = ? OR invite_code = ? OR id = ?')
+          .get(code, code, raw)
       : null
-    if (!meeting) return fail(40403, '邀请码无效或已过期')
-    const built = rowToMeeting(db, meeting)
+    if (!row) return fail(40403, '会议号或邀请码无效，请与主持人确认')
+    if (row.locked) return fail(40303, '主持人已锁定会议，暂时无法加入')
+    const built = rowToMeeting(db, row)
     return ok({ meetingId: built.id, meeting: built })
   }
 
@@ -446,6 +462,12 @@ function handleMeetings(db, method, rest, query) {
     if (sub === 'end') {
       if (method !== 'POST') return METHOD_NOT_ALLOWED()
       return endMeeting(db, meeting, query.body || {})
+    }
+
+    if (sub === 'lock') {
+      if (method !== 'POST') return METHOD_NOT_ALLOWED()
+      const locked = Boolean((query.body || {}).locked)
+      return ok({ meeting: updateMeeting(db, meeting.id, { locked: bool(locked) }) })
     }
 
     if (sub === 'timeline') {

@@ -6,6 +6,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { app } from 'electron'
+import { newMeetingNo } from '../../../server/meetingNo.js'
 
 const DB_FILE = 'voxnote.sqlite3'
 
@@ -42,6 +43,8 @@ CREATE TABLE IF NOT EXISTS meetings (
   invite TEXT,
   invite_code TEXT,
   room_id TEXT,
+  meeting_no TEXT,
+  locked INTEGER,
   progress INTEGER,
   done_tracks INTEGER,
   total_tracks INTEGER
@@ -125,6 +128,29 @@ function purgeLegacySeed(database) {
   }
 }
 
+/* 老库升级：补上会议号与锁定字段，并给已有会议补发会议号 */
+function ensureMeetingColumns(database) {
+  const columns = database
+    .prepare('PRAGMA table_info(meetings)')
+    .all()
+    .map((row) => row.name)
+  if (!columns.includes('meeting_no')) database.exec('ALTER TABLE meetings ADD COLUMN meeting_no TEXT')
+  if (!columns.includes('locked')) database.exec('ALTER TABLE meetings ADD COLUMN locked INTEGER')
+
+  const taken = database
+    .prepare('SELECT meeting_no FROM meetings WHERE meeting_no IS NOT NULL AND meeting_no <> ?')
+    .all('')
+    .map((row) => row.meeting_no)
+  database
+    .prepare('SELECT id FROM meetings WHERE meeting_no IS NULL OR meeting_no = ?')
+    .all('')
+    .forEach((row) => {
+      const no = newMeetingNo(taken)
+      taken.push(no)
+      database.prepare('UPDATE meetings SET meeting_no = ?, room_id = COALESCE(NULLIF(room_id, ?), ?) WHERE id = ?').run(no, '', no, row.id)
+    })
+}
+
 /* 当前进行中的会议游标：首次启动写入空值，时间轴/导出页据此兜底 */
 function ensureDefaults(database) {
   const row = database.prepare('SELECT value FROM meta WHERE key = ?').get('current_meeting')
@@ -144,6 +170,7 @@ export function initDatabase() {
   db.exec('PRAGMA foreign_keys = ON;')
   db.exec(SCHEMA)
   purgeLegacySeed(db)
+  ensureMeetingColumns(db)
   ensureDefaults(db)
 
   console.log(`[voxnote] sqlite ready: ${dbPath}`)
