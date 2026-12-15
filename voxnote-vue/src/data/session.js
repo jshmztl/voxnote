@@ -1,6 +1,4 @@
-/* 当前操作的会议：时间轴 / 导出等页面没有路由参数时用它兜底 */
-import { API } from './api'
-
+/* 当前操作的会议：进入会议详情 / 校对 / 导出时记录，方便其它页面兜底 */
 const KEY = 'voxnote-active-meeting'
 
 export const activeMeeting = {
@@ -59,36 +57,4 @@ export const armedMeeting = {
       /* 隐私模式下忽略 */
     }
   }
-}
-
-/**
- * 解析要操作的会议 ID：
- * 1. 路由 query.id
- * 2. 上次打开的会议（且服务端仍存在）
- * 3. 列表里第一场有数据的会议
- */
-export async function resolveMeetingId(queryId) {
-  if (queryId) return String(queryId)
-
-  const saved = activeMeeting.get()
-  if (saved) {
-    try {
-      await API.fetchMeeting(saved)
-      return saved
-    } catch (e) {
-      activeMeeting.set('')
-    }
-  }
-
-  const list = await API.fetchMeetings()
-  const pick =
-    list.find((item) => item.status === 'live') ||
-    list.find((item) => item.status === 'ready' && (item.segments || 0) > 0) ||
-    list.find((item) => item.status === 'processing') ||
-    list.find((item) => item.status === 'ready') ||
-    list[0]
-
-  if (!pick) throw new Error('暂无会议数据，请先新建一场会议')
-  activeMeeting.set(pick.id)
-  return pick.id
 }

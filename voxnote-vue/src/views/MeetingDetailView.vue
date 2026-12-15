@@ -215,11 +215,15 @@ function replay(asset) {
         <FpButton variant="primary" @click="router.push(`/prejoin/${meeting.id}`)">加入会议</FpButton>
       </template>
       <template v-else-if="meeting.status === 'processing'">
-        <FpButton variant="glass" @click="router.push('/timeline')">查看进度</FpButton>
+        <FpButton variant="glass" @click="router.push(`/meetings/${meeting.id}/timeline`)">
+          查看进度
+        </FpButton>
       </template>
       <template v-else-if="meeting.status === 'ready'">
-        <FpButton variant="ghost" @click="router.push('/timeline')">查看纪要</FpButton>
-        <FpButton variant="primary" @click="router.push('/export')">
+        <FpButton variant="ghost" @click="router.push(`/meetings/${meeting.id}/timeline`)">
+          时间轴校对
+        </FpButton>
+        <FpButton variant="primary" @click="router.push(`/meetings/${meeting.id}/export`)">
           <Icon name="download" :size="16" />导出
         </FpButton>
       </template>

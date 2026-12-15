@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
-import { resolveMeetingId } from '../data/session'
+import { activeMeeting } from '../data/session'
 import { fmtDuration } from '../utils/meeting'
 
 const route = useRoute()
@@ -201,8 +201,15 @@ async function rerun() {
 async function load() {
   loading.value = true
   error.value = ''
+  const id = String(route.params.id || '')
+  if (!id) {
+    loading.value = false
+    error.value = '缺少会议 ID，请从会议详情进入'
+    return
+  }
+  meetingId.value = id
+  activeMeeting.set(id)
   try {
-    meetingId.value = await resolveMeetingId(route.query.id)
     const data = await API.fetchTimeline(meetingId.value, 'post')
     meeting.value = data.meeting
     participants.value = data.participants || []
@@ -232,6 +239,8 @@ watch(
   { immediate: true }
 )
 
+watch(() => route.params.id, load)
+
 onMounted(load)
 
 onBeforeUnmount(() => {
@@ -240,18 +249,24 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <RouterLink :to="`/meetings/${route.params.id}`" class="back-link">
+    <Icon name="chevron-left" :size="14" />会议详情
+  </RouterLink>
+
   <PageHeader
-    eyebrow="STEP 03 · 会后处理"
+    eyebrow="MEETING · 校对"
     title="时间轴校对"
-    :sub="meeting
-      ? `${meeting.title} · ${segments.length} 段字幕，其中 ${segments.length - pending} 段已定稿。实时与会后两套结果并列保留。`
-      : '逐人音轨对齐后，人工定稿为权威版本。'"
+    :sub="meeting ? `${meeting.title} · ${segments.length} 段字幕，${segments.length - pending} 段已定稿` : ''"
   >
     <template #actions>
       <FpButton variant="glass" :loading="rerunning" :disabled="!meetingId" @click="rerun">
         <Icon name="refresh-cw" :size="16" />重跑识别
       </FpButton>
-      <FpButton variant="primary" :disabled="!meetingId" @click="router.push({ path: '/export', query: { id: meetingId } })">
+      <FpButton
+        variant="primary"
+        :disabled="!meetingId"
+        @click="router.push(`/meetings/${route.params.id}/export`)"
+      >
         导出<Icon name="chevron-right" :size="16" />
       </FpButton>
     </template>

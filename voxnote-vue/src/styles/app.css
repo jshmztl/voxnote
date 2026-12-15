@@ -175,11 +175,10 @@ html[data-theme="dark"] .brand-mark {
 .brand-mark img { width: 100%; height: 100%; border-radius: inherit; display: block; object-fit: cover; }
 .brand-text strong { display: block; font-size: 16.5px; font-weight: 700; letter-spacing: 0.06em; }
 
-.nav-label { font-size: 10px; letter-spacing: 0.16em; color: var(--color-text-tertiary); padding: 0 10px 9px; text-transform: uppercase; }
 .nav-list { display: flex; flex-direction: column; gap: 3px; }
 .nav-item {
   display: grid;
-  grid-template-columns: 20px 20px 1fr;
+  grid-template-columns: 20px 1fr;
   align-items: center;
   gap: 9px;
   padding: 10px 12px;
@@ -199,8 +198,6 @@ html[data-theme="dark"] .brand-mark {
   font-weight: 600;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45);
 }
-.nav-num { font-family: var(--font-mono); font-style: normal; font-size: 9.5px; color: var(--color-text-tertiary); letter-spacing: 0.03em; }
-.nav-item.active .nav-num { color: var(--color-accent); opacity: 0.7; }
 
 .nav-foot { margin-top: auto; display: flex; flex-direction: column; gap: 10px; padding-top: 14px; }
 .nav-status {
@@ -961,9 +958,8 @@ html[data-theme="dark"] .modal-mask { background: rgba(0, 0, 0, 0.55); }
 @media (max-width: 900px) {
   :root { --nav-w: 74px; --nav-gap: 10px; }
   .brand { justify-content: center; padding-bottom: 18px; }
-  .brand-text, .nav-label, .nav-status, .nav-user-meta, .theme-seg { display: none; }
+  .brand-text, .nav-status, .nav-user-meta, .theme-seg { display: none; }
   .nav-item { grid-template-columns: 1fr; justify-items: center; padding: 12px 0; }
-  .nav-num { display: none; }
   .nav-user { flex-direction: column; gap: 8px; }
   .main { padding: 22px 18px 40px; }
   .page-head { flex-direction: column; align-items: flex-start; }

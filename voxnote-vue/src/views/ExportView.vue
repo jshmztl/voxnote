@@ -1,10 +1,10 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
-import { resolveMeetingId } from '../data/session'
+import { activeMeeting } from '../data/session'
 
 const route = useRoute()
 const router = useRouter()
@@ -210,8 +210,15 @@ function historyIcon(type) {
 async function load() {
   loading.value = true
   error.value = ''
+  const id = String(route.params.id || '')
+  if (!id) {
+    loading.value = false
+    error.value = '缺少会议 ID，请从会议详情进入'
+    return
+  }
+  meetingId.value = id
+  activeMeeting.set(id)
   try {
-    meetingId.value = await resolveMeetingId(route.query.id)
     const [timeline, exports] = await Promise.all([
       API.fetchTimeline(meetingId.value),
       API.listExports(meetingId.value)
@@ -227,19 +234,26 @@ async function load() {
   }
 }
 
+watch(() => route.params.id, load)
+
 onMounted(load)
 </script>
 
 <template>
+  <RouterLink :to="`/meetings/${route.params.id}`" class="back-link">
+    <Icon name="chevron-left" :size="14" />会议详情
+  </RouterLink>
+
   <PageHeader
-    eyebrow="STEP 04 · 输出"
+    eyebrow="MEETING · 输出"
     title="导出"
-    :sub="meeting
-      ? `${meeting.title} · ${segments.length} 段字幕，其中 ${finalized} 段已定稿。未定稿段落将使用自动校正结果。`
-      : '根据定稿结果生成字幕文件。'"
+    :sub="meeting ? `${meeting.title} · ${segments.length} 段字幕，${finalized} 段已定稿` : ''"
   >
     <template #actions>
-      <FpButton variant="ghost" @click="router.push({ path: '/timeline', query: { id: meetingId } })">
+      <FpButton
+        variant="ghost"
+        @click="router.push(`/meetings/${route.params.id}/timeline`)"
+      >
         <Icon name="skip-back" :size="16" />返回时间轴
       </FpButton>
     </template>
