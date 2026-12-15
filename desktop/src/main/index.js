@@ -2,6 +2,7 @@
 import { app, Menu } from 'electron'
 import { createMainWindow, getMainWindow } from './window.js'
 import { registerIpc } from './ipc.js'
+import { initDatabase, closeDatabase } from './db.js'
 
 const APP_ID = 'com.voxnote.desktop'
 
@@ -25,12 +26,17 @@ if (!hasLock) {
     // 生产态移除菜单栏；开发态保留默认菜单便于使用 DevTools 快捷键
     if (app.isPackaged) Menu.setApplicationMenu(null)
 
+    initDatabase()
     registerIpc()
     createMainWindow()
 
     app.on('activate', () => {
       if (!getMainWindow()) createMainWindow()
     })
+  })
+
+  app.on('will-quit', () => {
+    closeDatabase()
   })
 
   app.on('window-all-closed', () => {
