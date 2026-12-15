@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TRTC × Electron 兼容性 POC（file:// 静态版）</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="poc"></div>
+
+  <!--
+    file:// 版本刻意不使用任何打包器：
+    1. UMD 版 trtc.js 是官方"手动下载 SDK 包"的接入方式，普通 <script> 即可加载；
+    2. 绕过 file:// 下 ES Module 被 CORS 拦截的问题（见报告结论）。
+  -->
+  <script src="./suite.js"></script>
+  <script src="./ui.js"></script>
+  <script src="./vendor/trtc.js"></script>
+  <script src="./boot-umd.js"></script>
+</body>
+</html>

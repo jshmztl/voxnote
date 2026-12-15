@@ -11,6 +11,14 @@ node_modules/
 .env.local
 .env.*.local
 
+# desktop POC 的生成物（源码之外的依赖、构建产物、运行报告）
+/desktop/dist/
+/desktop/static/
+/desktop/reports/
+/desktop/assets/
+/desktop/renderer/public/vendor/
+/desktop/renderer/public/trtc-assets/
+
 # 日志与系统文件
 *.log
 .DS_Store

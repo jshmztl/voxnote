@@ -1,0 +1,29 @@
+{
+  "name": "voxnote-desktop-poc",
+  "private": true,
+  "version": "0.1.0",
+  "description": "TRTC Web SDK 在 Electron 中的兼容性 POC（不进入业务构建）",
+  "type": "module",
+  "main": "main.js",
+  "scripts": {
+    "poc": "node scripts/run.mjs --mode=all",
+    "poc:dev": "node scripts/run.mjs --mode=dev",
+    "poc:dev-lan": "node scripts/run.mjs --mode=dev-lan",
+    "poc:file": "node scripts/run.mjs --mode=file",
+    "poc:file-esm": "node scripts/run.mjs --mode=file-esm",
+    "poc:app": "node scripts/run.mjs --mode=app",
+    "poc:app-dev": "node scripts/run.mjs --mode=app-dev",
+    "poc:app-file": "node scripts/run.mjs --mode=app-file",
+    "poc:perm": "node scripts/run.mjs --mode=dev --perm=none",
+    "build": "vite build",
+    "prepare:static": "node scripts/prepare-static.mjs",
+    "start": "node scripts/run.mjs --mode=dev --interactive"
+  },
+  "dependencies": {
+    "trtc-sdk-v5": "5.21.3"
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "vite": "^8.4.3"
+  }
+}
