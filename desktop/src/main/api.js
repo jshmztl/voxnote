@@ -261,6 +261,24 @@ function setCurrentMeeting(db, meetingId, durationSec) {
   )
 }
 
+/* 本地录音登记：文件在磁盘上，库里只存元信息 */
+function listRecordings(db, meetingId) {
+  return db
+    .prepare('SELECT * FROM recordings WHERE meeting_id = ? ORDER BY created_at DESC')
+    .all(meetingId)
+    .map((row) => ({
+      id: row.id,
+      userId: row.user_id,
+      path: row.file_path,
+      fileName: String(row.file_path).split(/[\\/]/).pop(),
+      mimeType: row.mime_type,
+      sizeBytes: row.size_bytes,
+      durationSec: row.duration_sec,
+      startedAt: row.started_at,
+      createdAt: row.created_at
+    }))
+}
+
 function startMeeting(db, meeting) {
   const now = new Date()
   const updated = updateMeeting(db, meeting.id, {
@@ -415,7 +433,8 @@ function handleMeetings(db, method, rest, query) {
         stats: detail.stats,
         participants: detail.participants,
         assets: detail.assets,
-        events: detail.events
+        events: detail.events,
+        recordings: listRecordings(db, meeting.id)
       })
     }
 

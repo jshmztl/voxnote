@@ -21,6 +21,11 @@ contextBridge.exposeInMainWorld('voxnote', {
     // 结果落盘仅当启动时显式给了 VOXNOTE_POC_REPORT 路径
     saveReport: (report) => ipcRenderer.invoke('poc:report', report)
   },
+  recording: {
+    // 本地录音：音频块整段交给主进程落盘，返回 { id, path, sizeBytes, durationSec }
+    save: (meta, chunk) => ipcRenderer.invoke('recording:save', meta, chunk),
+    reveal: (filePath) => ipcRenderer.invoke('recording:reveal', filePath)
+  },
   window: {
     minimize: () => ipcRenderer.send('window:minimize'),
     toggleMaximize: () => ipcRenderer.send('window:toggle-maximize'),
