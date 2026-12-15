@@ -3,6 +3,7 @@
  * 后续 RTC / 录音 / 数据库等能力统一在 src/main/ipc.js 扩展，不在此文件扩散。
  */
 import { app, BrowserWindow, shell } from 'electron'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { APP_ORIGIN } from './protocol.js'
 
@@ -18,6 +19,9 @@ const isDev = isDevRuntime && Boolean(DEV_SERVER_URL)
 const isPocMode = isDevRuntime && process.env.VOXNOTE_POC === '1'
 
 let mainWindow = null
+
+/* 开发态任务栏 / 窗口图标；打包后的图标由 electron-builder 写进 exe */
+const WINDOW_ICON = join(__dirname, '../../build/icon.png')
 
 function isExternal(url) {
   return /^https?:\/\//i.test(url)
@@ -43,6 +47,7 @@ export function createMainWindow() {
     show: false,
     backgroundColor: isPocMode ? '#0b0d12' : '#f5f7fb',
     title: isPocMode ? 'TRTC 兼容性 POC' : '声笺 VOXNOTE',
+    icon: existsSync(WINDOW_ICON) ? WINDOW_ICON : undefined,
     autoHideMenuBar: true,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
