@@ -346,6 +346,21 @@ function mirrorMeeting(db, payload) {
   return ok({ id })
 }
 
+/* 删除本机镜像：服务端会议删掉后，本地库里对应的成员、录音登记一起清掉 */
+function deleteLocalMeeting(db, meeting) {
+  db.exec('BEGIN')
+  try {
+    db.prepare('DELETE FROM meeting_members WHERE meeting_id = ?').run(meeting.id)
+    db.prepare('DELETE FROM recordings WHERE meeting_id = ?').run(meeting.id)
+    db.prepare('DELETE FROM meetings WHERE id = ?').run(meeting.id)
+    db.exec('COMMIT')
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+  return ok({ id: meeting.id })
+}
+
 /* 本地录音登记：文件在磁盘上，库里只存元信息 */
 function listRecordings(db, meetingId) {
   return db
@@ -512,6 +527,10 @@ function handleMeetings(db, method, rest, query) {
   const meeting = findMeeting(db, rest[0])
 
   if (rest.length === 1) {
+    if (method === 'DELETE') {
+      if (!meeting) return fail(40401, '会议不存在')
+      return deleteLocalMeeting(db, meeting)
+    }
     if (method !== 'GET') return METHOD_NOT_ALLOWED()
     if (!meeting) return fail(40401, '会议不存在')
     return ok(meeting)

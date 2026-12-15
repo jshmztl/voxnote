@@ -93,7 +93,8 @@ async function request(path, { method = 'GET', body, timeout = DEFAULT_TIMEOUT }
 export const http = {
   get: (path, options) => request(path, options),
   post: (path, body, options) => request(path, { ...options, method: 'POST', body }),
-  patch: (path, body, options) => request(path, { ...options, method: 'PATCH', body })
+  patch: (path, body, options) => request(path, { ...options, method: 'PATCH', body }),
+  delete: (path, options) => request(path, { ...options, method: 'DELETE' })
 }
 
 /* 账号与入会凭证固定在服务端：桌面端也直连 HTTP，不走主进程 IPC */

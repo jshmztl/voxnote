@@ -226,6 +226,25 @@ export function listMeetingNos() {
   return db.prepare('SELECT meeting_no FROM meetings WHERE meeting_no IS NOT NULL').all().map((row) => row.meeting_no)
 }
 
+/* 删除会议：字幕、片段、导出、成员一并清掉，导出文件按外键级联 */
+export function deleteMeeting(id) {
+  const target = String(id || '')
+  db.exec('BEGIN')
+  try {
+    db.prepare('DELETE FROM subtitles WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM segments WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM export_files WHERE export_id IN (SELECT id FROM exports WHERE meeting_id = ?)').run(target)
+    db.prepare('DELETE FROM exports WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM meeting_members WHERE meeting_id = ?').run(target)
+    const result = db.prepare('DELETE FROM meetings WHERE id = ?').run(target)
+    db.exec('COMMIT')
+    return result.changes > 0
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+}
+
 export function insertMeeting(meeting) {
   const nextSeq = db.prepare('SELECT COALESCE(MIN(seq), 0) - 1 AS seq FROM meetings').get().seq
   db.exec('BEGIN')

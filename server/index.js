@@ -6,6 +6,7 @@ import { buildMeetingDetail } from './detail.js'
 import { buildSrt, buildAss } from './exporters.js'
 import {
   addMeetingMember,
+  deleteMeeting,
   findExport,
   findLiveMeetingForUser,
   findMeetingByCode,
@@ -228,6 +229,14 @@ async function handleMeetings(req, res, rest, url, user) {
 
   /* /v1/meetings/:id */
   if (rest.length === 1) {
+    if (method === 'DELETE') {
+      if (!meeting) return sendError(res, 404, 40401, '会议不存在')
+      if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以删除会议')
+      if (meeting.status === 'live') return sendError(res, 400, 40001, '请先结束会议再删除')
+      deleteMeeting(meeting.id)
+      if (getCurrentMeeting().id === meeting.id) setCurrentMeeting('', 0)
+      return sendOk(res, { id: meeting.id })
+    }
     if (method !== 'GET') return methodNotAllowed(res)
     if (!meeting) return sendError(res, 404, 40401, '会议不存在')
     if (!isMember(meeting, user)) return forbidden(res)
