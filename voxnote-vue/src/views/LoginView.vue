@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import { login, register } from '../data/auth'
 import { API_BASE } from '../data/http'
+import logoUrl from '../assets/logo.png'
 
 const router = useRouter()
 
@@ -62,17 +63,13 @@ async function submit() {
   <div class="auth-page">
     <div class="auth-panel">
       <div class="auth-brand">
-        <div class="brand-mark"><Icon name="audio-lines" :size="22" /></div>
+        <div class="brand-mark"><img :src="logoUrl" alt="声笺" /></div>
         <div>
           <strong>声笺</strong>
-          <span>VOXNOTE · 语音会议室</span>
         </div>
       </div>
 
       <h1 class="auth-title">{{ mode === 'login' ? '登录你的工作台' : '创建账号' }}</h1>
-      <p class="auth-sub">
-        {{ mode === 'login' ? '账号由本机接口服务校验，登录后会议数据仍保存在本地。' : '注册后即可创建会议、邀请参会者进入真实语音房间。' }}
-      </p>
 
       <FpSegmented :model-value="mode" :items="modeItems" size="sm" block @update:model-value="switchMode" />
 
@@ -135,10 +132,15 @@ async function submit() {
   width: 38px;
   height: 38px;
   border-radius: 11px;
-  display: grid;
-  place-items: center;
-  color: #fff;
-  background: var(--color-accent);
+  overflow: hidden;
+  flex: none;
+}
+
+.auth-brand .brand-mark img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
 }
 
 .auth-brand strong {
@@ -146,22 +148,10 @@ async function submit() {
   font-size: 15px;
 }
 
-.auth-brand span {
-  font-size: 12px;
-  color: var(--color-text-tertiary);
-}
-
 .auth-title {
-  margin: 0 0 6px;
+  margin: 0 0 16px;
   font-size: 22px;
   letter-spacing: -0.01em;
-}
-
-.auth-sub {
-  margin: 0 0 20px;
-  font-size: 13px;
-  line-height: 1.6;
-  color: var(--color-text-secondary);
 }
 
 .auth-form {

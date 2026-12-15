@@ -262,7 +262,6 @@ onMounted(load)
       <div class="card-head">
         <div>
           <h2>导出格式</h2>
-          <p>一次只导出一种格式</p>
         </div>
       </div>
 
@@ -305,9 +304,6 @@ onMounted(load)
       <FpSelect v-model="content" :options="contentOptions" />
 
       <div class="divider" />
-      <p class="card-body-note">
-        多人同时讲话时允许时间重叠。合并时间轴适合播放器，逐人轨适合后续剪辑与逐人对照。
-      </p>
     </FpCard>
 
     <FpCard class="glass-card reveal" :bordered="false" shadow="never">
@@ -335,9 +331,6 @@ onMounted(load)
             {{ sampleSeg ? textOf(sampleSeg) : '暂无字幕内容' }}
           </div>
         </div>
-        <p class="card-body-note" style="margin-top: 12px">
-          预览与导出使用同一套布局参数，所见即所得。背景为示意，实际导出为透明底或纯色底可选。
-        </p>
       </div>
     </FpCard>
 
@@ -346,7 +339,6 @@ onMounted(load)
         <div class="card-head">
           <div>
             <h2>样式</h2>
-            <p>{{ format === 'png' ? '只影响 PNG 导出' : '仅 PNG 导出需要样式' }}</p>
           </div>
         </div>
 
@@ -389,14 +381,12 @@ onMounted(load)
           <div class="toggle-row" style="border: 0; padding: 0">
             <div>
               <div class="t-label">显示说话人</div>
-              <div class="t-sub">在字幕前加姓名</div>
             </div>
             <FpSwitch v-model="showWho" size="sm" />
           </div>
           <div class="toggle-row">
             <div>
               <div class="t-label">描边阴影</div>
-              <div class="t-sub">提高复杂背景可读性</div>
             </div>
             <FpSwitch v-model="shadow" size="sm" />
           </div>
@@ -413,16 +403,12 @@ onMounted(load)
         <FpButton variant="primary" class="btn-block" :loading="exporting" @click="doExport">
           <Icon name="download" :size="16" />{{ exporting ? '正在生成…' : '开始导出' }}
         </FpButton>
-        <p class="card-body-note" style="margin: 12px 0 0">
-          文件由服务端按当前定稿状态生成，完成后立即下载，历史记录保留 7 天。
-        </p>
       </FpCard>
 
       <FpCard class="glass-card reveal" :bordered="false" shadow="never" style="margin-top: 16px">
         <div class="card-head">
           <div>
             <h2>历史导出</h2>
-            <p>最近 3 次</p>
           </div>
         </div>
         <div class="history">

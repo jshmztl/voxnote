@@ -270,7 +270,6 @@ onBeforeUnmount(() => {
     eyebrow="PRE-JOIN · 会前预览"
     :title="meeting ? meeting.title : '会前预览'"
     :meta="meta"
-    sub="确认麦克风与网络后再进入会议，检测只在本机进行，不会上传音频。"
   >
     <template #actions>
       <FpButton variant="ghost" @click="cancel">取消</FpButton>
@@ -300,7 +299,6 @@ onBeforeUnmount(() => {
       <div class="card-head">
         <div>
           <h2>麦克风</h2>
-          <p>说话时电平条应有明显起伏</p>
         </div>
         <FpTag :type="permissionLabel === '已授权' ? 'success' : 'warning'" size="sm">
           {{ permissionLabel }}
@@ -332,23 +330,18 @@ onBeforeUnmount(() => {
       <div class="toggle-row">
         <div>
           <div class="t-label">入会时静音</div>
-          <div class="t-sub">先进房间旁听，需要发言时再取消静音</div>
         </div>
         <FpSwitch v-model="muteOnJoin" size="sm" />
       </div>
       <div class="toggle-row">
         <div>
           <div class="t-label">本地录音</div>
-          <div class="t-sub">
-            {{ meeting.recording === false ? '这场会议没有开启录音' : '只录自己的麦克风，文件保存在本机' }}
-          </div>
         </div>
         <FpSwitch v-model="recordOnJoin" size="sm" :disabled="meeting.recording === false" />
       </div>
       <div class="toggle-row">
         <div>
           <div class="t-label">实时字幕</div>
-          <div class="t-sub">会中显示逐句字幕，会在时间轴留下分段</div>
         </div>
         <FpSwitch v-model="captionOnJoin" size="sm" />
       </div>
@@ -357,9 +350,6 @@ onBeforeUnmount(() => {
         <FpButton class="prejoin-primary" variant="primary" size="lg" :loading="joining" @click="join">
           {{ meeting.status === 'live' ? '回到会议' : '加入会议' }}
         </FpButton>
-        <span class="prejoin-hint">
-          {{ readyCount }}/{{ checks.length }} 项检测通过，{{ meeting.status === 'live' ? '会议已在进行中' : '加入后会议立即开始' }}
-        </span>
       </div>
     </FpCard>
 
@@ -367,7 +357,6 @@ onBeforeUnmount(() => {
       <div class="card-head">
         <div>
           <h2>会前自检</h2>
-          <p>进入会议前自动检测一次</p>
         </div>
         <FpTag :type="readyCount === checks.length ? 'success' : 'warning'" size="sm">
           {{ readyCount }}/{{ checks.length }} 通过

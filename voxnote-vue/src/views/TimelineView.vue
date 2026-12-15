@@ -446,9 +446,5 @@ onBeforeUnmount(() => {
         </div>
       </FpCard>
     </div>
-
-    <p class="card-body-note" style="margin-top: 14px">
-      片段与置信度均来自 /v1/meetings/:id/timeline；定稿通过 /v1/segments/:id 写回服务端。缺口会以虚线标记并可追溯到重连或设备变更事件。
-    </p>
   </template>
 </template>

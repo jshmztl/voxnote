@@ -263,7 +263,6 @@ function replay(asset) {
         <div class="card-head">
           <div>
             <h2>会议信息</h2>
-            <p>基础信息与保留策略</p>
           </div>
         </div>
         <div class="desc-row" v-for="row in infoRows" :key="row.label">
@@ -276,7 +275,6 @@ function replay(asset) {
         <div class="card-head">
           <div>
             <h2>处理状态</h2>
-            <p>{{ meeting.status === 'live' ? '会中实时状态' : '会后处理流水线' }}</p>
           </div>
           <FpTag :type="statusMeta(meeting.status).type || undefined" size="sm">
             {{ statusMeta(meeting.status).label }}
@@ -320,7 +318,6 @@ function replay(asset) {
       <div class="card-head">
         <div>
           <h2>参会者</h2>
-          <p>逐人发言时长与音轨归属</p>
         </div>
         <span class="meeting-count">{{ detail.participants.length }} 人</span>
       </div>
@@ -362,7 +359,6 @@ function replay(asset) {
         <div class="card-head">
           <div>
             <h2>本地录音</h2>
-            <p>保存在本机，不占用云端存储，也不产生录制费用</p>
           </div>
           <span class="meeting-count">{{ recordings.length }} 个文件</span>
         </div>
@@ -422,9 +418,6 @@ function replay(asset) {
             </div>
           </div>
         </div>
-        <p class="card-body-note" style="margin-top: 12px">
-          文件按参会者与片段拆分，偏移相对会议起点；缺口段已单独标注。
-        </p>
       </template>
       <FpEmpty
         v-else
@@ -443,7 +436,6 @@ function replay(asset) {
       <div class="card-head">
         <div>
           <h2>事件记录</h2>
-          <p>入会、离开、重连与设备变更</p>
         </div>
         <span class="meeting-count">{{ detail.events.length }} 条</span>
       </div>

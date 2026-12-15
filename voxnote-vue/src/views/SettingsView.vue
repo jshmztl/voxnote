@@ -88,7 +88,6 @@ function openPolicy(name) {
   <PageHeader
     eyebrow="PREFERENCES · 设置"
     title="设置"
-    sub="偏好保存在本机，修改即时生效。会议录音与文字稿按保留策略自动清理。"
   >
     <template #actions>
       <FpButton variant="ghost" @click="resetOpen = true">恢复默认</FpButton>
@@ -100,14 +99,11 @@ function openPolicy(name) {
       <div class="card-head">
         <div>
           <h2>外观</h2>
-          <p>主题会即时生效</p>
         </div>
-        <span class="settings-saved">修改自动保存</span>
       </div>
       <div class="settings-row">
         <div>
           <div class="settings-label">主题</div>
-          <div class="settings-desc">自动模式跟随系统深浅色，也可以手动固定。</div>
         </div>
         <div class="settings-control">
           <FpSegmented v-model="themeModel" :items="themeItems" size="sm" />
@@ -119,14 +115,11 @@ function openPolicy(name) {
       <div class="card-head">
         <div>
           <h2>设备与入会</h2>
-          <p>麦克风与入会前自检</p>
         </div>
-        <span class="settings-saved">修改自动保存</span>
       </div>
       <div class="settings-row">
         <div>
           <div class="settings-label">默认麦克风</div>
-          <div class="settings-desc">会前预览默认选中它，设备不存在时回退到系统默认。</div>
         </div>
         <div class="settings-control wide">
           <FpSelect v-model="settings.mic" :options="micOptions" size="sm" />
@@ -135,7 +128,6 @@ function openPolicy(name) {
       <div class="settings-row">
         <div>
           <div class="settings-label">入会前预览</div>
-          <div class="settings-desc">加入或发起会议时先做一次设备自检，确认后再进入房间。</div>
         </div>
         <div class="settings-control">
           <FpSwitch v-model="settings.prejoinPreview" size="sm" />
@@ -144,7 +136,6 @@ function openPolicy(name) {
       <div class="settings-row">
         <div>
           <div class="settings-label">设备检测</div>
-          <div class="settings-desc">完整的权限、回声消除、降噪与网络诊断。</div>
         </div>
         <div class="settings-control">
           <FpButton size="sm" variant="glass" @click="router.push('/device')">打开检测</FpButton>
@@ -156,13 +147,11 @@ function openPolicy(name) {
       <div class="card-head">
         <div>
           <h2>会议默认</h2>
-          <p>发起会议时自动带入</p>
         </div>
       </div>
       <div class="settings-row">
         <div>
           <div class="settings-label">默认开启录音</div>
-          <div class="settings-desc">逐人分轨录制，开始后不可再开启。</div>
         </div>
         <div class="settings-control">
           <FpSwitch v-model="settings.defaultRecording" size="sm" />
@@ -171,7 +160,6 @@ function openPolicy(name) {
       <div class="settings-row">
         <div>
           <div class="settings-label">默认开启实时字幕</div>
-          <div class="settings-desc">会产生额外识别费用，可在会中单独关闭显示。</div>
         </div>
         <div class="settings-control">
           <FpSwitch v-model="settings.defaultCaptions" size="sm" />
@@ -180,7 +168,6 @@ function openPolicy(name) {
       <div class="settings-row">
         <div>
           <div class="settings-label">入会时自动静音</div>
-          <div class="settings-desc">适合旁听较多的会议，需要发言时手动取消。</div>
         </div>
         <div class="settings-control">
           <FpSwitch v-model="settings.autoMute" size="sm" />
@@ -192,13 +179,11 @@ function openPolicy(name) {
       <div class="card-head">
         <div>
           <h2>字幕与音频</h2>
-          <p>只影响本机显示与处理</p>
         </div>
       </div>
       <div class="settings-row">
         <div>
           <div class="settings-label">默认开启增强降噪</div>
-          <div class="settings-desc">对瞬态噪声更有效，首次加载约多 1 秒。</div>
         </div>
         <div class="settings-control">
           <FpSwitch v-model="settings.enhanceDenoise" size="sm" />
@@ -207,7 +192,6 @@ function openPolicy(name) {
       <div class="settings-row">
         <div>
           <div class="settings-label">字幕字号</div>
-          <div class="settings-desc">会中字幕与 PNG 预览共用这个基准。</div>
         </div>
         <div class="settings-control wide">
           <FpSlider
@@ -223,7 +207,6 @@ function openPolicy(name) {
       <div class="settings-row">
         <div>
           <div class="settings-label">字幕位置</div>
-          <div class="settings-desc">会中字幕面板贴在画面顶部或底部。</div>
         </div>
         <div class="settings-control">
           <FpSegmented v-model="settings.captionPosition" :items="positionItems" size="sm" />
@@ -232,7 +215,6 @@ function openPolicy(name) {
       <div class="settings-row">
         <div>
           <div class="settings-label">提示音</div>
-          <div class="settings-desc">入会、录音暂停、处理完成时播放。</div>
         </div>
         <div class="settings-control">
           <FpSwitch v-model="settings.sounds" size="sm" />
@@ -247,13 +229,11 @@ function openPolicy(name) {
       <div class="card-head">
         <div>
           <h2>数据与存储</h2>
-          <p>到期前 3 天会在会议列表提醒</p>
         </div>
       </div>
       <div class="settings-row">
         <div>
           <div class="settings-label">录音与原文保留</div>
-          <div class="settings-desc">到期后录音、字幕和缺口记录一并清理。</div>
         </div>
         <div class="settings-control wide">
           <FpSelect v-model="settings.retention" :options="retentionOptions" size="sm" />
@@ -262,7 +242,6 @@ function openPolicy(name) {
       <div class="settings-row">
         <div>
           <div class="settings-label">导出文件保留</div>
-          <div class="settings-desc">过期后需要重新生成。</div>
         </div>
         <div class="settings-control wide">
           <FpSelect v-model="settings.exportRetention" :options="exportRetentionOptions" size="sm" />
@@ -271,7 +250,6 @@ function openPolicy(name) {
       <div class="settings-row">
         <div>
           <div class="settings-label">本地缓存</div>
-          <div class="settings-desc">波形缩略图、临时转码文件占用 128 MB。</div>
         </div>
         <div class="settings-control">
           <FpButton size="sm" variant="glass" @click="clearCache">清理</FpButton>
@@ -280,7 +258,6 @@ function openPolicy(name) {
       <div class="settings-row">
         <div>
           <div class="settings-label">自动更新</div>
-          <div class="settings-desc">有新版本时在空闲时下载，退出时安装。</div>
         </div>
         <div class="settings-control">
           <FpSwitch v-model="settings.autoUpdate" size="sm" />
@@ -292,14 +269,12 @@ function openPolicy(name) {
       <div class="card-head">
         <div>
           <h2>关于</h2>
-          <p>声笺 VOXNOTE · 桌面端</p>
         </div>
         <span class="badge neutral mono">v0.1.0</span>
       </div>
       <div class="settings-row">
         <div>
           <div class="settings-label">版本与更新</div>
-          <div class="settings-desc">当前为功能验证版本，尚未接入自动更新通道。</div>
         </div>
         <div class="settings-control">
           <FpButton size="sm" variant="glass" @click="checkUpdate">检查更新</FpButton>
@@ -308,7 +283,6 @@ function openPolicy(name) {
       <div class="settings-row">
         <div>
           <div class="settings-label">诊断日志</div>
-          <div class="settings-desc">包含设备、网络与录音事件的脱敏记录，便于排障。</div>
         </div>
         <div class="settings-control">
           <FpButton size="sm" variant="glass" @click="exportDiagnostics">导出日志</FpButton>
@@ -317,7 +291,6 @@ function openPolicy(name) {
       <div class="settings-row">
         <div>
           <div class="settings-label">协议与条款</div>
-          <div class="settings-desc">录音告知与数据处理规则以正式版本为准。</div>
         </div>
         <div class="settings-control about-links">
           <button type="button" class="link-btn" @click="openPolicy('服务协议')">服务协议</button>
@@ -331,7 +304,6 @@ function openPolicy(name) {
     <template #header>
       <h3 class="modal-title">恢复默认设置？</h3>
     </template>
-    <p class="modal-note">主题、字幕、音频与数据保留设置都会回到默认值，已生成的会议与导出文件不受影响。</p>
     <template #footer>
       <FpButton variant="ghost" @click="resetOpen = false">取消</FpButton>
       <FpButton variant="danger" @click="resetSettings">确认恢复</FpButton>

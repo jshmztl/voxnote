@@ -160,7 +160,6 @@ onBeforeUnmount(() => {
   <PageHeader
     eyebrow="WORKSPACE · 会议"
     title="会议"
-    sub="加入别人的会议，或发起一场新会议。录音、文字稿与导出文件按保留策略自动清理。"
   />
 
   <div class="home-hero reveal">
@@ -169,7 +168,6 @@ onBeforeUnmount(() => {
         <span class="hero-ico"><Icon name="link" :size="18" /></span>
         <div class="hero-title">
           <h2>加入会议</h2>
-          <p>输入 9 位会议号，或粘贴主持人发来的邀请链接</p>
         </div>
       </div>
       <div class="hero-action">
@@ -183,10 +181,6 @@ onBeforeUnmount(() => {
           {{ joining ? '查找中…' : '加入' }}
         </FpButton>
       </div>
-      <div class="hero-foot">
-        <Icon name="shield-check" :size="14" />
-        <span>加入后先进入会前预览，确认麦克风与网络再进房</span>
-      </div>
     </FpCard>
 
     <FpCard class="glass-card hero-card" :bordered="false" shadow="never">
@@ -194,17 +188,12 @@ onBeforeUnmount(() => {
         <span class="hero-ico accent"><Icon name="video" :size="18" /></span>
         <div class="hero-title">
           <h2>发起会议</h2>
-          <p>以「{{ displayName() }}」的身份发起，纯语音最多 10 人</p>
         </div>
       </div>
       <div class="hero-action">
         <FpButton variant="primary" size="lg" class="hero-block" @click="openStart">
           <Icon name="plus" :size="16" />发起会议
         </FpButton>
-      </div>
-      <div class="hero-foot">
-        <Icon name="mic" :size="14" />
-        <span>会前预览会自动检测权限、回声消除与网络</span>
       </div>
     </FpCard>
   </div>
@@ -345,26 +334,20 @@ onBeforeUnmount(() => {
     <template #header>
       <h3 class="modal-title">发起会议</h3>
     </template>
-    <p class="modal-note">会议主题留空时自动使用「{{ displayName() }}的会议」。创建后先进入会前预览。</p>
     <div class="label">会议主题</div>
     <FpInput v-model="form.title" :placeholder="`${displayName()}的会议`" />
     <div class="toggle-row">
       <div>
         <div class="t-label">开启本地录音</div>
-        <div class="t-sub">录自己的麦克风，文件留在本机；开始后不可再开启</div>
       </div>
       <FpSwitch v-model="form.recording" size="sm" />
     </div>
     <div class="toggle-row">
       <div>
         <div class="t-label">实时字幕</div>
-        <div class="t-sub">会中按音轨识别，会产生额外识别费用</div>
       </div>
       <FpSwitch v-model="form.captions" size="sm" />
     </div>
-    <p class="modal-note" style="margin: 16px 0 0">
-      单场最多 10 人，最长 4 小时。会议号创建后固定不变。
-    </p>
     <template #footer>
       <FpButton variant="ghost" @click="startOpen = false">取消</FpButton>
       <FpButton variant="primary" :loading="starting" @click="startMeeting">
