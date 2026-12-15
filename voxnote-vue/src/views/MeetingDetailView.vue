@@ -5,7 +5,7 @@ import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
 import { activeMeeting } from '../data/session'
-import { statusMeta, fmtDuration } from '../utils/meeting'
+import { statusMeta, fmtDuration, fmtMeetingNo } from '../utils/meeting'
 
 const route = useRoute()
 const router = useRouter()
@@ -46,20 +46,21 @@ watch(() => route.params.id, load, { immediate: true })
 const headerMeta = computed(() => {
   const m = meeting.value
   if (!m) return []
-  return [
-    { text: m.startedAt || '—' },
-    { text: m.durationSec ? fmtDuration(m.durationSec) : '未开始' },
-    { text: `${m.participants || 0} 人` },
-    { text: m.role === 'host' ? '我主持' : '我参与' }
-  ]
+  const items = []
+  if (m.meetingNo) items.push({ text: `会议号 ${fmtMeetingNo(m.meetingNo)}`, mono: true })
+  items.push({ text: m.startedAt || '—' })
+  items.push({ text: m.durationSec ? fmtDuration(m.durationSec) : '未开始' })
+  items.push({ text: `${m.participants || 0} 人` })
+  items.push({ text: m.role === 'host' ? '我主持' : '我参与' })
+  return items
 })
 
 const infoRows = computed(() => {
   const m = meeting.value
   if (!m) return []
   return [
+    { label: '会议号', value: fmtMeetingNo(m.meetingNo) || '—', mono: true },
     { label: '会议 ID', value: m.id, mono: true },
-    { label: '房间号', value: m.roomId || m.id, mono: true },
     { label: '主持人', value: m.host || '—' },
     { label: '开始时间', value: m.startedAt || '—' },
     { label: '会议时长', value: m.durationSec ? fmtDuration(m.durationSec) : '—' },
@@ -195,17 +196,16 @@ function replay(asset) {
       <FpButton
         v-if="meeting.status === 'live'"
         variant="primary"
-        @click="router.push('/room')"
+        @click="router.push(`/prejoin/${meeting.id}`)"
       >
         回到会议
       </FpButton>
-      <FpButton
-        v-else-if="meeting.status === 'scheduled'"
-        variant="primary"
-        @click="copyInvite"
-      >
-        <Icon name="link" :size="16" />复制邀请
-      </FpButton>
+      <template v-else-if="meeting.status === 'scheduled'">
+        <FpButton variant="glass" @click="copyInvite">
+          <Icon name="link" :size="16" />复制邀请
+        </FpButton>
+        <FpButton variant="primary" @click="router.push(`/prejoin/${meeting.id}`)">加入会议</FpButton>
+      </template>
       <template v-else-if="meeting.status === 'processing'">
         <FpButton variant="glass" @click="router.push('/timeline')">查看进度</FpButton>
       </template>

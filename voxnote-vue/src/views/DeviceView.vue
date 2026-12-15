@@ -277,16 +277,16 @@ onBeforeUnmount(() => {
 
 <template>
   <PageHeader
-    eyebrow="STEP 01 · 会前检查"
+    eyebrow="SETTINGS · 设备自检"
     title="设备检测"
-    sub="入会前确认麦克风、回声消除和网络状态。检测只在本机进行，不会上传任何音频。"
+    sub="会前预览里会自动做同样的检测；这里是完整的诊断工具，改动只影响本机。"
   >
     <template #actions>
       <FpButton variant="glass" :loading="checking" @click="recheck">
         <Icon name="refresh-cw" :size="16" />重新检测
       </FpButton>
-      <FpButton variant="primary" @click="router.push('/room')">
-        进入会议室<Icon name="chevron-right" :size="16" />
+      <FpButton variant="primary" @click="router.push('/settings')">
+        返回设置<Icon name="chevron-right" :size="16" />
       </FpButton>
     </template>
   </PageHeader>

@@ -20,16 +20,15 @@ function signOut() {
 
 const navItems = [
   { name: 'meetings', num: '01', label: '会议', icon: 'list', path: '/' },
-  { name: 'device', num: '02', label: '设备检测', icon: 'mic', path: '/device' },
-  { name: 'room', num: '03', label: '会议室', icon: 'users', path: '/room' },
-  { name: 'timeline', num: '04', label: '时间轴校对', icon: 'audio-lines', path: '/timeline' },
-  { name: 'export', num: '05', label: '导出', icon: 'download', path: '/export' }
+  { name: 'timeline', num: '02', label: '时间轴校对', icon: 'audio-lines', path: '/timeline' },
+  { name: 'export', num: '03', label: '导出', icon: 'download', path: '/export' }
 ]
 
 const statusText = computed(() => {
   if (route.name === 'room') return '会议进行中'
+  if (route.name === 'prejoin') return '会前预览'
   if (route.name === 'timeline') return '会议已结束'
-  if (route.name === 'device') return '会前准备'
+  if (route.name === 'device') return '设备自检'
   if (route.name === 'meeting-detail') return '会议详情'
   return '未在会议中'
 })

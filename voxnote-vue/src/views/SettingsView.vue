@@ -1,35 +1,15 @@
 <script setup>
 import { ref, reactive, watch, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { themeModel, themeItems } from '../composables/useAppTheme'
 import { listAudioInputs } from '../utils/audio'
 import { displayName } from '../data/auth'
+import { SETTINGS_DEFAULTS, loadSettings, saveSettings } from '../data/settings'
 
-const STORAGE_KEY = 'voxnote-settings'
-
-const defaults = {
-  defaultRecording: true,
-  defaultCaptions: true,
-  autoMute: false,
-  mic: 'default',
-  enhanceDenoise: false,
-  captionSize: 16,
-  captionPosition: 'bottom',
-  sounds: true,
-  retention: '90',
-  exportRetention: '7',
-  autoUpdate: true
-}
-
-function loadSettings() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    return raw ? { ...defaults, ...JSON.parse(raw) } : { ...defaults }
-  } catch (e) {
-    return { ...defaults }
-  }
-}
+const router = useRouter()
+const defaults = SETTINGS_DEFAULTS
 
 const settings = reactive(loadSettings())
 const resetOpen = ref(false)
@@ -37,11 +17,7 @@ const resetOpen = ref(false)
 watch(
   settings,
   () => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(settings))
-    } catch (e) {
-      /* 隐私模式下忽略 */
-    }
+    saveSettings(settings)
   },
   { deep: true }
 )
@@ -142,8 +118,45 @@ function openPolicy(name) {
     <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
       <div class="card-head">
         <div>
+          <h2>设备与入会</h2>
+          <p>麦克风与入会前自检</p>
+        </div>
+        <span class="settings-saved">修改自动保存</span>
+      </div>
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">默认麦克风</div>
+          <div class="settings-desc">会前预览默认选中它，设备不存在时回退到系统默认。</div>
+        </div>
+        <div class="settings-control wide">
+          <FpSelect v-model="settings.mic" :options="micOptions" size="sm" />
+        </div>
+      </div>
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">入会前预览</div>
+          <div class="settings-desc">加入或发起会议时先做一次设备自检，确认后再进入房间。</div>
+        </div>
+        <div class="settings-control">
+          <FpSwitch v-model="settings.prejoinPreview" size="sm" />
+        </div>
+      </div>
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">设备检测</div>
+          <div class="settings-desc">完整的权限、回声消除、降噪与网络诊断。</div>
+        </div>
+        <div class="settings-control">
+          <FpButton size="sm" variant="glass" @click="router.push('/device')">打开检测</FpButton>
+        </div>
+      </div>
+    </FpCard>
+
+    <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
+      <div class="card-head">
+        <div>
           <h2>会议默认</h2>
-          <p>新建会议时自动带入</p>
+          <p>发起会议时自动带入</p>
         </div>
       </div>
       <div class="settings-row">
@@ -166,20 +179,11 @@ function openPolicy(name) {
       </div>
       <div class="settings-row">
         <div>
-          <div class="settings-label">入会自动静音</div>
+          <div class="settings-label">入会时自动静音</div>
           <div class="settings-desc">适合旁听较多的会议，需要发言时手动取消。</div>
         </div>
         <div class="settings-control">
           <FpSwitch v-model="settings.autoMute" size="sm" />
-        </div>
-      </div>
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">默认麦克风</div>
-          <div class="settings-desc">设备不存在时回退到系统默认。</div>
-        </div>
-        <div class="settings-control wide">
-          <FpSelect v-model="settings.mic" :options="micOptions" size="sm" />
         </div>
       </div>
     </FpCard>

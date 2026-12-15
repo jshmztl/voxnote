@@ -4,9 +4,10 @@ import { useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
-import { activeMeeting } from '../data/session'
+import { activeMeeting, armedMeeting } from '../data/session'
 import { displayName } from '../data/auth'
-import { statusMeta, fmtDuration, avatarColor } from '../utils/meeting'
+import { loadSettings } from '../data/settings'
+import { statusMeta, fmtDuration, fmtMeetingNo, avatarColor } from '../utils/meeting'
 
 const router = useRouter()
 
@@ -15,11 +16,10 @@ const loading = ref(true)
 const error = ref('')
 const tab = ref('all')
 const query = ref('')
-const createOpen = ref(false)
-const joinOpen = ref(false)
-const creating = ref(false)
+const startOpen = ref(false)
+const starting = ref(false)
 const joining = ref(false)
-const inviteCode = ref('')
+const joinInput = ref('')
 const liveElapsed = ref(0)
 const form = reactive({ title: '', recording: true, captions: true })
 
@@ -34,7 +34,7 @@ const filtered = computed(() =>
     if (tab.value === 'host' && item.role !== 'host') return false
     if (tab.value === 'member' && item.role !== 'member') return false
     const keyword = query.value.trim()
-    if (keyword && !item.title.includes(keyword)) return false
+    if (keyword && !item.title.includes(keyword) && !String(item.meetingNo || '').includes(keyword)) return false
     return true
   })
 )
@@ -60,20 +60,27 @@ async function load() {
   }
 }
 
-function openCreate() {
+/* 统一入会入口：默认先到会前预览，设置里关掉预览则直接进房间 */
+function enterMeeting(id) {
+  activeMeeting.set(id)
+  if (loadSettings().prejoinPreview === false) {
+    armedMeeting.arm(id)
+    router.push(`/room/${id}`)
+    return
+  }
+  router.push(`/prejoin/${id}`)
+}
+
+function openStart() {
+  const prefs = loadSettings()
   form.title = ''
-  form.recording = true
-  form.captions = true
-  createOpen.value = true
+  form.recording = prefs.defaultRecording !== false
+  form.captions = prefs.defaultCaptions !== false
+  startOpen.value = true
 }
 
-function openJoin() {
-  inviteCode.value = ''
-  joinOpen.value = true
-}
-
-async function createMeeting() {
-  creating.value = true
+async function startMeeting() {
+  starting.value = true
   try {
     const data = await API.createMeeting({
       title: form.title.trim(),
@@ -81,33 +88,28 @@ async function createMeeting() {
       captions: form.captions,
       host: displayName()
     })
-    activeMeeting.set(data.meetingId)
-    createOpen.value = false
-    showToast({
-      message: `会议已创建，邀请码 ${data.inviteCode}，请先检测设备`,
-      tone: 'success'
-    })
-    router.push('/device')
+    startOpen.value = false
+    showToast({ message: `会议已创建，会议号 ${fmtMeetingNo(data.meetingNo)}`, tone: 'success' })
+    enterMeeting(data.meetingId)
   } catch (e) {
     showToast({ message: e.message, tone: 'error' })
   } finally {
-    creating.value = false
+    starting.value = false
   }
 }
 
 async function joinMeeting() {
-  const code = inviteCode.value.trim()
+  const code = joinInput.value.trim()
   if (!code) {
-    showToast({ message: '请粘贴邀请链接或输入邀请码', tone: 'warning' })
+    showToast({ message: '请输入会议号或粘贴邀请链接', tone: 'warning' })
     return
   }
   joining.value = true
   try {
     const data = await API.joinMeeting(code)
-    activeMeeting.set(data.meetingId)
-    joinOpen.value = false
-    showToast({ message: '已加入会议，请先完成设备检测', tone: 'success' })
-    router.push('/device')
+    joinInput.value = ''
+    showToast({ message: `已找到「${data.meeting.title}」，请确认设备后加入`, tone: 'success' })
+    enterMeeting(data.meetingId)
   } catch (e) {
     showToast({ message: e.message, tone: 'error' })
   } finally {
@@ -116,21 +118,21 @@ async function joinMeeting() {
 }
 
 async function copyInvite(meeting) {
-  const link = meeting.invite || `https://voxnote.app/j/${meeting.id}`
+  const link = meeting.invite || `https://voxnote.app/j/${meeting.inviteCode || meeting.id}`
   try {
     await navigator.clipboard.writeText(link)
-    showToast({ message: '邀请链接已复制，24 小时内有效', tone: 'success' })
+    showToast({ message: '邀请链接已复制', tone: 'success' })
   } catch (e) {
     showToast({ message: '复制失败，请手动复制邀请链接', tone: 'error' })
   }
 }
 
 function openMeeting(meeting) {
-  activeMeeting.set(meeting.id)
   if (meeting.status === 'live') {
-    router.push('/room')
+    enterMeeting(meeting.id)
     return
   }
+  activeMeeting.set(meeting.id)
   if (meeting.status === 'processing') {
     showToast({ message: '会后识别进行中，可先查看实时结果', tone: 'info' })
     router.push('/timeline')
@@ -159,26 +161,77 @@ onBeforeUnmount(() => {
   <PageHeader
     eyebrow="WORKSPACE · 会议"
     title="会议"
-    sub="我创建和参与的会议。录音、文字稿与导出文件按保留策略自动清理。"
+    sub="加入别人的会议，或发起一场新会议。录音、文字稿与导出文件按保留策略自动清理。"
   >
     <template #actions>
-      <FpButton variant="glass" @click="openJoin">
-        <Icon name="link" :size="16" />加入会议
-      </FpButton>
-      <FpButton variant="primary" @click="openCreate">
-        <Icon name="plus" :size="16" />新建会议
+      <FpButton variant="glass" @click="openStart">
+        <Icon name="plus" :size="16" />发起会议
       </FpButton>
     </template>
   </PageHeader>
+
+  <div class="home-hero reveal">
+    <FpCard class="glass-card hero-card" :bordered="false" shadow="never">
+      <div class="hero-head">
+        <span class="hero-ico"><Icon name="link" :size="18" /></span>
+        <div>
+          <h2>加入会议</h2>
+          <p>输入 9 位会议号，或粘贴主持人发来的邀请链接。</p>
+        </div>
+      </div>
+      <div class="join-row">
+        <FpInput
+          v-model="joinInput"
+          placeholder="例：234 567 890，或 https://voxnote.app/j/…"
+          size="lg"
+          @keyup.enter="joinMeeting"
+        />
+        <FpButton variant="primary" size="lg" :loading="joining" @click="joinMeeting">
+          {{ joining ? '查找中…' : '加入会议' }}
+        </FpButton>
+      </div>
+      <span class="hero-hint">
+        <Icon name="shield-check" :size="13" />
+        加入后会先进入会前预览，确认麦克风与网络再进房
+      </span>
+    </FpCard>
+
+    <FpCard class="glass-card hero-card start" :bordered="false" shadow="never">
+      <div class="hero-head">
+        <span class="hero-ico accent"><Icon name="video" :size="18" /></span>
+        <div>
+          <h2>发起会议</h2>
+          <p>创建后同样先做一次设备自检，再开始会议。</p>
+        </div>
+      </div>
+      <div class="start-body">
+        <div class="start-meta">
+          <span class="mono">{{ displayName() }}</span>
+          <span>纯语音 · 最多 10 人</span>
+        </div>
+        <FpButton variant="primary" size="lg" @click="openStart">
+          <Icon name="plus" :size="16" />发起会议
+        </FpButton>
+      </div>
+      <span class="hero-hint">
+        <Icon name="mic" :size="13" />
+        会前预览会自动检测一次权限、回声消除与网络
+      </span>
+    </FpCard>
+  </div>
+
+  <div class="section-head reveal">
+    <h2>最近会议</h2>
+    <span class="section-sub">共 {{ filtered.length }} 场</span>
+  </div>
 
   <div class="meeting-toolbar reveal">
     <FpSegmented v-model="tab" :items="tabs" size="sm" />
     <div class="search-wrap">
       <span class="ico-slot"><Icon name="search" :size="15" /></span>
-      <FpInput v-model="query" class="search-input" placeholder="搜索会议标题" size="sm" />
+      <FpInput v-model="query" class="search-input" placeholder="搜索标题或会议号" size="sm" />
     </div>
     <div class="spacer" />
-    <span class="meeting-count">共 {{ filtered.length }} 场</span>
   </div>
 
   <div v-if="loading" class="state-panel">
@@ -218,6 +271,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="meeting-meta">
+            <span v-if="meeting.meetingNo" class="meta-item mono">会议号 {{ fmtMeetingNo(meeting.meetingNo) }}</span>
             <span class="meta-item"><Icon name="calendar" :size="13" />{{ meeting.startedAt }}</span>
             <span v-if="meeting.durationSec" class="meta-item"><Icon name="clock" :size="13" />{{ fmtDuration(meeting.durationSec) }}</span>
             <span class="meta-item"><Icon name="users" :size="13" />{{ meeting.participants }} 人</span>
@@ -242,7 +296,7 @@ onBeforeUnmount(() => {
               </span>
             </div>
             <span class="member-count">
-              {{ meeting.status === 'scheduled' ? '尚未邀请成员' : `${meeting.participants} 人已参与` }}
+              {{ meeting.status === 'scheduled' ? '等待开始' : `${meeting.participants} 人已参与` }}
             </span>
           </div>
 
@@ -263,16 +317,14 @@ onBeforeUnmount(() => {
             size="sm"
             @click="openMeeting(meeting)"
           >
-            回到会议
+            {{ meeting.role === 'host' ? '回到会议' : '加入会议' }}
           </FpButton>
-          <FpButton
-            v-else-if="meeting.status === 'scheduled'"
-            variant="glass"
-            size="sm"
-            @click="copyInvite(meeting)"
-          >
-            <Icon name="link" :size="14" />复制邀请
-          </FpButton>
+          <template v-else-if="meeting.status === 'scheduled'">
+            <FpButton variant="primary" size="sm" @click="enterMeeting(meeting.id)">开始</FpButton>
+            <FpButton variant="glass" size="sm" @click="copyInvite(meeting)">
+              <Icon name="link" :size="14" />邀请
+            </FpButton>
+          </template>
           <FpButton
             v-else-if="meeting.status === 'processing'"
             variant="glass"
@@ -293,24 +345,24 @@ onBeforeUnmount(() => {
     </FpCard>
 
     <FpCard v-if="!filtered.length" class="glass-card" :bordered="false" shadow="never">
-      <FpEmpty description="没有符合条件的会议，换个筛选或新建一场" :image-size="72" />
+      <FpEmpty description="还没有会议，发起一场或输入会议号加入" :image-size="72" />
       <div style="text-align: center; padding-bottom: 8px">
-        <FpButton variant="primary" size="sm" @click="openCreate">新建会议</FpButton>
+        <FpButton variant="primary" size="sm" @click="openStart">发起会议</FpButton>
       </div>
     </FpCard>
   </div>
 
-  <FpModal v-model:visible="createOpen" title="新建会议">
+  <FpModal v-model:visible="startOpen" title="发起会议">
     <template #header>
-      <h3 class="modal-title">新建会议</h3>
+      <h3 class="modal-title">发起会议</h3>
     </template>
-    <p class="modal-note">创建后先进入设备检测，确认麦克风与网络后再开始会议。</p>
-    <div class="label">会议标题</div>
-    <FpInput v-model="form.title" placeholder="例：产品周会（留空自动生成）" />
+    <p class="modal-note">会议主题留空时自动使用「{{ displayName() }}的会议」。创建后先进入会前预览。</p>
+    <div class="label">会议主题</div>
+    <FpInput v-model="form.title" :placeholder="`${displayName()}的会议`" />
     <div class="toggle-row">
       <div>
-        <div class="t-label">开启录音</div>
-        <div class="t-sub">逐人分轨录制，会后生成文字稿；开始后不可再开启</div>
+        <div class="t-label">开启本地录音</div>
+        <div class="t-sub">录自己的麦克风，文件留在本机；开始后不可再开启</div>
       </div>
       <FpSwitch v-model="form.recording" size="sm" />
     </div>
@@ -322,27 +374,12 @@ onBeforeUnmount(() => {
       <FpSwitch v-model="form.captions" size="sm" />
     </div>
     <p class="modal-note" style="margin: 16px 0 0">
-      单场最多 10 人，最长 4 小时。邀请链接 24 小时内有效。
+      单场最多 10 人，最长 4 小时。会议号创建后固定不变。
     </p>
     <template #footer>
-      <FpButton variant="ghost" @click="createOpen = false">取消</FpButton>
-      <FpButton variant="primary" :loading="creating" @click="createMeeting">
-        {{ creating ? '创建中…' : '创建并检测设备' }}
-      </FpButton>
-    </template>
-  </FpModal>
-
-  <FpModal v-model:visible="joinOpen" title="加入会议">
-    <template #header>
-      <h3 class="modal-title">加入会议</h3>
-    </template>
-    <p class="modal-note">粘贴主持人发来的邀请链接，或输入 6 位邀请码。入会即视为知晓本场录音。</p>
-    <div class="label">邀请链接或邀请码</div>
-    <FpInput v-model="inviteCode" placeholder="https://voxnote.app/j/... 或 8K2M4Q" />
-    <template #footer>
-      <FpButton variant="ghost" @click="joinOpen = false">取消</FpButton>
-      <FpButton variant="primary" :loading="joining" @click="joinMeeting">
-        {{ joining ? '校验中…' : '继续' }}
+      <FpButton variant="ghost" @click="startOpen = false">取消</FpButton>
+      <FpButton variant="primary" :loading="starting" @click="startMeeting">
+        {{ starting ? '创建中…' : '进入会前预览' }}
       </FpButton>
     </template>
   </FpModal>

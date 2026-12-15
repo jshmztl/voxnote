@@ -44,6 +44,11 @@ export const API = {
     return http.post(`/v1/meetings/${encodeURIComponent(id)}/end`, { durationSec })
   },
 
+  /* POST /v1/meetings/:id/lock  { locked } */
+  lockMeeting(id, locked) {
+    return http.post(`/v1/meetings/${encodeURIComponent(id)}/lock`, { locked })
+  },
+
   /* POST /v1/meetings/join  { code } */
   joinMeeting(code) {
     return http.post('/v1/meetings/join', { code })
