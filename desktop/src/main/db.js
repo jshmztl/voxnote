@@ -89,6 +89,20 @@ CREATE TABLE IF NOT EXISTS export_files (
   export_id TEXT PRIMARY KEY,
   content TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS recordings (
+  id TEXT PRIMARY KEY,
+  meeting_id TEXT NOT NULL,
+  user_id TEXT,
+  file_path TEXT NOT NULL,
+  mime_type TEXT,
+  size_bytes INTEGER,
+  duration_sec INTEGER,
+  started_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_recordings_meeting ON recordings (meeting_id);
 `
 
 let db = null

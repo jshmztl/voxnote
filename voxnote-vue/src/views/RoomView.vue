@@ -34,6 +34,9 @@ const roomReady = ref(false)
 let subCursor = 0
 let trtc = null
 let localUserId = ''
+let recorder = null
+let recChunks = []
+let recStartedAt = 0
 
 const tabItems = [
   { label: '实时字幕', value: 'subs' },
@@ -229,6 +232,8 @@ async function load() {
 
     await enterRoom(current)
 
+    if (recording.value) await startLocalRecording()
+
     const feed = await API.fetchSubtitles(current.id, 0).catch(() => ({ items: [], cursor: 0 }))
     subCursor = feed.cursor || 0
     applySubtitles(feed.items || [], true)
@@ -261,6 +266,11 @@ async function toggleMute() {
     if (next) await trtc.muteLocalAudio()
     else await trtc.unmuteLocalAudio()
     selfMuted.value = next
+    // 静音期间录音暂停，避免录进去一段空白
+    if (recorder && recorder.state !== 'inactive') {
+      if (next) recorder.pause()
+      else recorder.resume()
+    }
     participants.value = participants.value.map((item) =>
       item.id === localUserId ? { ...item, muted: next } : item
     )
@@ -278,9 +288,77 @@ function toggleDenoise() {
   showToast({ message: 'AI 降噪插件尚未随包分发，暂不生效', tone: 'warning' })
 }
 
-function toggleRecording() {
-  recording.value = !recording.value
-  showToast({ message: '云端录制未接入，本场不会生成录音文件', tone: 'warning' })
+/* 本地录音：录自己的麦克风，文件留在本机，不产生云端费用 */
+async function startLocalRecording() {
+  if (recorder) return
+  if (!window.voxnote || !window.voxnote.recording) {
+    recording.value = false
+    showToast({ message: '本地录音仅在桌面端可用', tone: 'warning' })
+    return
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus'
+      : 'audio/webm'
+    recChunks = []
+    recStartedAt = Date.now()
+    recorder = new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 32000 })
+    recorder.ondataavailable = (event) => {
+      if (event.data && event.data.size) recChunks.push(event.data)
+    }
+    recorder.start(2000)
+    recording.value = true
+  } catch (e) {
+    recording.value = false
+    showToast({ message: `录音启动失败：${e.message}`, tone: 'error' })
+  }
+}
+
+async function stopLocalRecording() {
+  if (!recorder) return null
+  const active = recorder
+  recorder = null
+  const blob = await new Promise((resolve) => {
+    active.onstop = () => resolve(new Blob(recChunks, { type: active.mimeType || 'audio/webm' }))
+    active.stop()
+  })
+  active.stream.getTracks().forEach((track) => track.stop())
+  recording.value = false
+
+  const durationSec = Math.max(1, Math.round((Date.now() - recStartedAt) / 1000))
+  const buffer = await blob.arrayBuffer()
+  const saved = await window.voxnote.recording.save(
+    {
+      meetingId: meeting.value.id,
+      userId: localUserId,
+      mimeType: blob.type,
+      durationSec,
+      startedAt: new Date(recStartedAt).toISOString()
+    },
+    buffer
+  )
+  recChunks = []
+  return saved
+}
+
+async function toggleRecording() {
+  if (recorder) {
+    try {
+      const saved = await stopLocalRecording()
+      showToast({
+        message: saved ? `录音已保存（${Math.max(1, Math.round(saved.sizeBytes / 1024))} KB）` : '录音已停止',
+        tone: 'success'
+      })
+    } catch (e) {
+      showToast({ message: `保存录音失败：${e.message}`, tone: 'error' })
+    }
+    return
+  }
+  await startLocalRecording()
+  if (recording.value) {
+    showToast({ message: '本地录音已开始，仅保存在本机', tone: 'success' })
+  }
 }
 
 function toggleCaptions() {
@@ -312,6 +390,21 @@ function teardown() {
 async function leaveMeeting() {
   leaveOpen.value = false
   const current = meeting.value
+
+  if (recorder) {
+    try {
+      const saved = await stopLocalRecording()
+      if (saved) {
+        showToast({
+          message: `本地录音已保存（${Math.max(1, Math.round(saved.sizeBytes / 1024))} KB）`,
+          tone: 'success'
+        })
+      }
+    } catch (e) {
+      showToast({ message: `保存录音失败：${e.message}`, tone: 'error' })
+    }
+  }
+
   teardown()
   if (current) {
     if (current.role === 'host') {
@@ -340,6 +433,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   timers.forEach((timer) => clearInterval(timer))
   timers = []
+  if (recorder) stopLocalRecording().catch(() => {})
   teardown()
 })
 </script>

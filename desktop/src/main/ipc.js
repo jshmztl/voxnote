@@ -2,11 +2,14 @@
  * 桌面壳契约：应用信息 + 窗口控制 + 数据接口（voxnote:api）+ 媒体权限状态 + POC 配置。
  * 数据接口按请求路径复用 server 的 REST 契约，渲染层无需感知 HTTP。
  */
-import { app, BrowserWindow, ipcMain } from 'electron'
-import { writeFileSync } from 'node:fs'
+import { app, BrowserWindow, ipcMain, shell } from 'electron'
+import { mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { getMainWindow } from './window.js'
 import { handleApiRequest } from './api.js'
 import { getMediaStatus } from './permissions.js'
+import { getDatabase } from './db.js'
 
 /* TRTC 凭据只从环境变量读取，绝不写入仓库与安装包；缺省时 POC 页面按 SKIP 处理 */
 function pocCredentials() {
@@ -37,6 +40,49 @@ export function registerIpc() {
   }))
 
   ipcMain.handle('voxnote:api', (_event, payload) => handleApiRequest(payload || {}))
+
+  /* 本地录音：渲染层把 MediaRecorder 产出的音频块整段传过来，主进程落盘并登记 */
+  ipcMain.handle('recording:save', (_event, meta, chunk) => {
+    const payload = meta || {}
+    const meetingId = String(payload.meetingId || '').trim()
+    if (!meetingId) throw new Error('缺少会议 id')
+    if (!chunk) throw new Error('没有收到录音数据')
+
+    const dir = join(app.getPath('userData'), 'recordings', meetingId)
+    mkdirSync(dir, { recursive: true })
+    const ext = String(payload.mimeType || '').includes('webm') ? 'webm' : 'bin'
+    const filePath = join(dir, `${payload.userId || 'local'}-${Date.now()}.${ext}`)
+    writeFileSync(filePath, Buffer.from(chunk))
+
+    const id = randomUUID()
+    const sizeBytes = statSync(filePath).size
+    const createdAt = new Date().toISOString()
+    getDatabase()
+      .prepare(
+        `INSERT INTO recordings (id, meeting_id, user_id, file_path, mime_type, size_bytes, duration_sec, started_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        meetingId,
+        payload.userId || '',
+        filePath,
+        payload.mimeType || '',
+        sizeBytes,
+        Math.round(Number(payload.durationSec) || 0),
+        payload.startedAt || '',
+        createdAt
+      )
+
+    return { id, path: filePath, sizeBytes, durationSec: Math.round(Number(payload.durationSec) || 0) }
+  })
+
+  /* 在系统文件管理器里定位录音文件 */
+  ipcMain.handle('recording:reveal', (_event, filePath) => {
+    if (!filePath) return false
+    shell.showItemInFolder(String(filePath))
+    return true
+  })
 
   ipcMain.handle('media:status', () => getMediaStatus())
 

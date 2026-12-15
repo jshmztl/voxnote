@@ -125,6 +125,16 @@ const assetSummary = computed(() => {
   }
 })
 
+const recordings = computed(() => (detail.value && detail.value.recordings ? detail.value.recordings : []))
+
+function revealRecording(item) {
+  if (window.voxnote && window.voxnote.recording) {
+    window.voxnote.recording.reveal(item.path)
+    return
+  }
+  showToast({ message: '浏览器中无法打开本地文件夹', tone: 'warning' })
+}
+
 function fmtOffset(ms) {
   return fmtDuration(ms / 1000)
 }
@@ -339,12 +349,33 @@ function replay(asset) {
       />
     </FpCard>
 
-    <FpCard
-      v-else-if="tab === 'assets'"
-      class="glass-card reveal detail-table-card"
-      :bordered="false"
-      shadow="never"
-    >
+    <template v-else-if="tab === 'assets'">
+      <FpCard class="glass-card reveal detail-table-card" :bordered="false" shadow="never">
+        <div class="card-head">
+          <div>
+            <h2>本地录音</h2>
+            <p>保存在本机，不占用云端存储，也不产生录制费用</p>
+          </div>
+          <span class="meeting-count">{{ recordings.length }} 个文件</span>
+        </div>
+
+        <div v-if="recordings.length" class="recording-list">
+          <div v-for="item in recordings" :key="item.id" class="recording-row">
+            <div class="recording-meta">
+              <strong>{{ item.fileName }}</strong>
+              <span>
+                {{ fmtDuration(item.durationSec) }} · {{ Math.max(1, Math.round(item.sizeBytes / 1024)) }} KB
+              </span>
+            </div>
+            <FpButton size="sm" variant="ghost" @click="revealRecording(item)">
+              <Icon name="folder" :size="13" />打开所在文件夹
+            </FpButton>
+          </div>
+        </div>
+        <FpEmpty v-else description="本场没有本地录音" :image-size="64" />
+      </FpCard>
+
+      <FpCard class="glass-card reveal detail-table-card" :bordered="false" shadow="never">
       <div class="card-head">
         <div>
           <h2>录音资产</h2>
@@ -393,6 +424,7 @@ function replay(asset) {
         :image-size="72"
       />
     </FpCard>
+    </template>
 
     <FpCard
       v-else
