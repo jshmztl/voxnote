@@ -30,6 +30,8 @@
       '加载方式：' + (info.mode || '?'),
       '权限处理器：' + (info.perm || '?'),
       '假麦克风：' + (info.fakeMic ? '开' : '关'),
+      '入会身份：' + (info.userId || '?') + ' / 房间 ' + (info.roomId || '?'),
+      '凭据：' + (info.hasCredential ? '已注入' : '未配置'),
       'Electron ' + (versions.electron || '?'),
       'Chromium ' + (versions.chrome || '?'),
       '平台 ' + (info.platform || '?')

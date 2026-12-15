@@ -412,31 +412,58 @@
       }
     })
 
-    /* ---------------- 10. 入会（凭据由环境变量注入，未配置则跳过） ---------------- */
-    await step('trtc-enterRoom', '入会调用（真实凭据）', async function () {
+    /* ---------------- 10. 入会 + 房间驻留（真实凭据；双开验证双端互通） ---------------- */
+    var remote = { users: [], audioAvailable: [], volumes: [], connections: [] }
+    var entered = false
+    var roomId = Number(o.roomId || 12345)
+    var userId = o.userId || 'poc_user_1'
+
+    await step('trtc-enterRoom', '入会调用（真实凭据 + 房间驻留）', async function () {
       if (!trtc) {
         return { status: FAIL, detail: '没有可用的 TRTC 实例' }
       }
       var cred = o.credentials || {}
       if (!cred.sdkAppId || !cred.userSig) {
-        return { status: SKIP, detail: '未配置凭据（环境变量注入，不入库），跳过入会验证' }
+        return { status: SKIP, detail: '未配置凭据（凭据不入库，见 desktop/scripts/run-poc.mjs），跳过入会验证' }
       }
       var params = {
         sdkAppId: Number(cred.sdkAppId),
-        userId: 'poc_user_1',
+        userId: userId,
         userSig: cred.userSig,
-        roomId: 12345,
+        roomId: roomId,
         scene: 'rtc'
       }
+      var EVT = TRTC.EVENT || {}
+      var detach = []
+      var listen = function (key, fn) {
+        if (typeof trtc.on === 'function' && EVT[key]) {
+          trtc.on(EVT[key], fn)
+          detach.push(function () {
+            try { trtc.off(EVT[key], fn) } catch (e) { /* ignore */ }
+          })
+        }
+      }
+      var cleanup = function () {
+        detach.forEach(function (fn) { fn() })
+      }
+      if (typeof trtc.enableAudioVolumeEvaluation === 'function') {
+        trtc.enableAudioVolumeEvaluation(200)
+      }
+      listen('REMOTE_USER_ENTER', function (payload) { remote.users.push(payload) })
+      listen('REMOTE_AUDIO_AVAILABLE', function (payload) { remote.audioAvailable.push(payload) })
+      listen('CONNECTION_STATE_CHANGED', function (payload) { remote.connections.push(payload) })
+      listen('AUDIO_VOLUME', function (payload) {
+        var list = payload && Array.isArray(payload.result) ? payload.result : []
+        list.forEach(function (info) {
+          if (info && info.userId && typeof info.volume === 'number') {
+            remote.volumes.push({ userId: info.userId, volume: info.volume })
+          }
+        })
+      })
       try {
         await withTimeout(trtc.enterRoom(params), 20000, 'enterRoom')
-        try { await trtc.exitRoom() } catch (e2) { /* ignore */ }
-        return {
-          status: PASS,
-          detail: '入会成功并已退出房间（鉴权与信令链路可用）',
-          data: { params: Object.assign({}, params, { userSig: '(已隐去)' }) }
-        }
       } catch (err) {
+        cleanup()
         var info = errInfo(err)
         var text = (info.message || '') + ' ' + JSON.stringify(info.code || '')
         var credentialIssue = /sdkAppId|SDKAppID|signature|UserSig/i.test(text)
@@ -447,6 +474,56 @@
           data: { error: info, params: Object.assign({}, params, { userSig: '(已隐去)' }) }
         }
       }
+      entered = true
+      var publishError = null
+      try {
+        // 真实上行：同一房间的另一个实例才能收到远端音频
+        await withTimeout(
+          trtc.startLocalAudio({ publish: true, audioQuality: 'speech' }),
+          25000,
+          'startLocalAudio'
+        )
+      } catch (err) {
+        publishError = errInfo(err)
+      }
+      await sleep(o.roomStayMs || 15000)
+      cleanup()
+      var remoteVolumes = remote.volumes.filter(function (item) { return item.userId !== userId })
+      var maxRemoteVolume = remoteVolumes.length
+        ? Math.max.apply(null, remoteVolumes.map(function (item) { return item.volume }))
+        : 0
+      var data = {
+        roomId: roomId,
+        userId: userId,
+        remoteUsers: remote.users,
+        remoteAudioAvailable: remote.audioAvailable,
+        remoteVolumeSamples: remoteVolumes.slice(0, 20),
+        maxRemoteVolume: maxRemoteVolume,
+        connections: remote.connections,
+        publishError: publishError
+      }
+      try { await withTimeout(trtc.exitRoom(), 15000, 'exitRoom') } catch (err) { data.exitError = errInfo(err) }
+      return {
+        status: publishError ? FAIL : PASS,
+        detail: publishError
+          ? '已入会但上行失败：' + publishError.message
+          : '入会成功（userId=' + userId + ' roomId=' + roomId + '），驻留 ' +
+            Math.round((o.roomStayMs || 15000) / 1000) + 's：远端用户 ' + remote.users.length +
+            ' 人，远端音轨 ' + remote.audioAvailable.length + ' 路，远端峰值音量 ' + maxRemoteVolume,
+        data: data
+      }
+    })
+
+    /* 双端互通结论（只依据上面跑出来的事实，不推测） */
+    report({
+      id: 'trtc-remote-audio',
+      title: '远端音频订阅 / 双端互通',
+      status: !entered ? BLOCKED : (remote.audioAvailable.length ? PASS : SKIP),
+      detail: !entered
+        ? '缺凭据或缺房间，无法验证'
+        : remote.audioAvailable.length
+          ? '已收到 ' + remote.audioAvailable.length + ' 路远端音轨，说明订阅链路通'
+          : '本次单端驻留未收到远端音轨；双开执行 npm run poc -- --user poc_user_2 可验证'
     })
 
     /* ---------------- 11. AI 降噪插件（可选，需 assetsPath） ---------------- */
@@ -492,8 +569,6 @@
 
     /* ---------------- 12. 必须真实凭据才能验证的能力 ---------------- */
     var blockedItems = [
-      ['trtc-enterRoom-valid', '有效凭据入会', '需要真实 SDKAppID + 服务端签发的 UserSig'],
-      ['trtc-remote-audio', '远端音频订阅 / 双人互通', '需要两个客户端、有效凭据与同一 roomId'],
       ['trtc-reconnect', '断线重连与状态机', '需要真实房间内触发网络中断，POC 无凭据'],
       ['trtc-split-track', '逐人分轨录制（云端单流录制）', '需要 TRTC 控制台开通录制 + COS + 服务端签发录制任务'],
       ['trtc-realtime-subtitle', '实时字幕 / 转写', '需要控制台开通转写能力 + 服务端回调链路']

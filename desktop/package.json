@@ -13,7 +13,7 @@
     "pack": "npm run build && electron-builder --dir",
     "dist:win": "npm run build && electron-builder --win",
     "poc:prepare": "node scripts/prepare-poc.mjs",
-    "poc": "node scripts/prepare-poc.mjs && node scripts/run-poc.mjs"
+    "poc": "node scripts/prepare-poc.mjs && npm run build && node scripts/run-poc.mjs"
   },
   "engines": {
     "node": ">=20.19.0"

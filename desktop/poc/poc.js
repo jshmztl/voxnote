@@ -44,7 +44,10 @@
       perm: config.perm,
       fakeMic: config.fakeMic,
       platform: config.platform,
-      versions: config.versions
+      versions: config.versions,
+      userId: config.userId,
+      roomId: config.roomId,
+      hasCredential: Boolean(config.credentials && config.credentials.sdkAppId && config.credentials.userSig)
     })
 
     try {
@@ -56,11 +59,18 @@
         fakeMic: config.fakeMic,
         host: config,
         credentials: config.credentials,
+        userId: config.userId,
+        roomId: config.roomId,
+        roomStayMs: config.roomStayMs,
         assetsPath: null,
         log: function (message) { console.log('[suite] ' + message) },
         onUpdate: function (results) { ui.render(results) }
       })
       summarize(report.results || [])
+      if (config.reportPath) {
+        var saved = await window.voxnote.poc.saveReport(report)
+        console.log('[poc] 结果落盘：' + saved.path)
+      }
     } catch (err) {
       fatal((err && err.stack) || err)
     }

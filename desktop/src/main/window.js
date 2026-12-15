@@ -8,10 +8,14 @@ import { APP_ORIGIN } from './protocol.js'
 
 /* electron-vite 在 dev 模式注入渲染层地址；打包后走 app:// 自定义协议 */
 const DEV_SERVER_URL = process.env.ELECTRON_RENDERER_URL
-const isDev = !app.isPackaged && Boolean(DEV_SERVER_URL)
+
+/* 注意：Electron 45 起用 `electron .` 启动时 app.isPackaged 也返回 true，
+ * 开发态必须以 process.defaultApp 为准，否则 DevTools、菜单和诊断页都会被误判成生产环境 */
+const isDevRuntime = process.defaultApp === true || !app.isPackaged
+const isDev = isDevRuntime && Boolean(DEV_SERVER_URL)
 
 /* 兼容性诊断页：只在开发态可用，不随安装包分发 */
-const isPocMode = !app.isPackaged && process.env.VOXNOTE_POC === '1'
+const isPocMode = isDevRuntime && process.env.VOXNOTE_POC === '1'
 
 let mainWindow = null
 
@@ -21,6 +25,10 @@ function isExternal(url) {
 
 export function getMainWindow() {
   return mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
+}
+
+export function isDevRuntimeMode() {
+  return isDevRuntime
 }
 
 export function createMainWindow() {
@@ -43,7 +51,7 @@ export function createMainWindow() {
       sandbox: true,
       spellcheck: false,
       // 生产环境关闭 DevTools；开发环境保留以便调试
-      devTools: !app.isPackaged,
+      devTools: isDevRuntime,
       // 关闭后台节流：窗口失焦/最小化时仍保持计时与渲染节奏
       backgroundThrottling: false
     }
@@ -54,6 +62,14 @@ export function createMainWindow() {
     if (!mainWindow || mainWindow.isDestroyed()) return
     mainWindow.show()
   })
+
+  // 诊断页把渲染进程日志转打到终端，无 DevTools 时也能看到每一项结论
+  if (isPocMode) {
+    mainWindow.webContents.on('console-message', (event, level, message) => {
+      const text = typeof message === 'string' ? message : event.message
+      console.log(`[poc:renderer] ${text}`)
+    })
+  }
 
   mainWindow.on('closed', () => {
     mainWindow = null

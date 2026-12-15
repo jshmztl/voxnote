@@ -3,6 +3,7 @@
  * 数据接口按请求路径复用 server 的 REST 契约，渲染层无需感知 HTTP。
  */
 import { app, BrowserWindow, ipcMain } from 'electron'
+import { writeFileSync } from 'node:fs'
 import { getMainWindow } from './window.js'
 import { handleApiRequest } from './api.js'
 import { getMediaStatus } from './permissions.js'
@@ -39,10 +40,22 @@ export function registerIpc() {
 
   ipcMain.handle('media:status', () => getMediaStatus())
 
+  /* 诊断结果落盘是可选项：只有显式给了路径才写，默认仍然只在页面内展示 */
+  ipcMain.handle('poc:report', (_event, report) => {
+    const target = process.env.VOXNOTE_POC_REPORT
+    if (!target) return { saved: false }
+    writeFileSync(target, JSON.stringify(report, null, 2), 'utf8')
+    return { saved: true, path: target }
+  })
+
   ipcMain.handle('poc:config', () => ({
     mode: 'app',
     perm: 'main-handler',
     fakeMic: process.env.VOXNOTE_POC_FAKE_MIC === '1',
+    userId: process.env.VOXNOTE_POC_USER || 'poc_user_1',
+    roomId: Number(process.env.VOXNOTE_POC_ROOM || 0),
+    roomStayMs: Number(process.env.VOXNOTE_POC_STAY_MS || 0),
+    reportPath: process.env.VOXNOTE_POC_REPORT || '',
     platform: process.platform,
     versions: {
       electron: process.versions.electron,
