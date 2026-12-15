@@ -1,10 +1,20 @@
 /* 主进程 · IPC 入口
- * 桌面壳契约：应用信息 + 窗口控制 + 数据接口（voxnote:api）。
+ * 桌面壳契约：应用信息 + 窗口控制 + 数据接口（voxnote:api）+ 媒体权限状态 + POC 配置。
  * 数据接口按请求路径复用 server 的 REST 契约，渲染层无需感知 HTTP。
  */
 import { app, BrowserWindow, ipcMain } from 'electron'
 import { getMainWindow } from './window.js'
 import { handleApiRequest } from './api.js'
+import { getMediaStatus } from './permissions.js'
+
+/* TRTC 凭据只从环境变量读取，绝不写入仓库与安装包；缺省时 POC 页面按 SKIP 处理 */
+function pocCredentials() {
+  const sdkAppId = Number(process.env.VOXNOTE_TRTC_SDK_APP_ID || 0)
+  return {
+    sdkAppId: Number.isFinite(sdkAppId) && sdkAppId > 0 ? sdkAppId : 0,
+    userSig: process.env.VOXNOTE_TRTC_USER_SIG || ''
+  }
+}
 
 function handleWindow(channel, action) {
   ipcMain.on(channel, (event) => {
@@ -26,6 +36,23 @@ export function registerIpc() {
   }))
 
   ipcMain.handle('voxnote:api', (_event, payload) => handleApiRequest(payload || {}))
+
+  ipcMain.handle('media:status', () => getMediaStatus())
+
+  ipcMain.handle('poc:config', () => ({
+    mode: 'app',
+    perm: 'main-handler',
+    fakeMic: process.env.VOXNOTE_POC_FAKE_MIC === '1',
+    platform: process.platform,
+    versions: {
+      electron: process.versions.electron,
+      chrome: process.versions.chrome,
+      node: process.versions.node,
+      v8: process.versions.v8
+    },
+    permissionNote: getMediaStatus().media,
+    credentials: pocCredentials()
+  }))
 
   handleWindow('window:minimize', (win) => win.minimize())
 

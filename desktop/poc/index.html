@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TRTC × Electron 兼容性 POC</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="poc"></div>
+
+  <!-- 诊断套件与结果渲染用普通脚本，保证在 app:// 下按原样执行、不被构建工具改写 -->
+  <script src="./suite.js"></script>
+  <script src="./ui.js"></script>
+  <!-- TRTC 官方 UMD 产物，由 scripts/prepare-poc.mjs 从 node_modules 复制到 vendor/ -->
+  <script src="./vendor/trtc.js"></script>
+  <script src="./poc.js"></script>
+</body>
+</html>

@@ -4,10 +4,14 @@
  */
 import { app, BrowserWindow, shell } from 'electron'
 import { join } from 'node:path'
+import { APP_ORIGIN } from './protocol.js'
 
-/* electron-vite 在 dev 模式注入渲染层地址；打包后走本地构建产物 */
+/* electron-vite 在 dev 模式注入渲染层地址；打包后走 app:// 自定义协议 */
 const DEV_SERVER_URL = process.env.ELECTRON_RENDERER_URL
 const isDev = !app.isPackaged && Boolean(DEV_SERVER_URL)
+
+/* 兼容性诊断页：只在开发态可用，不随安装包分发 */
+const isPocMode = !app.isPackaged && process.env.VOXNOTE_POC === '1'
 
 let mainWindow = null
 
@@ -29,8 +33,8 @@ export function createMainWindow() {
     minWidth: 1180,
     minHeight: 720,
     show: false,
-    backgroundColor: '#f5f7fb',
-    title: '声笺 VOXNOTE',
+    backgroundColor: isPocMode ? '#0b0d12' : '#f5f7fb',
+    title: isPocMode ? 'TRTC 兼容性 POC' : '声笺 VOXNOTE',
     autoHideMenuBar: true,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
@@ -61,18 +65,20 @@ export function createMainWindow() {
     return { action: 'deny' }
   })
 
-  // 只允许停留在应用自身页面（dev server 或本地产物），其余跳转外抛
+  // 只允许停留在应用自身页面（dev server 或 app:// 产物），其余跳转外抛
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    const allowed = isDev ? url.startsWith(DEV_SERVER_URL) : url.startsWith('file://')
+    const allowed = isDev ? url.startsWith(DEV_SERVER_URL) : url.startsWith(APP_ORIGIN)
     if (allowed) return
     event.preventDefault()
     if (isExternal(url)) shell.openExternal(url)
   })
 
-  if (isDev) {
+  if (isPocMode) {
+    mainWindow.loadURL(`${APP_ORIGIN}/poc/index.html`)
+  } else if (isDev) {
     mainWindow.loadURL(DEV_SERVER_URL)
   } else {
-    mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
+    mainWindow.loadURL(`${APP_ORIGIN}/index.html`)
   }
 
   return mainWindow
