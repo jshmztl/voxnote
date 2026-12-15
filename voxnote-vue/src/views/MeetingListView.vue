@@ -132,16 +132,10 @@ function openMeeting(meeting) {
     return
   }
   activeMeeting.set(meeting.id)
-  if (meeting.status === 'processing') {
-    showToast({ message: '会后识别进行中，可先查看实时结果', tone: 'info' })
-    router.push('/timeline')
-    return
+  if (meeting.status === 'expired') {
+    showToast({ message: '该会议的录音已到期清理', tone: 'warning' })
   }
-  if (meeting.status === 'ready') {
-    router.push('/timeline')
-    return
-  }
-  showToast({ message: '该会议的录音已到期清理', tone: 'warning' })
+  router.push(`/meetings/${meeting.id}`)
 }
 
 let timer = null
@@ -309,14 +303,16 @@ onBeforeUnmount(() => {
             size="sm"
             @click="openMeeting(meeting)"
           >
-            查看进度
+            查看详情
           </FpButton>
-          <template v-else-if="meeting.status === 'ready'">
-            <FpButton variant="ghost" size="sm" @click="openMeeting(meeting)">查看纪要</FpButton>
-            <FpButton variant="glass" size="sm" @click="router.push('/export')">
-              <Icon name="download" :size="14" />导出
-            </FpButton>
-          </template>
+          <FpButton
+            v-else-if="meeting.status === 'ready'"
+            variant="glass"
+            size="sm"
+            @click="openMeeting(meeting)"
+          >
+            查看详情
+          </FpButton>
           <FpButton v-else variant="ghost" size="sm" :disabled="true">不可用</FpButton>
         </div>
       </div>

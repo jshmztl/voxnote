@@ -16,13 +16,14 @@ const router = createRouter({
     { path: '/login', name: 'login', component: LoginView, meta: { bare: true } },
     { path: '/', name: 'meetings', component: MeetingListView },
     { path: '/meetings/:id', name: 'meeting-detail', component: MeetingDetailView },
+    /* 时间轴校对与导出是单场会议内的操作，必须带会议 ID */
+    { path: '/meetings/:id/timeline', name: 'timeline', component: TimelineView },
+    { path: '/meetings/:id/export', name: 'export', component: ExportView },
     { path: '/prejoin/:id', name: 'prejoin', component: PreJoinView },
     { path: '/device', name: 'device', component: DeviceView },
     /* 会议室必须带会议 ID，且要先经过会前预览，导航里不再直达 */
     { path: '/room/:id', name: 'room', component: RoomView },
     { path: '/room', redirect: '/' },
-    { path: '/timeline', name: 'timeline', component: TimelineView },
-    { path: '/export', name: 'export', component: ExportView },
     { path: '/settings', name: 'settings', component: SettingsView },
     { path: '/:pathMatch(.*)*', redirect: '/' }
   ],

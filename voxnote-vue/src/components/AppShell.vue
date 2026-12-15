@@ -26,15 +26,14 @@ function confirmSignOut() {
 }
 
 const navItems = [
-  { name: 'meetings', num: '01', label: '会议', icon: 'list', path: '/' },
-  { name: 'timeline', num: '02', label: '时间轴校对', icon: 'audio-lines', path: '/timeline' },
-  { name: 'export', num: '03', label: '导出', icon: 'download', path: '/export' }
+  { name: 'meetings', label: '会议', icon: 'list', path: '/' }
 ]
 
 const statusText = computed(() => {
   if (route.name === 'room') return '会议进行中'
   if (route.name === 'prejoin') return '会前预览'
-  if (route.name === 'timeline') return '会议已结束'
+  if (route.name === 'timeline') return '时间轴校对'
+  if (route.name === 'export') return '字幕导出'
   if (route.name === 'device') return '设备自检'
   if (route.name === 'meeting-detail') return '会议详情'
   return '未在会议中'
@@ -43,7 +42,7 @@ const isLive = computed(() => route.name === 'room')
 
 function isActive(item) {
   if (item.name === 'meetings') {
-    return route.name === 'meetings' || route.name === 'meeting-detail'
+    return ['meetings', 'meeting-detail', 'timeline', 'export'].includes(route.name)
   }
   return route.name === item.name
 }
@@ -58,7 +57,6 @@ function isActive(item) {
       </div>
     </div>
 
-    <div class="nav-label">流程</div>
     <nav class="nav-list">
       <RouterLink
         v-for="item in navItems"
@@ -67,7 +65,6 @@ function isActive(item) {
         class="nav-item"
         :class="{ active: isActive(item) }"
       >
-        <i class="nav-num">{{ item.num }}</i>
         <span class="ico-slot"><Icon :name="item.icon" :size="18" /></span>
         <span>{{ item.label }}</span>
       </RouterLink>
