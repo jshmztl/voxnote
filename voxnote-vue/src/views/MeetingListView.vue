@@ -162,61 +162,51 @@ onBeforeUnmount(() => {
     eyebrow="WORKSPACE · 会议"
     title="会议"
     sub="加入别人的会议，或发起一场新会议。录音、文字稿与导出文件按保留策略自动清理。"
-  >
-    <template #actions>
-      <FpButton variant="glass" @click="openStart">
-        <Icon name="plus" :size="16" />发起会议
-      </FpButton>
-    </template>
-  </PageHeader>
+  />
 
   <div class="home-hero reveal">
     <FpCard class="glass-card hero-card" :bordered="false" shadow="never">
       <div class="hero-head">
         <span class="hero-ico"><Icon name="link" :size="18" /></span>
-        <div>
+        <div class="hero-title">
           <h2>加入会议</h2>
-          <p>输入 9 位会议号，或粘贴主持人发来的邀请链接。</p>
+          <p>输入 9 位会议号，或粘贴主持人发来的邀请链接</p>
         </div>
       </div>
-      <div class="join-row">
+      <div class="hero-action">
         <FpInput
           v-model="joinInput"
-          placeholder="例：234 567 890，或 https://voxnote.app/j/…"
+          placeholder="会议号 / 邀请链接"
           size="lg"
           @keyup.enter="joinMeeting"
         />
         <FpButton variant="primary" size="lg" :loading="joining" @click="joinMeeting">
-          {{ joining ? '查找中…' : '加入会议' }}
+          {{ joining ? '查找中…' : '加入' }}
         </FpButton>
       </div>
-      <span class="hero-hint">
-        <Icon name="shield-check" :size="13" />
-        加入后会先进入会前预览，确认麦克风与网络再进房
-      </span>
+      <div class="hero-foot">
+        <Icon name="shield-check" :size="14" />
+        <span>加入后先进入会前预览，确认麦克风与网络再进房</span>
+      </div>
     </FpCard>
 
-    <FpCard class="glass-card hero-card start" :bordered="false" shadow="never">
+    <FpCard class="glass-card hero-card" :bordered="false" shadow="never">
       <div class="hero-head">
         <span class="hero-ico accent"><Icon name="video" :size="18" /></span>
-        <div>
+        <div class="hero-title">
           <h2>发起会议</h2>
-          <p>创建后同样先做一次设备自检，再开始会议。</p>
+          <p>以「{{ displayName() }}」的身份发起，纯语音最多 10 人</p>
         </div>
       </div>
-      <div class="start-body">
-        <div class="start-meta">
-          <span class="mono">{{ displayName() }}</span>
-          <span>纯语音 · 最多 10 人</span>
-        </div>
-        <FpButton variant="primary" size="lg" @click="openStart">
+      <div class="hero-action">
+        <FpButton variant="primary" size="lg" class="hero-block" @click="openStart">
           <Icon name="plus" :size="16" />发起会议
         </FpButton>
       </div>
-      <span class="hero-hint">
-        <Icon name="mic" :size="13" />
-        会前预览会自动检测一次权限、回声消除与网络
-      </span>
+      <div class="hero-foot">
+        <Icon name="mic" :size="14" />
+        <span>会前预览会自动检测权限、回声消除与网络</span>
+      </div>
     </FpCard>
   </div>
 
