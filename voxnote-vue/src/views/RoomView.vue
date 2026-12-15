@@ -267,7 +267,11 @@ async function load() {
     activeMeeting.set(current.id)
     elapsed.value = current.durationSec || 0
     inviteLink.value = current.invite || `https://voxnote.app/j/${current.inviteCode || current.id}`
-    recording.value = Boolean(current.recording)
+
+    /* 会前预览勾选的录音 / 字幕优先于会议默认值 */
+    const arm = armedMeeting.options() || {}
+    recording.value = typeof arm.recording === 'boolean' ? arm.recording : Boolean(current.recording)
+    captions.value = typeof arm.captions === 'boolean' ? arm.captions : true
 
     await enterRoom(current)
 
