@@ -169,6 +169,25 @@ async function copyInvite() {
 function replay(asset) {
   showToast({ message: `试听 ${asset.name} 的片段 ${asset.part}，需接入录音回放`, tone: 'info' })
 }
+
+const deleteOpen = ref(false)
+const deleting = ref(false)
+
+async function confirmDelete() {
+  if (deleting.value || !meeting.value) return
+  deleting.value = true
+  try {
+    await API.deleteMeeting(meeting.value.id)
+    activeMeeting.set('')
+    deleteOpen.value = false
+    showToast({ message: '会议已删除', tone: 'success' })
+    router.replace('/')
+  } catch (e) {
+    showToast({ message: e.message, tone: 'error' })
+  } finally {
+    deleting.value = false
+  }
+}
 </script>
 
 <template>
@@ -227,6 +246,14 @@ function replay(asset) {
           <Icon name="download" :size="16" />导出
         </FpButton>
       </template>
+      <FpButton
+        v-if="meeting.status !== 'live'"
+        variant="ghost"
+        class="delete-btn"
+        @click="deleteOpen = true"
+      >
+        <Icon name="trash" :size="16" />删除
+      </FpButton>
     </template>
   </PageHeader>
 
@@ -461,4 +488,20 @@ function replay(asset) {
       />
     </FpCard>
   </template>
+
+  <FpModal v-model:visible="deleteOpen" title="删除会议">
+    <template #header>
+      <h3 class="modal-title">删除这场会议？</h3>
+    </template>
+    <p class="modal-note">会议号、参会记录与字幕都会被清除，无法恢复。</p>
+    <template #footer>
+      <FpButton variant="ghost" @click="deleteOpen = false">取消</FpButton>
+      <FpButton variant="danger" :loading="deleting" @click="confirmDelete">删除</FpButton>
+    </template>
+  </FpModal>
 </template>
+
+<style scoped>
+.delete-btn { color: var(--color-text-secondary); }
+.delete-btn:hover { color: var(--color-danger); }
+</style>

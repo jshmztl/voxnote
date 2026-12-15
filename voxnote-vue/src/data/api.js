@@ -37,6 +37,19 @@ export const API = {
     return http.get(`/v1/meetings/${encodeURIComponent(id)}/detail`)
   },
 
+  /* DELETE /v1/meetings/:id —— 服务端删除，桌面端顺手清掉本机镜像 */
+  async deleteMeeting(id) {
+    const data = await serverRequest(`/v1/meetings/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    if (isDesktop) {
+      try {
+        await http.delete(`/v1/meetings/${encodeURIComponent(id)}`)
+      } catch (e) {
+        /* 镜像清理失败不影响删除结果 */
+      }
+    }
+    return data
+  },
+
   /* GET /v1/meetings/live */
   fetchLiveMeeting() {
     return serverRequest('/v1/meetings/live')
