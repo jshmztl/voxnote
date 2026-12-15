@@ -218,7 +218,8 @@ async function join() {
   if (!meeting.value) return
   joining.value = true
   try {
-    if (meeting.value.status === 'scheduled') {
+    /* 主持人进来即开始会议；参会者只进房等待，开始权限在服务端 */
+    if (meeting.value.status === 'scheduled' && meeting.value.role === 'host') {
       await API.startMeeting(meeting.value.id)
     }
     saveSettings({ mic: mic.value, autoMute: muteOnJoin.value })

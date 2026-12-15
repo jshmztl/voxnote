@@ -1,57 +1,93 @@
-/* 数据接口层：桌面端走 IPC、浏览器走 HTTP，两者契约一致（详见 ./http） */
-import { http, ping, downloadExportFile, API_BASE } from './http'
+/* 数据接口层：桌面端走 IPC、浏览器走 HTTP，两者契约一致（详见 ./http）
+ * 会议元数据以服务端为准（跨设备可见），桌面端再镜像一份到本机库，
+ * 详情、时间轴、字幕、导出这些本地产物继续走 IPC。
+ */
+import { http, ping, downloadExportFile, serverRequest, isDesktop, API_BASE } from './http'
 
 export { API_BASE }
 
+/* 桌面端把服务端的会议镜像到本地库，失败不阻塞主流程 */
+async function mirror(meeting) {
+  if (!isDesktop || !meeting || !meeting.id) return meeting
+  try {
+    await http.post('/v1/meetings/mirror', meeting)
+  } catch (e) {
+    /* 镜像失败时仍可继续，只是详情页可能查不到这条本地记录 */
+  }
+  return meeting
+}
+
 export const API = {
-  /* GET /v1/meetings */
-  fetchMeetings() {
-    return http.get('/v1/meetings')
+  /* GET /v1/meetings —— 服务端：当前账号发起或参与过的会议 */
+  async fetchMeetings() {
+    const list = await serverRequest('/v1/meetings')
+    if (isDesktop && Array.isArray(list)) {
+      for (const item of list) await mirror(item)
+    }
+    return list
   },
 
   /* GET /v1/meetings/:id */
-  fetchMeeting(id) {
-    return http.get(`/v1/meetings/${encodeURIComponent(id)}`)
+  async fetchMeeting(id) {
+    return mirror(await serverRequest(`/v1/meetings/${encodeURIComponent(id)}`))
   },
 
-  /* GET /v1/meetings/:id/detail */
+  /* GET /v1/meetings/:id/detail —— 本机资产（录音、事件） */
   fetchMeetingDetail(id) {
     return http.get(`/v1/meetings/${encodeURIComponent(id)}/detail`)
   },
 
   /* GET /v1/meetings/live */
   fetchLiveMeeting() {
-    return http.get('/v1/meetings/live')
+    return serverRequest('/v1/meetings/live')
   },
 
   /* POST /v1/meetings */
-  createMeeting(payload) {
-    return http.post('/v1/meetings', {
-      title: payload.title,
-      recording: payload.recording,
-      captions: payload.captions,
-      host: payload.host
+  async createMeeting(payload) {
+    const data = await serverRequest('/v1/meetings', {
+      method: 'POST',
+      body: {
+        title: payload.title,
+        recording: payload.recording,
+        captions: payload.captions
+      }
     })
+    await mirror(data.meeting)
+    return data
   },
 
   /* POST /v1/meetings/:id/start */
-  startMeeting(id) {
-    return http.post(`/v1/meetings/${encodeURIComponent(id)}/start`)
+  async startMeeting(id) {
+    const data = await serverRequest(`/v1/meetings/${encodeURIComponent(id)}/start`, { method: 'POST' })
+    await mirror(data.meeting)
+    return data
   },
 
   /* POST /v1/meetings/:id/end  { durationSec } */
-  endMeeting(id, durationSec) {
-    return http.post(`/v1/meetings/${encodeURIComponent(id)}/end`, { durationSec })
+  async endMeeting(id, durationSec) {
+    const data = await serverRequest(`/v1/meetings/${encodeURIComponent(id)}/end`, {
+      method: 'POST',
+      body: { durationSec }
+    })
+    await mirror(data.meeting)
+    return data
   },
 
   /* POST /v1/meetings/:id/lock  { locked } */
-  lockMeeting(id, locked) {
-    return http.post(`/v1/meetings/${encodeURIComponent(id)}/lock`, { locked })
+  async lockMeeting(id, locked) {
+    const data = await serverRequest(`/v1/meetings/${encodeURIComponent(id)}/lock`, {
+      method: 'POST',
+      body: { locked }
+    })
+    await mirror(data.meeting)
+    return data
   },
 
   /* POST /v1/meetings/join  { code } */
-  joinMeeting(code) {
-    return http.post('/v1/meetings/join', { code })
+  async joinMeeting(code) {
+    const data = await serverRequest('/v1/meetings/join', { method: 'POST', body: { code } })
+    await mirror(data.meeting)
+    return data
   },
 
   /* GET /v1/meetings/:id/timeline?source=post|realtime */

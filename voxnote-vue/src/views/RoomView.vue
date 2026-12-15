@@ -260,8 +260,13 @@ async function load() {
     }
 
     if (current.status !== 'live') {
-      const started = await API.startMeeting(current.id)
-      current = started.meeting
+      /* 主持人进来即开始；参会者先等主持人开始，房间本身已经可用 */
+      if (current.role === 'host') {
+        const started = await API.startMeeting(current.id)
+        current = started.meeting
+      } else {
+        showToast({ message: '主持人还未开始，已在会议中等待', tone: 'info' })
+      }
     }
     meeting.value = current
     activeMeeting.set(current.id)
