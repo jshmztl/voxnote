@@ -119,8 +119,17 @@ export const API = {
   },
 
   /* GET /v1/meetings/:id/subtitles?after=<cursor> */
+  /* GET /v1/meetings/:id/subtitles?after= —— 服务端：跨设备可见的实时字幕 */
   fetchSubtitles(id, after = 0) {
-    return http.get(`/v1/meetings/${encodeURIComponent(id)}/subtitles?after=${after}`)
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/subtitles?after=${after}`)
+  },
+
+  /* POST /v1/meetings/:id/subtitles —— 把本机识别出的字幕写回服务端 */
+  appendSubtitles(id, items) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/subtitles`, {
+      method: 'POST',
+      body: { items }
+    })
   },
 
   /* GET /v1/meetings/:id/exports */
