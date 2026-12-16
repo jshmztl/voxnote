@@ -2,17 +2,21 @@
  * 启动：node index.js   端口：process.env.PORT || 8787   数据库：VOXNOTE_DB 或同目录 voxnote.db
  */
 import http from 'node:http'
+import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, rm, stat, unlink } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { buildMeetingDetail } from './detail.js'
 import { buildSrt, buildAss } from './exporters.js'
+import { eventFrame, publish, subscribe } from './events.js'
 import {
   addMeetingMember,
+  appendAssetChunk,
   countSubtitles,
   deleteMeeting,
   deleteSegmentsByAsset,
   findAsset,
+  findAssetByPart,
   findExport,
   findLiveMeetingForUser,
   findMeetingByCode,
@@ -98,10 +102,11 @@ function sendError(res, status, code, message) {
   sendJson(res, status, { code, message })
 }
 
-/* 录音资产上传：请求体是原始二进制，直接落盘；超限或中断立即断开并删掉半截文件 */
-function saveUpload(req, filePath, limit) {
+/* 录音资产上传：请求体是原始二进制，直接落盘；超限或中断立即断开并删掉半截文件。
+ * flags='a' 表示这是同一路音轨的后续分片，追加到已有文件末尾 */
+function saveUpload(req, filePath, limit, flags = 'w') {
   return new Promise((resolvePromise, reject) => {
-    const out = createWriteStream(filePath)
+    const out = createWriteStream(filePath, { flags })
     let size = 0
     let settled = false
 
@@ -132,6 +137,17 @@ function saveUpload(req, filePath, limit) {
         resolvePromise(size)
       })
     })
+  })
+}
+
+/* 重复分片：不落盘，但要把请求体读完，否则客户端会看到连接被重置 */
+function drainBody(req) {
+  return new Promise((resolvePromise) => {
+    req.on('data', () => {})
+    req.on('end', resolvePromise)
+    req.on('error', resolvePromise)
+    req.on('aborted', resolvePromise)
+    req.resume()
   })
 }
 
@@ -460,6 +476,8 @@ async function handleMeetings(req, res, rest, url, user) {
         }
 
         rows.forEach((row) => insertSubtitle(meeting.id, row))
+        /* 落库后立刻推给房间里的长连接，其他人不用等下一轮轮询 */
+        rows.forEach((row) => publish(meeting.id, 'caption', row))
         return sendJson(res, 201, {
           code: 0,
           data: { inserted: rows.length, cursor: countSubtitles(meeting.id) }
@@ -469,31 +487,54 @@ async function handleMeetings(req, res, rest, url, user) {
     }
 
     /* /v1/meetings/:id/assets
-     * GET 列出逐人录音资产；POST 上传一段原始音频（客户端各自录自己，天然分轨） */
+     * GET 列出逐人录音资产；POST 上传一个录音分片（主持人按人分轨，边录边传）。
+     * 同一路音轨用 (pid, part) 定位同一份文件，seq 递增；重复 seq 直接丢弃，断网重传不会写重 */
     if (sub === 'assets') {
       if (method === 'GET') return sendOk(res, { items: listAssets(meeting.id) })
       if (method === 'POST') {
+        if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以上传录音')
         const mime = String(req.headers['content-type'] || 'audio/webm').split(';')[0].trim() || 'audio/webm'
         const pid = String(url.searchParams.get('pid') || user.id).slice(0, 64)
         const part = Math.max(1, Math.floor(Number(url.searchParams.get('part')) || 1))
         const offsetMs = Math.max(0, Math.round(Number(url.searchParams.get('offsetMs')) || 0))
         const durationMs = Math.max(0, Math.round(Number(url.searchParams.get('durationMs')) || 0))
+        const seq = Math.max(0, Math.floor(Number(url.searchParams.get('seq')) || 0))
 
-        const id = `asset_${Date.now()}_${randomCode(4)}`
+        const existing = findAssetByPart(meeting.id, pid, part)
+        if (existing && seq <= existing.lastSeq) {
+          await drainBody(req)
+          return sendJson(res, 200, {
+            code: 0,
+            data: { ...existing, duplicate: true }
+          })
+        }
+
+        const id = existing ? existing.id : `asset_${Date.now()}_${randomCode(4)}`
         const dir = join(UPLOAD_DIR, meeting.id)
-        const filePath = join(dir, `${id}.webm`)
+        const filePath = existing ? existing.filePath : join(dir, `${id}.webm`)
         await mkdir(dir, { recursive: true })
 
+        const used = existing ? existing.sizeBytes : 0
         let sizeBytes = 0
         try {
-          sizeBytes = await saveUpload(req, filePath, MAX_ASSET_BYTES)
+          sizeBytes = await saveUpload(req, filePath, Math.max(1024, MAX_ASSET_BYTES - used), existing ? 'a' : 'w')
         } catch (err) {
-          await unlink(filePath).catch(() => {})
+          /* 首个分片写失败就删半个文件；追加失败保留已有内容，只丢这一片 */
+          if (!existing) await unlink(filePath).catch(() => {})
           return sendError(res, 413, 41301, err.message || '录音上传失败')
         }
         if (!sizeBytes) {
-          await unlink(filePath).catch(() => {})
+          if (!existing) await unlink(filePath).catch(() => {})
           return sendError(res, 400, 40001, '录音内容为空')
+        }
+
+        if (existing) {
+          const asset = appendAssetChunk(existing.id, {
+            sizeBytes,
+            durationMs: Math.max(existing.durationMs, offsetMs + durationMs),
+            seq
+          })
+          return sendJson(res, 201, { code: 0, data: asset })
         }
 
         const asset = insertAsset(meeting.id, {
@@ -504,11 +545,51 @@ async function handleMeetings(req, res, rest, url, user) {
           durationMs,
           sizeBytes,
           mime,
-          filePath
+          filePath,
+          chunks: 1,
+          lastSeq: seq
         })
         return sendJson(res, 201, { code: 0, data: asset })
       }
       return methodNotAllowed(res)
+    }
+
+    /* /v1/meetings/:id/recording
+     * 主持人开关录音，成员端只能看到状态：录音文件只有主持人这一路上传 */
+    if (sub === 'recording') {
+      if (method !== 'POST') return methodNotAllowed(res)
+      if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以控制录音')
+      const body = (await readBody(req)) || {}
+      const on = Boolean(body.recording)
+      const updated = updateMeeting(meeting.id, { recording: on })
+      publish(meeting.id, 'recording', { recording: on, at: Date.now() })
+      return sendOk(res, { meeting: forUser(updated, user) })
+    }
+
+    /* /v1/meetings/:id/events —— SSE：字幕与录音状态实时推送
+     * EventSource 不能带 Authorization，这里允许 ?token= 传登录令牌；断线重连带 ?after= 补齐 */
+    if (sub === 'events') {
+      if (method !== 'GET') return methodNotAllowed(res)
+      const raw = Number(url.searchParams.get('after'))
+      const start = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0
+
+      res.writeHead(200, {
+        ...CORS_HEADERS,
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no'
+      })
+      res.write(': connected\n\n')
+
+      const backlog = listSubtitles(meeting.id, start)
+      backlog.items.forEach((item) => res.write(eventFrame('caption', item)))
+      res.write(eventFrame('cursor', { cursor: backlog.cursor }))
+      res.write(eventFrame('recording', { recording: Boolean(meeting.recording), at: Date.now() }))
+
+      const unsubscribe = subscribe(meeting.id, res)
+      req.on('close', unsubscribe)
+      return undefined
     }
 
     /* /v1/meetings/:id/segments
@@ -706,7 +787,11 @@ const server = http.createServer(async (req, res) => {
 
     if (resource === 'meetings') {
       /* 会议是账号数据：所有会议接口都要求登录，按账号隔离 */
-      const user = userFromToken(req.headers.authorization)
+      let user = userFromToken(req.headers.authorization)
+      /* EventSource 带不了请求头，只对事件流放行 ?token= */
+      if (!user && rest[1] === 'events') {
+        user = userFromToken(`Bearer ${url.searchParams.get('token') || ''}`)
+      }
       if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
       return await handleMeetings(req, res, rest, url, user)
     }

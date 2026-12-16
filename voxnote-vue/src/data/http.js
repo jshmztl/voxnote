@@ -23,6 +23,14 @@ const DEFAULT_TIMEOUT = 10000
 
 export const TOKEN_KEY = 'voxnote-token'
 
+export function authToken() {
+  try {
+    return localStorage.getItem(TOKEN_KEY) || ''
+  } catch (e) {
+    return ''
+  }
+}
+
 function authHeaders() {
   try {
     const token = localStorage.getItem(TOKEN_KEY)
