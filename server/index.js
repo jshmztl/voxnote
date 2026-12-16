@@ -11,6 +11,7 @@ import {
   addMeetingMember,
   countSubtitles,
   deleteMeeting,
+  deleteSegmentsByAsset,
   findAsset,
   findExport,
   findLiveMeetingForUser,
@@ -21,6 +22,7 @@ import {
   insertAsset,
   insertExport,
   insertMeeting,
+  insertSegments,
   insertSubtitle,
   listAssetPaths,
   listAssets,
@@ -51,6 +53,12 @@ const REGISTER_WINDOW_MS = Number(process.env.REGISTER_WINDOW_MS) || 60 * 60 * 1
 const MAX_SUBTITLE_BATCH = Number(process.env.SUBTITLE_MAX_BATCH) || 50
 const MAX_SUBTITLE_TEXT = Number(process.env.SUBTITLE_MAX_TEXT) || 500
 const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES) || 256 * 1024
+/* 单场人数上限（含主持人）与邀请链接有效期 */
+const MAX_MEETING_MEMBERS = Number(process.env.MAX_MEETING_MEMBERS) || 10
+
+/* 会后识别结果：一次写入的片段上限、单段文本长度 */
+const MAX_SEGMENT_BATCH = Number(process.env.SEGMENT_MAX_BATCH) || 500
+const MAX_SEGMENT_TEXT = Number(process.env.SEGMENT_MAX_TEXT) || 1000
 
 /* 录音资产：单段上限 300 MB（约 20 小时 32 kbps），落盘目录默认在数据库同级的 uploads/ */
 const MAX_ASSET_BYTES = Number(process.env.ASSET_MAX_BYTES) || 300 * 1024 * 1024
@@ -299,6 +307,16 @@ async function handleMeetings(req, res, rest, url, user) {
     const code = parseJoinCode(raw)
     const meeting = code ? findMeetingByCode(code, raw) : null
     if (!meeting) return sendError(res, 404, 40403, '会议号或邀请码无效，请与主持人确认')
+    /* 邀请链接默认 24 小时有效，过期后必须重新索取 */
+    if (meeting.status === 'expired' || (meeting.expiresAt && Date.now() > meeting.expiresAt)) {
+      return sendError(res, 410, 41001, '链接已过期，请向主持人重新获取')
+    }
+    if (meeting.status === 'ready' || meeting.status === 'ended') {
+      return sendError(res, 400, 40002, '会议已结束，可查看纪要与导出')
+    }
+    if (!isMember(meeting, user) && meeting.memberIds.length >= MAX_MEETING_MEMBERS) {
+      return sendError(res, 403, 40304, `房间已满（${meeting.memberIds.length}/${MAX_MEETING_MEMBERS}）`)
+    }
     if (meeting.locked && !isMember(meeting, user)) {
       return sendError(res, 403, 40303, '主持人已锁定会议，暂时无法加入')
     }
@@ -491,6 +509,64 @@ async function handleMeetings(req, res, rest, url, user) {
         return sendJson(res, 201, { code: 0, data: asset })
       }
       return methodNotAllowed(res)
+    }
+
+    /* /v1/meetings/:id/segments
+     * POST 写入会后识别结果（逐段），时间轴与导出都读这张表；
+     * ?replaceAssetId= 用于同一段录音重跑识别时先清掉旧结果 */
+    if (sub === 'segments') {
+      if (method !== 'POST') return methodNotAllowed(res)
+      const body = await readBody(req)
+      if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+      const list = Array.isArray(body.items) ? body.items : []
+      if (!list.length) return sendError(res, 400, 40001, '没有可写入的片段')
+      if (list.length > MAX_SEGMENT_BATCH) {
+        return sendError(res, 400, 40001, `一次最多写入 ${MAX_SEGMENT_BATCH} 个片段`)
+      }
+
+      const rows = []
+      for (const source of list) {
+        const raw = source || {}
+        const start = Number(raw.start)
+        const end = Number(raw.end)
+        if (!Number.isFinite(start) || start < 0 || !Number.isFinite(end) || end <= start) {
+          return sendError(res, 400, 40001, '片段时间区间不合法（要求 0 ≤ start < end）')
+        }
+        const pid = String(raw.pid || '').slice(0, 64)
+        if (!pid) return sendError(res, 400, 40001, '片段缺少说话人')
+
+        const clip = (value) => String(value || '').slice(0, MAX_SEGMENT_TEXT)
+        const realtime = clip(raw.realtime)
+        const post = clip(raw.post)
+        const final = clip(raw.final)
+        if (!realtime && !post && !final) return sendError(res, 400, 40001, '片段内容不能为空')
+
+        const confidence = Number(raw.confidence)
+        rows.push({
+          id: `seg_${Date.now()}_${randomCode(4)}_${rows.length}`,
+          body: {
+            pid,
+            start: Math.round(start * 100) / 100,
+            end: Math.round(end * 100) / 100,
+            realtime,
+            post,
+            final,
+            confidence: Number.isFinite(confidence) ? Math.min(1, Math.max(0, confidence)) : null,
+            locked: Boolean(raw.locked),
+            assetId: String(raw.assetId || '').slice(0, 64),
+            source: String(raw.source || 'asr').slice(0, 16),
+            revision: 1
+          }
+        })
+      }
+
+      const replaceAssetId = url.searchParams.get('replaceAssetId')
+      if (replaceAssetId) deleteSegmentsByAsset(meeting.id, replaceAssetId)
+      insertSegments(meeting.id, rows)
+      return sendJson(res, 201, {
+        code: 0,
+        data: { inserted: rows.length, segments: rows.map((row) => ({ id: row.id, ...row.body })) }
+      })
     }
 
     /* /v1/meetings/:id/exports */

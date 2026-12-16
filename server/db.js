@@ -51,6 +51,7 @@ db.exec(`
     meeting_no TEXT,
     room_id TEXT,
     locked INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER,
     progress INTEGER,
     done_tracks INTEGER,
     total_tracks INTEGER,
@@ -126,6 +127,12 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_assets_meeting ON recording_assets(meeting_id, offset_ms);
 `)
+
+/* 旧库升级：邀请有效期 24 小时，需要 expires_at 列 */
+const meetingColumns = db.prepare('PRAGMA table_info(meetings)').all().map((col) => col.name)
+if (!meetingColumns.includes('expires_at')) {
+  db.exec('ALTER TABLE meetings ADD COLUMN expires_at INTEGER')
+}
 
 /* ---------- meta ---------- */
 
@@ -205,6 +212,7 @@ function hydrateMeeting(row) {
     meetingNo: row.meeting_no || '',
     roomId: row.room_id || '',
     locked: Boolean(row.locked),
+    expiresAt: row.expires_at || 0,
     progress: row.progress === null ? undefined : row.progress,
     doneTracks: row.done_tracks === null ? undefined : row.done_tracks,
     totalTracks: row.total_tracks === null ? undefined : row.total_tracks
@@ -269,8 +277,8 @@ export function insertMeeting(meeting) {
       INSERT INTO meetings (
         id, seq, title, status, owner_id, day, month, started_at, duration_sec, participants,
         segments_count, recording, captions, invite, invite_code, meeting_no, room_id, locked,
-        progress, done_tracks, total_tracks, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        progress, done_tracks, total_tracks, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       meeting.id,
       nextSeq,
@@ -293,7 +301,8 @@ export function insertMeeting(meeting) {
       meeting.progress ?? null,
       meeting.doneTracks ?? null,
       meeting.totalTracks ?? null,
-      new Date().toISOString()
+      new Date().toISOString(),
+      meeting.expiresAt || Date.now() + 24 * 60 * 60 * 1000
     )
     const memberIds = Array.isArray(meeting.memberIds) ? meeting.memberIds : []
     const members = Array.isArray(meeting.members) ? meeting.members : []
@@ -473,6 +482,47 @@ export function listSegments(meetingId) {
     .prepare('SELECT id, body FROM segments WHERE meeting_id = ? ORDER BY seq')
     .all(meetingId)
     .map((row) => ({ id: row.id, ...JSON.parse(row.body) }))
+}
+
+export function insertSegments(meetingId, list) {
+  const maxRow = db.prepare('SELECT COALESCE(MAX(seq), 0) AS n FROM segments WHERE meeting_id = ?').get(meetingId)
+  let seq = Number(maxRow.n) || 0
+  db.exec('BEGIN')
+  try {
+    list.forEach((item) => {
+      seq += 1
+      db.prepare('INSERT INTO segments (id, meeting_id, seq, body) VALUES (?, ?, ?, ?)').run(
+        item.id,
+        meetingId,
+        seq,
+        JSON.stringify(item.body)
+      )
+    })
+    db.prepare(
+      'UPDATE meetings SET segments_count = (SELECT COUNT(*) FROM segments WHERE meeting_id = ?) WHERE id = ?'
+    ).run(meetingId, meetingId)
+    db.exec('COMMIT')
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+  return list.length
+}
+
+/* 同一段录音重跑识别时，先清掉它上一次的结果，避免片段重复 */
+export function deleteSegmentsByAsset(meetingId, assetId) {
+  const rows = db.prepare('SELECT id, body FROM segments WHERE meeting_id = ?').all(meetingId)
+  const ids = rows
+    .filter((row) => {
+      try {
+        return JSON.parse(row.body).assetId === assetId
+      } catch (e) {
+        return false
+      }
+    })
+    .map((row) => row.id)
+  ids.forEach((id) => db.prepare('DELETE FROM segments WHERE id = ?').run(id))
+  return ids.length
 }
 
 export function updateSegment(id, patch) {
