@@ -6,6 +6,7 @@ import { buildMeetingDetail } from './detail.js'
 import { buildSrt, buildAss } from './exporters.js'
 import {
   addMeetingMember,
+  countSubtitles,
   deleteMeeting,
   findExport,
   findLiveMeetingForUser,
@@ -15,6 +16,7 @@ import {
   getMeeting,
   insertExport,
   insertMeeting,
+  insertSubtitle,
   listExports,
   listMeetingNos,
   listMeetingsForUser,
@@ -37,6 +39,11 @@ const LOGIN_MAX_FAILS = Number(process.env.LOGIN_MAX_FAILS) || 5
 const LOGIN_WINDOW_MS = Number(process.env.LOGIN_WINDOW_MS) || 15 * 60 * 1000
 const REGISTER_MAX_ATTEMPTS = Number(process.env.REGISTER_MAX_ATTEMPTS) || 3
 const REGISTER_WINDOW_MS = Number(process.env.REGISTER_WINDOW_MS) || 60 * 60 * 1000
+
+/* 字幕写入限制：一次批量上限与单条字数，避免客户端误传超大请求 */
+const MAX_SUBTITLE_BATCH = Number(process.env.SUBTITLE_MAX_BATCH) || 50
+const MAX_SUBTITLE_TEXT = Number(process.env.SUBTITLE_MAX_TEXT) || 500
+const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES) || 256 * 1024
 
 /* 直连部署，只认 socket 地址；带 X-Forwarded-For 反而可被伪造绕过 */
 function clientIp(req) {
@@ -80,7 +87,17 @@ function methodNotAllowed(res) {
 function readBody(req) {
   return new Promise((resolve) => {
     const chunks = []
-    req.on('data', (chunk) => chunks.push(chunk))
+    let size = 0
+    req.on('data', (chunk) => {
+      size += chunk.length
+      /* 字幕写入是唯一的批量写入接口，超过上限直接拒绝，避免超大请求体吃内存 */
+      if (size > MAX_BODY_BYTES) {
+        resolve(null)
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8').trim()
       if (!raw) return resolve({})
@@ -324,12 +341,46 @@ async function handleMeetings(req, res, rest, url, user) {
       })
     }
 
-    /* /v1/meetings/:id/subtitles?after=<cursor> */
+    /* /v1/meetings/:id/subtitles?after=<cursor>
+     * GET 按游标拉增量；POST 写入实时字幕（客户端本地识别、会后重识别都走这里） */
     if (sub === 'subtitles') {
-      if (method !== 'GET') return methodNotAllowed(res)
-      const raw = Number(url.searchParams.get('after'))
-      const start = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0
-      return sendOk(res, listSubtitles(meeting.id, start))
+      if (method === 'GET') {
+        const raw = Number(url.searchParams.get('after'))
+        const start = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0
+        return sendOk(res, listSubtitles(meeting.id, start))
+      }
+      if (method === 'POST') {
+        const body = await readBody(req)
+        if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+        const list = Array.isArray(body.items) ? body.items : [body]
+        if (!list.length) return sendError(res, 400, 40001, '没有可写入的字幕')
+        if (list.length > MAX_SUBTITLE_BATCH) {
+          return sendError(res, 400, 40001, `一次最多写入 ${MAX_SUBTITLE_BATCH} 条字幕`)
+        }
+
+        const rows = []
+        for (const item of list) {
+          const text = String((item && item.text) || '').trim()
+          if (!text) return sendError(res, 400, 40001, '字幕内容不能为空')
+          if (text.length > MAX_SUBTITLE_TEXT) {
+            return sendError(res, 400, 40001, `单条字幕不能超过 ${MAX_SUBTITLE_TEXT} 字`)
+          }
+          const t = Number(item.t)
+          rows.push({
+            pid: String(item.pid || '').slice(0, 64),
+            t: Number.isFinite(t) && t > 0 ? Math.round(t) : 0,
+            text,
+            draft: Boolean(item.draft)
+          })
+        }
+
+        rows.forEach((row) => insertSubtitle(meeting.id, row))
+        return sendJson(res, 201, {
+          code: 0,
+          data: { inserted: rows.length, cursor: countSubtitles(meeting.id) }
+        })
+      }
+      return methodNotAllowed(res)
     }
 
     /* /v1/meetings/:id/exports */
