@@ -2,7 +2,7 @@
  * 会议元数据以服务端为准（跨设备可见），桌面端再镜像一份到本机库，
  * 详情、时间轴、字幕、导出这些本地产物继续走 IPC。
  */
-import { http, ping, downloadExportFile, serverRequest, isDesktop, API_BASE } from './http'
+import { http, ping, downloadExportFile, serverRequest, uploadBlob, isDesktop, API_BASE } from './http'
 
 export { API_BASE }
 
@@ -130,6 +130,24 @@ export const API = {
       method: 'POST',
       body: { items }
     })
+  },
+
+  /* POST /v1/meetings/:id/assets —— 上传一段本机录音（二进制流） */
+  uploadAsset(id, blob, meta) {
+    const params = new URLSearchParams({
+      pid: String(meta.pid || ''),
+      part: String(meta.part || 1),
+      offsetMs: String(meta.offsetMs || 0),
+      durationMs: String(meta.durationMs || 0)
+    })
+    return uploadBlob(`/v1/meetings/${encodeURIComponent(id)}/assets?${params}`, blob, {
+      timeout: 5 * 60 * 1000
+    })
+  },
+
+  /* GET /v1/meetings/:id/assets */
+  listAssets(id) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/assets`)
   },
 
   /* GET /v1/meetings/:id/exports */

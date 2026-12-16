@@ -132,6 +132,37 @@ export async function serverRequest(path, { method = 'GET', body, timeout = DEFA
   }
 }
 
+/* 上传原始二进制（录音资产）：请求体不是 JSON，但响应仍是 { code, data } 信封 */
+export async function uploadBlob(path, blob, { timeout = 0 } = {}) {
+  const controller = timeout ? new AbortController() : null
+  const timer = controller ? setTimeout(() => controller.abort(), timeout) : null
+  try {
+    const res = await fetch(`${API_BASE}${path}`, {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': blob.type || 'application/octet-stream' },
+      body: blob,
+      signal: controller ? controller.signal : undefined
+    })
+    let payload = null
+    try {
+      payload = await res.json()
+    } catch (e) {
+      payload = null
+    }
+    if (!res.ok || !payload || payload.code !== 0) {
+      const message = payload && payload.message ? payload.message : `上传失败（HTTP ${res.status}）`
+      throw new ApiError(message, payload ? payload.code : res.status, res.status)
+    }
+    return payload.data
+  } catch (err) {
+    if (err instanceof ApiError) throw err
+    if (err && err.name === 'AbortError') throw new ApiError('上传超时', 0, 0)
+    throw new ApiError('上传失败：无法连接服务端', 0, 0)
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
 /* 用健康检查端点测一次往返延迟（桌面端即 IPC 往返） */
 export async function ping(timeout = 4000) {
   const started = performance.now()
