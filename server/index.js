@@ -26,10 +26,23 @@ import {
   updateSegment
 } from './db.js'
 import { login, register, userFromToken } from './auth.js'
+import { blocked, hit, reset, retryText } from './limiter.js'
 import { genUserSig, readTrtcConfig } from './sig.js'
 import { newMeetingNo, parseJoinCode } from './meetingNo.js'
 
 const PORT = Number(process.env.PORT) || 8787
+
+/* 账号接口的频率限制：登录按失败次数算，注册按尝试次数算 */
+const LOGIN_MAX_FAILS = Number(process.env.LOGIN_MAX_FAILS) || 5
+const LOGIN_WINDOW_MS = Number(process.env.LOGIN_WINDOW_MS) || 15 * 60 * 1000
+const REGISTER_MAX_ATTEMPTS = Number(process.env.REGISTER_MAX_ATTEMPTS) || 3
+const REGISTER_WINDOW_MS = Number(process.env.REGISTER_WINDOW_MS) || 60 * 60 * 1000
+
+/* 直连部署，只认 socket 地址；带 X-Forwarded-For 反而可被伪造绕过 */
+function clientIp(req) {
+  const ip = (req.socket && req.socket.remoteAddress) || 'unknown'
+  return ip.replace(/^::ffff:/, '')
+}
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -395,12 +408,26 @@ const server = http.createServer(async (req, res) => {
     /* 账号：注册 / 登录 / 当前用户 */
     if (resource === 'auth' && rest.length === 1 && (rest[0] === 'register' || rest[0] === 'login')) {
       if (req.method !== 'POST') return methodNotAllowed(res)
+
+      const isRegister = rest[0] === 'register'
+      const key = `${isRegister ? 'register' : 'login'}:${clientIp(req)}`
+      const limit = isRegister ? REGISTER_MAX_ATTEMPTS : LOGIN_MAX_FAILS
+      const windowMs = isRegister ? REGISTER_WINDOW_MS : LOGIN_WINDOW_MS
+      const state = blocked(key, limit, windowMs)
+      if (state.blocked) {
+        return sendError(res, 429, 42901, `尝试过于频繁，请 ${retryText(state.retryAfterSec)}后再试`)
+      }
+
       const body = await readBody(req)
       if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
       try {
-        const result = rest[0] === 'register' ? register(body) : login(body)
+        const result = isRegister ? register(body) : login(body)
+        /* 登录成功清掉失败计数；注册成功也占配额，防止脚本刷号 */
+        if (isRegister) hit(key, windowMs)
+        else reset(key)
         return sendOk(res, result)
       } catch (err) {
+        if (isRegister || err.status === 401) hit(key, windowMs)
         return sendError(res, err.status || 400, 40101, err.message)
       }
     }
