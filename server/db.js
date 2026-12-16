@@ -369,14 +369,17 @@ export function listParticipants() {
     .map((row) => ({ id: row.id, name: row.name, role: row.role || '参会者', c: row.color || '#8E8E93', muted: Boolean(row.muted) }))
 }
 
+export function countSubtitles(meetingId) {
+  return db.prepare('SELECT COUNT(*) AS n FROM subtitles WHERE meeting_id = ?').get(meetingId).n
+}
+
 export function listSubtitles(meetingId, after) {
-  const total = db.prepare('SELECT COUNT(*) AS n FROM subtitles WHERE meeting_id = ?').get(meetingId).n
   const rows = db
     .prepare('SELECT pid, t, text, draft FROM subtitles WHERE meeting_id = ? ORDER BY seq LIMIT -1 OFFSET ?')
     .all(meetingId, after)
   return {
     items: rows.map((row) => ({ pid: row.pid, t: row.t, text: row.text, draft: Boolean(row.draft) })),
-    cursor: total
+    cursor: countSubtitles(meetingId)
   }
 }
 
