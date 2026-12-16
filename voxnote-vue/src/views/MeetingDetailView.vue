@@ -6,6 +6,7 @@ import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
 import { activeMeeting } from '../data/session'
 import { statusMeta, fmtDuration, fmtMeetingNo } from '../utils/meeting'
+import { copyText } from '../utils/clipboard'
 
 const route = useRoute()
 const router = useRouter()
@@ -158,12 +159,12 @@ async function copyInvite() {
   const m = meeting.value
   if (!m) return
   const link = m.invite || `https://voxnote.app/j/${m.id}`
-  try {
-    await navigator.clipboard.writeText(link)
-    showToast({ message: '邀请链接已复制，24 小时内有效', tone: 'success' })
-  } catch (e) {
-    showToast({ message: '复制失败，请手动复制邀请链接', tone: 'error' })
-  }
+  const ok = await copyText(link)
+  showToast(
+    ok
+      ? { message: '邀请链接已复制', tone: 'success' }
+      : { message: '复制失败，请手动复制邀请链接', tone: 'error' }
+  )
 }
 
 function replay(asset) {

@@ -2,7 +2,6 @@
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
-import { themeItems, themeModel } from '../composables/useAppTheme'
 import { auth, displayName, logout } from '../data/auth'
 import logoUrl from '../assets/logo.png'
 
@@ -79,7 +78,6 @@ function isActive(item) {
         <span class="ico-slot"><Icon name="settings" :size="16" /></span>
         <span>设置</span>
       </RouterLink>
-      <FpSegmented v-model="themeModel" :items="themeItems" size="sm" block />
       <div class="nav-status" :class="{ live: isLive }">
         <span class="dot" />{{ statusText }}
       </div>
