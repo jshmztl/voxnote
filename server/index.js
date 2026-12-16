@@ -368,7 +368,8 @@ async function handleMeetings(req, res, rest, url, user) {
           const t = Number(item.t)
           rows.push({
             pid: String(item.pid || '').slice(0, 64),
-            t: Number.isFinite(t) && t > 0 ? Math.round(t) : 0,
+            /* t 单位为秒（保留一位小数），与时间轴、导出里的时间保持同一口径 */
+            t: Number.isFinite(t) && t > 0 ? Math.round(t * 10) / 10 : 0,
             text,
             draft: Boolean(item.draft)
           })

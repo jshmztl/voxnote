@@ -43,6 +43,14 @@ const locking = ref(false)
 const captionSize = loadSettings().captionSize || 16
 
 let subCursor = 0
+/* 已经写进服务端的本机字幕指纹：轮询把自己写的那句再拉回来时按指纹跳过 */
+let subSeq = 0
+const postedCaptions = new Set()
+let subPosting = Promise.resolve()
+
+function captionKey(item) {
+  return `${item.pid}|${item.t}|${item.text}`
+}
 let trtc = null
 let localUserId = ''
 let recorder = null
@@ -127,13 +135,17 @@ function scrollSubs() {
 }
 
 function applySubtitles(items, replace) {
-  const mapped = items.map((item, index) => ({
-    pid: item.pid,
-    t: item.t,
-    text: item.text,
-    draft: !!item.draft,
-    id: `sub-${replace ? index : `${subCursor}-${index}`}`
-  }))
+  const mapped = items.map((item) => {
+    /* 服务端的字幕可能来自还没进过 TRTC 事件的参会者，先把人补进列表 */
+    if (item.pid && item.pid !== localUserId) upsertRemote(item.pid)
+    return {
+      pid: item.pid,
+      t: item.t,
+      text: item.text,
+      draft: !!item.draft,
+      id: `sub-${subSeq++}`
+    }
+  })
   subs.value = replace ? mapped : subs.value.concat(mapped)
   if (subs.value.length > 40) subs.value = subs.value.slice(-40)
   scrollSubs()
@@ -316,10 +328,10 @@ async function pollSubtitles() {
   if (!meeting.value || !roomReady.value) return
   try {
     const data = await API.fetchSubtitles(meeting.value.id, subCursor)
-    if (data && data.items && data.items.length) {
-      subCursor = data.cursor
-      applySubtitles(data.items, false)
-    }
+    if (!data || !Array.isArray(data.items)) return
+    const fresh = data.items.filter((item) => !postedCaptions.has(captionKey(item)))
+    if (fresh.length) applySubtitles(fresh, false)
+    subCursor = typeof data.cursor === 'number' ? data.cursor : subCursor
   } catch (e) {
     /* 轮询失败静默，下一轮重试 */
   }
@@ -505,18 +517,33 @@ async function toggleRecording() {
   }
 }
 
-/* 实时字幕：桌面端用本机离线识别，逐句落到字幕列表里 */
+/* 实时字幕：桌面端用本机离线识别，逐句落到字幕列表并同步给其他参会者 */
 function appendCaption(data) {
   if (!data || !data.text) return
+  const text = String(data.text).trim()
+  if (!text) return
   const item = {
-    id: `sub-local-${Date.now()}-${subs.value.length}`,
+    id: `sub-${subSeq++}`,
     pid: localUserId,
-    t: elapsed.value,
-    text: data.text,
+    t: Math.round(elapsed.value * 10) / 10,
+    text,
     draft: Number(data.confidence) < 0.6
   }
   subs.value = subs.value.concat([item]).slice(-40)
   scrollSubs()
+
+  /* 串行写入，避免并发 POST 把字幕顺序写乱 */
+  const key = captionKey(item)
+  postedCaptions.add(key)
+  subPosting = subPosting
+    .then(() =>
+      API.appendSubtitles(meeting.value.id, [
+        { pid: item.pid, t: item.t, text: item.text, draft: item.draft }
+      ])
+    )
+    .catch(() => {
+      postedCaptions.delete(key)
+    })
 }
 
 async function startCaptionFeed() {
