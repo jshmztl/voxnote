@@ -145,6 +145,15 @@ export const API = {
     })
   },
 
+  /* POST /v1/meetings/:id/segments —— 写入会后识别片段（替换某段录音旧结果时带 replaceAssetId） */
+  appendSegments(id, items, replaceAssetId) {
+    const query = replaceAssetId ? `?replaceAssetId=${encodeURIComponent(replaceAssetId)}` : ''
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/segments${query}`, {
+      method: 'POST',
+      body: { items }
+    })
+  },
+
   /* GET /v1/meetings/:id/assets */
   listAssets(id) {
     return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/assets`)
