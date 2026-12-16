@@ -112,7 +112,8 @@ db.exec(`
     content TEXT NOT NULL
   );
 
-  /* 逐人录音资产：每个客户端录自己的麦克风，一段一个文件，offset_ms 相对会议开始 */
+  /* 逐人录音资产：主持人按人分轨录制，一路音轨一个文件、多个分片顺序追加。
+   * offset_ms 相对会议开始；last_seq 记录已落盘的最大分片号，用来丢弃重传的分片 */
   CREATE TABLE IF NOT EXISTS recording_assets (
     id TEXT PRIMARY KEY,
     meeting_id TEXT NOT NULL,
@@ -123,6 +124,8 @@ db.exec(`
     size_bytes INTEGER NOT NULL DEFAULT 0,
     mime TEXT,
     file_path TEXT NOT NULL,
+    chunks INTEGER NOT NULL DEFAULT 0,
+    last_seq INTEGER NOT NULL DEFAULT -1,
     created_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_assets_meeting ON recording_assets(meeting_id, offset_ms);
@@ -132,6 +135,15 @@ db.exec(`
 const meetingColumns = db.prepare('PRAGMA table_info(meetings)').all().map((col) => col.name)
 if (!meetingColumns.includes('expires_at')) {
   db.exec('ALTER TABLE meetings ADD COLUMN expires_at INTEGER')
+}
+
+/* 旧库升级：录音改成边录边传后需要分片计数与最大分片号 */
+const assetColumns = db.prepare('PRAGMA table_info(recording_assets)').all().map((col) => col.name)
+if (!assetColumns.includes('chunks')) {
+  db.exec('ALTER TABLE recording_assets ADD COLUMN chunks INTEGER NOT NULL DEFAULT 0')
+}
+if (!assetColumns.includes('last_seq')) {
+  db.exec('ALTER TABLE recording_assets ADD COLUMN last_seq INTEGER NOT NULL DEFAULT -1')
 }
 
 /* ---------- meta ---------- */
@@ -428,11 +440,13 @@ export function insertAsset(meetingId, item) {
     sizeBytes: Math.max(0, Math.round(Number(item.sizeBytes) || 0)),
     mime: String(item.mime || 'audio/webm'),
     filePath: String(item.filePath || ''),
+    chunks: Math.max(0, Math.round(Number(item.chunks) || 0)),
+    lastSeq: Number.isFinite(Number(item.lastSeq)) ? Math.round(Number(item.lastSeq)) : -1,
     createdAt: Date.now()
   }
   db.prepare(
-    `INSERT INTO recording_assets (id, meeting_id, pid, part, offset_ms, duration_ms, size_bytes, mime, file_path, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO recording_assets (id, meeting_id, pid, part, offset_ms, duration_ms, size_bytes, mime, file_path, chunks, last_seq, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     row.id,
     meetingId,
@@ -443,16 +457,47 @@ export function insertAsset(meetingId, item) {
     row.sizeBytes,
     row.mime,
     row.filePath,
+    row.chunks,
+    row.lastSeq,
     row.createdAt
   )
   return row
+}
+
+/* 同一路音轨的第 N 个分片：只累加，不换文件 */
+export function appendAssetChunk(id, { sizeBytes, durationMs, seq }) {
+  db.prepare(
+    `UPDATE recording_assets
+     SET size_bytes = size_bytes + ?, chunks = chunks + 1,
+         last_seq = ?, duration_ms = MAX(duration_ms, ?)
+     WHERE id = ?`
+  ).run(
+    Math.max(0, Math.round(Number(sizeBytes) || 0)),
+    Math.max(0, Math.round(Number(seq) || 0)),
+    Math.max(0, Math.round(Number(durationMs) || 0)),
+    String(id)
+  )
+  return findAsset(id)
+}
+
+/* 按 会议 + 说话人 + 分段号 找回同一路音轨，客户端重传分片时不会多建文件 */
+export function findAssetByPart(meetingId, pid, part) {
+  return (
+    db
+      .prepare(
+        `SELECT id, meeting_id AS meetingId, pid, part, offset_ms AS offsetMs, duration_ms AS durationMs,
+                size_bytes AS sizeBytes, mime, file_path AS filePath, chunks, last_seq AS lastSeq
+         FROM recording_assets WHERE meeting_id = ? AND pid = ? AND part = ? LIMIT 1`
+      )
+      .get(String(meetingId), String(pid), Number(part) || 1) || null
+  )
 }
 
 export function listAssets(meetingId) {
   return db
     .prepare(
       `SELECT id, pid, part, offset_ms AS offsetMs, duration_ms AS durationMs, size_bytes AS sizeBytes,
-              mime, created_at AS createdAt
+              mime, chunks, created_at AS createdAt
        FROM recording_assets WHERE meeting_id = ? ORDER BY offset_ms, part, created_at`
     )
     .all(meetingId)

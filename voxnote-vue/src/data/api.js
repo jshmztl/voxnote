@@ -2,7 +2,7 @@
  * 会议元数据以服务端为准（跨设备可见），桌面端再镜像一份到本机库，
  * 详情、时间轴、字幕、导出这些本地产物继续走 IPC。
  */
-import { http, ping, downloadExportFile, serverRequest, uploadBlob, isDesktop, API_BASE } from './http'
+import { http, ping, downloadExportFile, serverRequest, uploadBlob, isDesktop, API_BASE, authToken } from './http'
 
 export { API_BASE }
 
@@ -132,17 +132,64 @@ export const API = {
     })
   },
 
-  /* POST /v1/meetings/:id/assets —— 上传一段本机录音（二进制流） */
-  uploadAsset(id, blob, meta) {
+  /* POST /v1/meetings/:id/assets —— 上传一个录音分片（二进制流，同一 pid+part 顺序追加） */
+  uploadAssetChunk(id, blob, meta) {
     const params = new URLSearchParams({
       pid: String(meta.pid || ''),
       part: String(meta.part || 1),
       offsetMs: String(meta.offsetMs || 0),
-      durationMs: String(meta.durationMs || 0)
+      durationMs: String(meta.durationMs || 0),
+      seq: String(meta.seq || 0)
     })
     return uploadBlob(`/v1/meetings/${encodeURIComponent(id)}/assets?${params}`, blob, {
-      timeout: 5 * 60 * 1000
+      timeout: 30000
     })
+  },
+
+  /* POST /v1/meetings/:id/recording  { recording } —— 主持人开关录音，成员端只读状态 */
+  setRecording(id, recording) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/recording`, {
+      method: 'POST',
+      body: { recording }
+    })
+  },
+
+  /* GET /v1/meetings/:id/events —— SSE 事件流：字幕 + 录音状态
+   * EventSource 不能带 Authorization，令牌走 query；断线重连时用 after 游标补齐 */
+  subscribeEvents(id, { after = 0, onCaption, onRecording, onError, onOpen } = {}) {
+    const source = new EventSource(
+      `${API_BASE}/v1/meetings/${encodeURIComponent(id)}/events?after=${after}&token=${encodeURIComponent(authToken())}`
+    )
+    const parse = (event) => {
+      try {
+        return JSON.parse(event.data)
+      } catch (e) {
+        return null
+      }
+    }
+    source.addEventListener('caption', (event) => {
+      const item = parse(event)
+      if (item && onCaption) onCaption(item)
+    })
+    source.addEventListener('recording', (event) => {
+      const item = parse(event)
+      if (item && onRecording) onRecording(item)
+    })
+    source.onopen = () => {
+      if (onOpen) onOpen()
+    }
+    source.onerror = () => {
+      if (onError) onError(source)
+    }
+    return {
+      close() {
+        source.close()
+      },
+      /* 0=CONNECTING 1=OPEN 2=CLOSED */
+      state() {
+        return source.readyState
+      }
+    }
   },
 
   /* POST /v1/meetings/:id/segments —— 写入会后识别片段（替换某段录音旧结果时带 replaceAssetId） */

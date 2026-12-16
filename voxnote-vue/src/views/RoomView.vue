@@ -43,23 +43,45 @@ const locking = ref(false)
 const captionSize = loadSettings().captionSize || 16
 
 let subCursor = 0
-/* 已经写进服务端的本机字幕指纹：轮询把自己写的那句再拉回来时按指纹跳过 */
 let subSeq = 0
-const postedCaptions = new Set()
+/* 字幕指纹：本机写进去的那句会被事件流推回来，按指纹跳过；重连补历史也靠它去重 */
+const seenCaptions = new Set()
 let subPosting = Promise.resolve()
 
 function captionKey(item) {
   return `${item.pid}|${item.t}|${item.text}`
 }
+
+function rememberCaption(item) {
+  const key = captionKey(item)
+  if (seenCaptions.has(key)) return false
+  seenCaptions.add(key)
+  /* 长会议只留最近一段指纹，避免集合无限膨胀 */
+  if (seenCaptions.size > 3000) {
+    let drop = 1000
+    seenCaptions.forEach((value) => {
+      if (drop > 0) {
+        seenCaptions.delete(value)
+        drop -= 1
+      }
+    })
+  }
+  return true
+}
+
 let trtc = null
 let localUserId = ''
-let recorder = null
-let recChunks = []
-let recStartedAt = 0
-/* 逐人分轨：每段录音单独一个资产，part 递增，offset 相对会议开始 */
-let recPart = 0
-let recOffsetMs = 0
 let captionUnsubscribe = null
+let eventStream = null
+let captionTimer = null
+const remoteTimers = new Set()
+
+/* 主持人按人分轨录音：pid → 一路独立的 MediaRecorder 与上传队列 */
+const tracks = new Map()
+const trackStats = ref({ live: 0, uploaded: 0, lost: 0 })
+
+/* 每片 8 秒：断网最多丢这一片，不必等会议结束才传 */
+const CHUNK_MS = 8000
 
 const tabItems = [
   { label: '实时字幕', value: 'subs' },
@@ -69,6 +91,11 @@ const tabItems = [
 const isHost = computed(() => Boolean(meeting.value && meeting.value.role === 'host'))
 const meetingNoText = computed(() => fmtMeetingNo(meeting.value && meeting.value.meetingNo) || '—')
 const locked = computed(() => Boolean(meeting.value && meeting.value.locked))
+
+/* 录音只有主持人这一侧真实存在：成员看到的只是「主持人已开启录音」这个状态 */
+const recordingOn = computed(() =>
+  isHost.value ? recording.value : Boolean(meeting.value && meeting.value.recording)
+)
 
 /* 会前预览选好的麦克风直接带进会议 */
 const micId = computed(() => {
@@ -175,9 +202,14 @@ function attachTrtcEvents() {
   trtc.on(EVT.REMOTE_USER_EXIT, ({ userId }) => {
     participants.value = participants.value.filter((item) => item.id !== userId)
     delete volumes.value[userId]
+    /* 人走了就收掉他这一路录音，资产随即定格 */
+    if (tracks.has(userId)) stopTrack(userId).catch(() => {})
   })
   trtc.on(EVT.REMOTE_AUDIO_AVAILABLE, ({ userId }) => {
     upsertRemote(userId)
+    /* 主持人这边一收到远端音轨就挂上独立录音器 */
+    attachRemoteTrack(userId)
+    scheduleRemoteAttach(userId)
   })
   trtc.on(EVT.AUDIO_VOLUME, (payload) => {
     const list = payload && Array.isArray(payload.result) ? payload.result : []
@@ -307,17 +339,28 @@ async function load() {
 
     /* 会前预览勾选的录音 / 字幕优先于会议默认值 */
     const arm = armedMeeting.options() || {}
-    recording.value = typeof arm.recording === 'boolean' ? arm.recording : Boolean(current.recording)
     captions.value = typeof arm.captions === 'boolean' ? arm.captions : true
+    /* 成员端不录音，只把主持人的录音状态拿过来展示 */
+    recording.value = isHost.value
+      ? (typeof arm.recording === 'boolean' ? arm.recording : Boolean(current.recording))
+      : Boolean(current.recording)
 
     await enterRoom(current)
 
-    if (recording.value) await startLocalRecording()
+    if (isHost.value) {
+      if (recording.value) await startRecording()
+      /* 主持人是否录音以本地开关为准，顺手把状态同步给成员端 */
+      else await API.setRecording(current.id, false).catch(() => {})
+    }
     if (captions.value) await startCaptionFeed()
 
     const feed = await API.fetchSubtitles(current.id, 0).catch(() => ({ items: [], cursor: 0 }))
     subCursor = feed.cursor || 0
+    ;(feed.items || []).forEach((item) => rememberCaption(item))
     applySubtitles(feed.items || [], true)
+
+    /* 实时字幕走事件流；连不上再降级成 5 秒轮询 */
+    startEvents()
   } catch (e) {
     error.value = e.message
     meeting.value = null
@@ -332,12 +375,60 @@ async function pollSubtitles() {
   try {
     const data = await API.fetchSubtitles(meeting.value.id, subCursor)
     if (!data || !Array.isArray(data.items)) return
-    const fresh = data.items.filter((item) => !postedCaptions.has(captionKey(item)))
+    const fresh = data.items.filter((item) => rememberCaption(item))
     if (fresh.length) applySubtitles(fresh, false)
     subCursor = typeof data.cursor === 'number' ? data.cursor : subCursor
   } catch (e) {
     /* 轮询失败静默，下一轮重试 */
   }
+}
+
+/* SSE 事件流：字幕与录音状态由服务端主动推，延迟从 5 秒降到一次网络往返 */
+function startEvents() {
+  stopEvents()
+  if (!meeting.value) return
+  const meetingId = meeting.value.id
+  let opened = false
+
+  eventStream = API.subscribeEvents(meetingId, {
+    after: subCursor,
+    onCaption(item) {
+      if (!rememberCaption(item)) return
+      applySubtitles([item], false)
+      subCursor += 1
+    },
+    onRecording(payload) {
+      if (isHost.value || !meeting.value) return
+      meeting.value = { ...meeting.value, recording: Boolean(payload.recording) }
+    },
+    onOpen() {
+      opened = true
+      stopPollingFallback()
+    },
+    onError(source) {
+      /* 0/1 时 EventSource 自己会重连；彻底关掉（鉴权失效、接口 404）才降级轮询 */
+      if (!opened || source.readyState === 2) fallbackToPolling()
+    }
+  })
+}
+
+function stopEvents() {
+  if (eventStream) {
+    eventStream.close()
+    eventStream = null
+  }
+}
+
+function fallbackToPolling() {
+  stopEvents()
+  if (captionTimer) return
+  captionTimer = setInterval(pollSubtitles, 5000)
+}
+
+function stopPollingFallback() {
+  if (!captionTimer) return
+  clearInterval(captionTimer)
+  captionTimer = null
 }
 
 async function toggleMute() {
@@ -347,11 +438,6 @@ async function toggleMute() {
     if (next) await trtc.muteLocalAudio()
     else await trtc.unmuteLocalAudio()
     selfMuted.value = next
-    // 静音期间录音暂停，避免录进去一段空白
-    if (recorder && recorder.state !== 'inactive') {
-      if (next) recorder.pause()
-      else recorder.resume()
-    }
     participants.value = participants.value.map((item) =>
       item.id === localUserId ? { ...item, muted: next } : item
     )
@@ -417,11 +503,11 @@ async function switchMic(deviceId) {
     await trtc.updateLocalAudio({ option: { microphoneId: deviceId } })
     currentMic.value = deviceId
     saveSettings({ mic: deviceId })
-    /* 本地录音也绑着麦克风，切换后分段保存，避免继续录旧设备 */
-    if (recorder) {
-      await stopLocalRecording().catch(() => {})
-      await startLocalRecording()
-      showToast({ message: '麦克风已切换，录音已分段保存', tone: 'success' })
+    /* 主持人正在录自己的麦克风：换设备就另起一段，旧的一路当场定格 */
+    if (isHost.value && recording.value && tracks.has(localUserId)) {
+      await stopTrack(localUserId).catch(() => {})
+      await startOwnTrack().catch(() => {})
+      showToast({ message: '麦克风已切换，录音已另起一段', tone: 'success' })
       return
     }
     showToast({ message: '麦克风已切换', tone: 'success' })
@@ -441,109 +527,207 @@ async function switchSpeaker(deviceId) {
   }
 }
 
-/* 本地录音：录自己的麦克风，文件留在本机，不产生云端费用 */
-async function startLocalRecording() {
-  if (recorder) return
-  if (!window.voxnote || !window.voxnote.recording) {
+/* ---------- 录音：只有主持人录，按人分轨，边录边传 ---------- */
+
+/* pid → 已用分段号；麦克风切换这类场景会另起一段，不覆盖已有文件 */
+const parts = new Map()
+
+function nextPart(pid) {
+  const value = (parts.get(pid) || 0) + 1
+  parts.set(pid, value)
+  return value
+}
+
+function refreshTrackStats() {
+  let uploaded = 0
+  let lost = 0
+  tracks.forEach((state) => {
+    uploaded += state.uploaded
+    lost += state.lost
+  })
+  trackStats.value = { live: tracks.size, uploaded, lost }
+}
+
+/* 开一路录音：每 CHUNK_MS 切一片立刻上传，服务端按 (pid, part, seq) 串成同一个文件 */
+function startTrack(pid, stream, { remote = false } = {}) {
+  if (tracks.has(pid)) return null
+  const meetingId = meeting.value && meeting.value.id
+  if (!meetingId) return null
+  if (typeof MediaRecorder === 'undefined') return null
+
+  const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+    ? 'audio/webm;codecs=opus'
+    : 'audio/webm'
+  const state = {
+    pid,
+    remote,
+    stream,
+    meetingId,
+    part: nextPart(pid),
+    offsetMs: Math.round(elapsed.value * 1000),
+    startedAt: Date.now(),
+    seq: 0,
+    uploaded: 0,
+    lost: 0,
+    queue: Promise.resolve(),
+    chunks: [],
+    recorder: null
+  }
+
+  const recorder = new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 32000 })
+  recorder.ondataavailable = (event) => {
+    if (!event.data || !event.data.size) return
+    /* 本机麦克风额外留一份，停止时落盘做本地备份 */
+    if (!remote) state.chunks.push(event.data)
+    enqueueChunk(state, event.data)
+  }
+  recorder.start(CHUNK_MS)
+  state.recorder = recorder
+  tracks.set(pid, state)
+  refreshTrackStats()
+  return state
+}
+
+/* 上传队列串行：一片一片发，断网只丢当前这片，不阻塞后面的分片 */
+function enqueueChunk(state, blob) {
+  const seq = state.seq
+  state.seq += 1
+  state.queue = state.queue.then(async () => {
+    try {
+      await API.uploadAssetChunk(state.meetingId, blob, {
+        pid: state.pid,
+        part: state.part,
+        offsetMs: state.offsetMs,
+        durationMs: CHUNK_MS,
+        seq
+      })
+      state.uploaded += 1
+    } catch (e) {
+      state.lost += 1
+    }
+    refreshTrackStats()
+  })
+}
+
+async function stopTrack(pid) {
+  const state = tracks.get(pid)
+  if (!state) return null
+  tracks.delete(pid)
+  const recorder = state.recorder
+  state.recorder = null
+  if (recorder && recorder.state !== 'inactive') {
+    await new Promise((resolve) => {
+      recorder.onstop = resolve
+      recorder.stop()
+    })
+  }
+  /* 远端音轨归 TRTC 管，停掉会把别人的声音一起掐了 */
+  if (!state.remote) state.stream.getTracks().forEach((track) => track.stop())
+  await state.queue
+  refreshTrackStats()
+
+  if (state.chunks.length && window.voxnote && window.voxnote.recording) {
+    try {
+      const blob = new Blob(state.chunks, { type: 'audio/webm' })
+      const buffer = await blob.arrayBuffer()
+      await window.voxnote.recording.save(
+        {
+          meetingId: state.meetingId,
+          userId: localUserId,
+          mimeType: blob.type,
+          durationSec: Math.max(1, Math.round((Date.now() - state.startedAt) / 1000)),
+          startedAt: new Date(state.startedAt).toISOString()
+        },
+        buffer
+      )
+    } catch (e) {
+      /* 本地备份失败不影响已经传上去的分片 */
+    }
+    state.chunks = []
+  }
+  return state
+}
+
+/* 远端参会者：SDK 已经解码出音轨，拿来单独编码上传，不额外订阅 */
+function attachRemoteTrack(pid) {
+  if (!isHost.value || !recording.value) return null
+  if (!pid || pid === localUserId || tracks.has(pid)) return null
+  if (!trtc || !roomReady.value || !meeting.value) return null
+  const track = trtc.getAudioTrack(pid)
+  if (!track) return null
+  return startTrack(pid, new MediaStream([track]), { remote: true })
+}
+
+/* 已经在房间里的远端用户不会补发 REMOTE_AUDIO_AVAILABLE，开录后补挂几次 */
+function scheduleRemoteAttach(pid) {
+  if (!isHost.value || !recording.value || !pid || pid === localUserId) return
+  ;[1500, 4000, 8000].forEach((delay) => {
+    const timer = setTimeout(() => {
+      remoteTimers.delete(timer)
+      attachRemoteTrack(pid)
+    }, delay)
+    remoteTimers.add(timer)
+  })
+}
+
+/* 主持人自己这一路：单独采集麦克风，固定单声道，后续做 16 kHz 识别不用再降混 */
+async function startOwnTrack() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      channelCount: 1,
+      ...(micId.value ? { deviceId: { exact: micId.value } } : {})
+    }
+  })
+  return startTrack(localUserId, stream)
+}
+
+async function startRecording() {
+  if (!isHost.value || !meeting.value) return
+  if (tracks.size) return
+  if (typeof MediaRecorder === 'undefined') {
     recording.value = false
-    showToast({ message: '本地录音仅在桌面端可用', tone: 'warning' })
+    showToast({ message: '当前环境不支持录音', tone: 'warning' })
     return
   }
   try {
-    /* 录音固定单声道：与上行音轨保持一致，后续做 16 kHz 识别也不用再降混 */
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        ...(micId.value ? { deviceId: { exact: micId.value } } : {})
-      }
-    })
-    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-      ? 'audio/webm;codecs=opus'
-      : 'audio/webm'
-    recChunks = []
-    recStartedAt = Date.now()
-    recOffsetMs = Math.round(elapsed.value * 1000)
-    recPart += 1
-    recorder = new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 32000 })
-    recorder.ondataavailable = (event) => {
-      if (event.data && event.data.size) recChunks.push(event.data)
-    }
-    recorder.start(2000)
+    await startOwnTrack()
     recording.value = true
+    participants.value.forEach((item) => {
+      if (item.id !== localUserId) scheduleRemoteAttach(item.id)
+    })
+    await API.setRecording(meeting.value.id, true).catch(() => {})
+    showToast({ message: '录音已开始，按参会者分轨边录边传', tone: 'success' })
   } catch (e) {
     recording.value = false
     showToast({ message: `录音启动失败：${e.message}`, tone: 'error' })
   }
 }
 
-async function stopLocalRecording() {
-  if (!recorder) return null
-  const active = recorder
-  recorder = null
-  const blob = await new Promise((resolve) => {
-    active.onstop = () => resolve(new Blob(recChunks, { type: active.mimeType || 'audio/webm' }))
-    active.stop()
-  })
-  active.stream.getTracks().forEach((track) => track.stop())
+async function stopRecording({ silent = false } = {}) {
+  const list = Array.from(tracks.keys())
+  const stopped = await Promise.all(list.map((pid) => stopTrack(pid).catch(() => null)))
   recording.value = false
-
-  const durationSec = Math.max(1, Math.round((Date.now() - recStartedAt) / 1000))
-  const buffer = await blob.arrayBuffer()
-  const saved = await window.voxnote.recording.save(
-    {
-      meetingId: meeting.value.id,
-      userId: localUserId,
-      mimeType: blob.type,
-      durationSec,
-      startedAt: new Date(recStartedAt).toISOString()
-    },
-    buffer
+  if (meeting.value) await API.setRecording(meeting.value.id, false).catch(() => {})
+  if (silent) return
+  const uploaded = stopped.reduce((sum, item) => sum + (item ? item.uploaded : 0), 0)
+  const lost = stopped.reduce((sum, item) => sum + (item ? item.lost : 0), 0)
+  showToast(
+    lost
+      ? { message: `录音已停止，已上传 ${uploaded} 个分片，${lost} 个因网络丢失`, tone: 'warning' }
+      : { message: `录音已停止，共上传 ${uploaded} 个分片`, tone: 'success' }
   )
-  recChunks = []
-
-  /* 本地已落盘，再把这一段作为逐人资产传回服务端；失败不影响本地文件 */
-  let asset = null
-  if (meeting.value) {
-    try {
-      asset = await API.uploadAsset(meeting.value.id, blob, {
-        pid: localUserId,
-        part: recPart,
-        offsetMs: recOffsetMs,
-        durationMs: durationSec * 1000
-      })
-    } catch (e) {
-      asset = null
-    }
-  }
-  return { saved, asset }
 }
 
 async function toggleRecording() {
-  if (recorder) {
-    try {
-      const result = await stopLocalRecording()
-      const asset = result && result.asset
-      const saved = result && result.saved
-      if (asset) {
-        showToast({
-          message: `录音已保存并上传（${Math.max(1, Math.round(asset.sizeBytes / 1024))} KB）`,
-          tone: 'success'
-        })
-      } else {
-        showToast({
-          message: saved ? '录音已保存在本机，上传到服务端失败' : '录音已停止',
-          tone: 'warning'
-        })
-      }
-    } catch (e) {
-      showToast({ message: `保存录音失败：${e.message}`, tone: 'error' })
-    }
+  if (!isHost.value) {
+    showToast({ message: '录音由主持人统一开启', tone: 'info' })
     return
   }
-  await startLocalRecording()
-  if (recording.value) {
-    showToast({ message: '录音已开始，停止后会作为你的音轨上传', tone: 'success' })
+  if (tracks.size) {
+    await stopRecording()
+    return
   }
+  await startRecording()
 }
 
 /* 实时字幕：桌面端用本机离线识别，逐句落到字幕列表并同步给其他参会者 */
@@ -561,9 +745,9 @@ function appendCaption(data) {
   subs.value = subs.value.concat([item]).slice(-40)
   scrollSubs()
 
-  /* 串行写入，避免并发 POST 把字幕顺序写乱 */
+  /* 串行写入，避免并发 POST 把字幕顺序写乱；写失败就把指纹放开，事件流补齐时还能再显示 */
   const key = captionKey(item)
-  postedCaptions.add(key)
+  rememberCaption(item)
   subPosting = subPosting
     .then(() =>
       API.appendSubtitles(meeting.value.id, [
@@ -571,7 +755,7 @@ function appendCaption(data) {
       ])
     )
     .catch(() => {
-      postedCaptions.delete(key)
+      seenCaptions.delete(key)
     })
 }
 
@@ -649,6 +833,10 @@ async function toggleLock() {
 
 function teardown() {
   stopCaptionFeed()
+  stopEvents()
+  stopPollingFallback()
+  remoteTimers.forEach((timer) => clearTimeout(timer))
+  remoteTimers.clear()
   if (!trtc) return
   const current = trtc
   trtc = null
@@ -660,21 +848,11 @@ function teardown() {
     .catch(() => {})
 }
 
-/* 收尾：先把本地录音落盘并上传，再断开 TRTC */
+/* 收尾：把剩下的分片传完再断开 TRTC，退出前不留下半截音轨 */
 async function finishRecording() {
-  if (!recorder) return
+  if (!tracks.size) return
   try {
-    const result = await stopLocalRecording()
-    const asset = result && result.asset
-    const saved = result && result.saved
-    if (asset) {
-      showToast({
-        message: `录音已保存并上传（${Math.max(1, Math.round(asset.sizeBytes / 1024))} KB）`,
-        tone: 'success'
-      })
-    } else if (saved) {
-      showToast({ message: '录音已保存在本机，上传失败', tone: 'warning' })
-    }
+    await stopRecording({ silent: true })
   } catch (e) {
     showToast({ message: `保存录音失败：${e.message}`, tone: 'error' })
   }
@@ -716,16 +894,13 @@ async function endMeeting() {
 let timers = []
 onMounted(() => {
   load()
-  timers = [
-    setInterval(() => { if (meeting.value) elapsed.value += 1 }, 1000),
-    setInterval(pollSubtitles, 5000)
-  ]
+  timers = [setInterval(() => { if (meeting.value) elapsed.value += 1 }, 1000)]
 })
 
 onBeforeUnmount(() => {
   timers.forEach((timer) => clearInterval(timer))
   timers = []
-  if (recorder) stopLocalRecording().catch(() => {})
+  if (tracks.size) stopRecording({ silent: true }).catch(() => {})
   teardown()
 })
 </script>
@@ -737,8 +912,8 @@ onBeforeUnmount(() => {
     :meta="meta"
   >
     <template #actions>
-      <FpTag v-if="meeting && recording" type="danger" size="md">
-        <span class="rec-dot-sm" />录音中
+      <FpTag v-if="meeting && recordingOn" type="danger" size="md">
+        <span class="rec-dot-sm" />{{ isHost ? '录音中' : '主持人录音中' }}
       </FpTag>
       <FpButton v-if="meeting" variant="ghost" size="sm" @click="copyMeetingNo">
         <Icon name="copy" :size="15" />{{ meetingNoText }}
@@ -873,9 +1048,19 @@ onBeforeUnmount(() => {
         <span class="ctrl-ico"><Icon name="sliders" :size="20" /></span>
         <span>设备</span>
       </button>
-      <button type="button" class="ctrl rec" :class="{ on: recording }" @click="toggleRecording">
+      <button
+        v-if="isHost"
+        type="button"
+        class="ctrl rec"
+        :class="{ on: recording }"
+        @click="toggleRecording"
+      >
         <span class="ctrl-ico"><Icon name="radio" :size="20" /></span>
-        <span>{{ recording ? '录音中' : '已停止' }}</span>
+        <span>{{ recording ? '录音中' : '录音' }}</span>
+      </button>
+      <button v-else type="button" class="ctrl" disabled>
+        <span class="ctrl-ico"><Icon name="radio" :size="20" /></span>
+        <span>{{ recordingOn ? '主持人录音中' : '未录音' }}</span>
       </button>
       <button type="button" class="ctrl" :class="{ active: captions }" @click="setCaptions(!captions)">
         <span class="ctrl-ico"><Icon name="captions" :size="20" /></span>
@@ -890,12 +1075,15 @@ onBeforeUnmount(() => {
         <span
           class="rec-dot"
           :style="{
-            background: recording ? 'var(--color-danger)' : 'var(--color-text-tertiary)',
-            animation: recording ? 'blink 2s infinite' : 'none'
+            background: recordingOn ? 'var(--color-danger)' : 'var(--color-text-tertiary)',
+            animation: recordingOn ? 'blink 2s infinite' : 'none'
           }"
         />
-        <span>
-          {{ recording ? `录音中 · ${participants.length} 路音轨` : '录音已停止 · 参会者仍可继续' }}
+        <span v-if="isHost">
+          {{ recording ? `录音中 · ${trackStats.live} 路音轨` : '录音已停止 · 参会者仍可继续' }}
+        </span>
+        <span v-else>
+          {{ recordingOn ? '主持人正在录音 · 你这边无需上传' : '本场未录音' }}
         </span>
       </div>
       <button type="button" class="ctrl danger" @click="leaveOpen = true">
