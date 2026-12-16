@@ -56,6 +56,9 @@ let localUserId = ''
 let recorder = null
 let recChunks = []
 let recStartedAt = 0
+/* 逐人分轨：每段录音单独一个资产，part 递增，offset 相对会议开始 */
+let recPart = 0
+let recOffsetMs = 0
 let captionUnsubscribe = null
 
 const tabItems = [
@@ -459,6 +462,8 @@ async function startLocalRecording() {
       : 'audio/webm'
     recChunks = []
     recStartedAt = Date.now()
+    recOffsetMs = Math.round(elapsed.value * 1000)
+    recPart += 1
     recorder = new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 32000 })
     recorder.ondataavailable = (event) => {
       if (event.data && event.data.size) recChunks.push(event.data)
@@ -495,17 +500,41 @@ async function stopLocalRecording() {
     buffer
   )
   recChunks = []
-  return saved
+
+  /* 本地已落盘，再把这一段作为逐人资产传回服务端；失败不影响本地文件 */
+  let asset = null
+  if (meeting.value) {
+    try {
+      asset = await API.uploadAsset(meeting.value.id, blob, {
+        pid: localUserId,
+        part: recPart,
+        offsetMs: recOffsetMs,
+        durationMs: durationSec * 1000
+      })
+    } catch (e) {
+      asset = null
+    }
+  }
+  return { saved, asset }
 }
 
 async function toggleRecording() {
   if (recorder) {
     try {
-      const saved = await stopLocalRecording()
-      showToast({
-        message: saved ? `录音已保存（${Math.max(1, Math.round(saved.sizeBytes / 1024))} KB）` : '录音已停止',
-        tone: 'success'
-      })
+      const result = await stopLocalRecording()
+      const asset = result && result.asset
+      const saved = result && result.saved
+      if (asset) {
+        showToast({
+          message: `录音已保存并上传（${Math.max(1, Math.round(asset.sizeBytes / 1024))} KB）`,
+          tone: 'success'
+        })
+      } else {
+        showToast({
+          message: saved ? '录音已保存在本机，上传到服务端失败' : '录音已停止',
+          tone: 'warning'
+        })
+      }
     } catch (e) {
       showToast({ message: `保存录音失败：${e.message}`, tone: 'error' })
     }
@@ -513,7 +542,7 @@ async function toggleRecording() {
   }
   await startLocalRecording()
   if (recording.value) {
-    showToast({ message: '本地录音已开始，仅保存在本机', tone: 'success' })
+    showToast({ message: '录音已开始，停止后会作为你的音轨上传', tone: 'success' })
   }
 }
 
@@ -631,16 +660,20 @@ function teardown() {
     .catch(() => {})
 }
 
-/* 收尾：先把本地录音落盘，再断开 TRTC */
+/* 收尾：先把本地录音落盘并上传，再断开 TRTC */
 async function finishRecording() {
   if (!recorder) return
   try {
-    const saved = await stopLocalRecording()
-    if (saved) {
+    const result = await stopLocalRecording()
+    const asset = result && result.asset
+    const saved = result && result.saved
+    if (asset) {
       showToast({
-        message: `本地录音已保存（${Math.max(1, Math.round(saved.sizeBytes / 1024))} KB）`,
+        message: `录音已保存并上传（${Math.max(1, Math.round(asset.sizeBytes / 1024))} KB）`,
         tone: 'success'
       })
+    } else if (saved) {
+      showToast({ message: '录音已保存在本机，上传失败', tone: 'warning' })
     }
   } catch (e) {
     showToast({ message: `保存录音失败：${e.message}`, tone: 'error' })

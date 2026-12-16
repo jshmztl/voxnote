@@ -110,6 +110,21 @@ db.exec(`
     export_id TEXT PRIMARY KEY REFERENCES exports(id) ON DELETE CASCADE,
     content TEXT NOT NULL
   );
+
+  /* 逐人录音资产：每个客户端录自己的麦克风，一段一个文件，offset_ms 相对会议开始 */
+  CREATE TABLE IF NOT EXISTS recording_assets (
+    id TEXT PRIMARY KEY,
+    meeting_id TEXT NOT NULL,
+    pid TEXT NOT NULL,
+    part INTEGER NOT NULL DEFAULT 1,
+    offset_ms INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    mime TEXT,
+    file_path TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_assets_meeting ON recording_assets(meeting_id, offset_ms);
 `)
 
 /* ---------- meta ---------- */
@@ -235,6 +250,7 @@ export function deleteMeeting(id) {
     db.prepare('DELETE FROM segments WHERE meeting_id = ?').run(target)
     db.prepare('DELETE FROM export_files WHERE export_id IN (SELECT id FROM exports WHERE meeting_id = ?)').run(target)
     db.prepare('DELETE FROM exports WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM recording_assets WHERE meeting_id = ?').run(target)
     db.prepare('DELETE FROM meeting_members WHERE meeting_id = ?').run(target)
     const result = db.prepare('DELETE FROM meetings WHERE id = ?').run(target)
     db.exec('COMMIT')
@@ -391,6 +407,65 @@ export function insertSubtitle(meetingId, item) {
     String(item.text || ''),
     item.draft ? 1 : 0
   )
+}
+
+export function insertAsset(meetingId, item) {
+  const row = {
+    id: item.id,
+    pid: String(item.pid || ''),
+    part: Number(item.part) || 1,
+    offsetMs: Math.max(0, Math.round(Number(item.offsetMs) || 0)),
+    durationMs: Math.max(0, Math.round(Number(item.durationMs) || 0)),
+    sizeBytes: Math.max(0, Math.round(Number(item.sizeBytes) || 0)),
+    mime: String(item.mime || 'audio/webm'),
+    filePath: String(item.filePath || ''),
+    createdAt: Date.now()
+  }
+  db.prepare(
+    `INSERT INTO recording_assets (id, meeting_id, pid, part, offset_ms, duration_ms, size_bytes, mime, file_path, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    row.id,
+    meetingId,
+    row.pid,
+    row.part,
+    row.offsetMs,
+    row.durationMs,
+    row.sizeBytes,
+    row.mime,
+    row.filePath,
+    row.createdAt
+  )
+  return row
+}
+
+export function listAssets(meetingId) {
+  return db
+    .prepare(
+      `SELECT id, pid, part, offset_ms AS offsetMs, duration_ms AS durationMs, size_bytes AS sizeBytes,
+              mime, created_at AS createdAt
+       FROM recording_assets WHERE meeting_id = ? ORDER BY offset_ms, part, created_at`
+    )
+    .all(meetingId)
+}
+
+export function findAsset(id) {
+  return (
+    db
+      .prepare(
+        `SELECT id, meeting_id AS meetingId, pid, part, offset_ms AS offsetMs, duration_ms AS durationMs,
+                size_bytes AS sizeBytes, mime, file_path AS filePath
+         FROM recording_assets WHERE id = ?`
+      )
+      .get(String(id || '')) || null
+  )
+}
+
+export function listAssetPaths(meetingId) {
+  return db
+    .prepare('SELECT file_path AS filePath FROM recording_assets WHERE meeting_id = ?')
+    .all(meetingId)
+    .map((row) => row.filePath)
 }
 
 export function listSegments(meetingId) {

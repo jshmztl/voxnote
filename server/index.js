@@ -2,21 +2,28 @@
  * 启动：node index.js   端口：process.env.PORT || 8787   数据库：VOXNOTE_DB 或同目录 voxnote.db
  */
 import http from 'node:http'
+import { createReadStream, createWriteStream } from 'node:fs'
+import { mkdir, rm, stat, unlink } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 import { buildMeetingDetail } from './detail.js'
 import { buildSrt, buildAss } from './exporters.js'
 import {
   addMeetingMember,
   countSubtitles,
   deleteMeeting,
+  findAsset,
   findExport,
   findLiveMeetingForUser,
   findMeetingByCode,
   getCurrentMeeting,
   getExportContent,
   getMeeting,
+  insertAsset,
   insertExport,
   insertMeeting,
   insertSubtitle,
+  listAssetPaths,
+  listAssets,
   listExports,
   listMeetingNos,
   listMeetingsForUser,
@@ -44,6 +51,10 @@ const REGISTER_WINDOW_MS = Number(process.env.REGISTER_WINDOW_MS) || 60 * 60 * 1
 const MAX_SUBTITLE_BATCH = Number(process.env.SUBTITLE_MAX_BATCH) || 50
 const MAX_SUBTITLE_TEXT = Number(process.env.SUBTITLE_MAX_TEXT) || 500
 const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES) || 256 * 1024
+
+/* 录音资产：单段上限 300 MB（约 20 小时 32 kbps），落盘目录默认在数据库同级的 uploads/ */
+const MAX_ASSET_BYTES = Number(process.env.ASSET_MAX_BYTES) || 300 * 1024 * 1024
+const UPLOAD_DIR = resolve(process.env.VOXNOTE_UPLOAD_DIR || join(process.cwd(), 'uploads'))
 
 /* 直连部署，只认 socket 地址；带 X-Forwarded-For 反而可被伪造绕过 */
 function clientIp(req) {
@@ -77,6 +88,58 @@ function sendOk(res, data) {
 
 function sendError(res, status, code, message) {
   sendJson(res, status, { code, message })
+}
+
+/* 录音资产上传：请求体是原始二进制，直接落盘；超限或中断立即断开并删掉半截文件 */
+function saveUpload(req, filePath, limit) {
+  return new Promise((resolvePromise, reject) => {
+    const out = createWriteStream(filePath)
+    let size = 0
+    let settled = false
+
+    const fail = (err) => {
+      if (settled) return
+      settled = true
+      out.destroy()
+      reject(err)
+    }
+
+    req.on('data', (chunk) => {
+      if (settled) return
+      size += chunk.length
+      if (size > limit) {
+        fail(new Error(`单个录音文件不能超过 ${Math.round(limit / 1024 / 1024)} MB`))
+        req.destroy()
+        return
+      }
+      out.write(chunk)
+    })
+    req.on('aborted', () => fail(new Error('上传中断')))
+    req.on('error', fail)
+    out.on('error', fail)
+    req.on('end', () => {
+      if (settled) return
+      out.end(() => {
+        settled = true
+        resolvePromise(size)
+      })
+    })
+  })
+}
+
+async function streamAsset(res, asset) {
+  try {
+    const info = await stat(asset.filePath)
+    res.writeHead(200, {
+      ...CORS_HEADERS,
+      'Content-Type': asset.mime || 'application/octet-stream',
+      'Content-Length': info.size,
+      'Content-Disposition': `inline; filename="${asset.id}.webm"`
+    })
+    createReadStream(asset.filePath).pipe(res)
+  } catch (e) {
+    sendError(res, 404, 40401, '录音文件不存在')
+  }
 }
 
 function methodNotAllowed(res) {
@@ -263,7 +326,10 @@ async function handleMeetings(req, res, rest, url, user) {
       if (!meeting) return sendError(res, 404, 40401, '会议不存在')
       if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以删除会议')
       if (meeting.status === 'live') return sendError(res, 400, 40001, '请先结束会议再删除')
+      const assetPaths = listAssetPaths(meeting.id)
       deleteMeeting(meeting.id)
+      await Promise.all(assetPaths.map((file) => unlink(file).catch(() => {})))
+      await rm(join(UPLOAD_DIR, meeting.id), { recursive: true, force: true }).catch(() => {})
       if (getCurrentMeeting().id === meeting.id) setCurrentMeeting('', 0)
       return sendOk(res, { id: meeting.id })
     }
@@ -384,6 +450,49 @@ async function handleMeetings(req, res, rest, url, user) {
       return methodNotAllowed(res)
     }
 
+    /* /v1/meetings/:id/assets
+     * GET 列出逐人录音资产；POST 上传一段原始音频（客户端各自录自己，天然分轨） */
+    if (sub === 'assets') {
+      if (method === 'GET') return sendOk(res, { items: listAssets(meeting.id) })
+      if (method === 'POST') {
+        const mime = String(req.headers['content-type'] || 'audio/webm').split(';')[0].trim() || 'audio/webm'
+        const pid = String(url.searchParams.get('pid') || user.id).slice(0, 64)
+        const part = Math.max(1, Math.floor(Number(url.searchParams.get('part')) || 1))
+        const offsetMs = Math.max(0, Math.round(Number(url.searchParams.get('offsetMs')) || 0))
+        const durationMs = Math.max(0, Math.round(Number(url.searchParams.get('durationMs')) || 0))
+
+        const id = `asset_${Date.now()}_${randomCode(4)}`
+        const dir = join(UPLOAD_DIR, meeting.id)
+        const filePath = join(dir, `${id}.webm`)
+        await mkdir(dir, { recursive: true })
+
+        let sizeBytes = 0
+        try {
+          sizeBytes = await saveUpload(req, filePath, MAX_ASSET_BYTES)
+        } catch (err) {
+          await unlink(filePath).catch(() => {})
+          return sendError(res, 413, 41301, err.message || '录音上传失败')
+        }
+        if (!sizeBytes) {
+          await unlink(filePath).catch(() => {})
+          return sendError(res, 400, 40001, '录音内容为空')
+        }
+
+        const asset = insertAsset(meeting.id, {
+          id,
+          pid,
+          part,
+          offsetMs,
+          durationMs,
+          sizeBytes,
+          mime,
+          filePath
+        })
+        return sendJson(res, 201, { code: 0, data: asset })
+      }
+      return methodNotAllowed(res)
+    }
+
     /* /v1/meetings/:id/exports */
     if (sub === 'exports') {
       if (method === 'GET') return sendOk(res, listExports(meeting.id))
@@ -423,6 +532,16 @@ async function handleMeetings(req, res, rest, url, user) {
       }
       return methodNotAllowed(res)
     }
+  }
+
+  /* /v1/meetings/:id/assets/:assetId/file —— 下载/播放单段录音 */
+  if (rest.length === 4 && rest[1] === 'assets' && rest[3] === 'file') {
+    if (method !== 'GET') return methodNotAllowed(res)
+    if (!meeting) return sendError(res, 404, 40401, '会议不存在')
+    if (!isMember(meeting, user)) return forbidden(res)
+    const asset = findAsset(rest[2])
+    if (!asset || asset.meetingId !== meeting.id) return sendError(res, 404, 40401, '录音不存在')
+    return streamAsset(res, asset)
   }
 
   /* /v1/meetings/:id/asr/rerun */
