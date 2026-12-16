@@ -188,8 +188,7 @@ const permissionLabel = computed(() => {
 
 const denoiseOptions = [
   { value: 'off', label: '关闭', desc: '保持原始声音，适合录音棚或独立安静房间。' },
-  { value: 'basic', label: '基础降噪', desc: '浏览器噪声抑制，几乎无额外延迟，覆盖键盘、风扇、空调。' },
-  { value: 'ai', label: '增强降噪', desc: '本地 AI 模型，抑制瞬态噪声更彻底，需要额外打包插件资源。', tag: 'rtc-ai-denoiser' }
+  { value: 'basic', label: '基础降噪', desc: '浏览器噪声抑制，几乎无额外延迟，覆盖键盘、风扇、空调。' }
 ]
 
 async function applyConstraint(patch) {
@@ -207,9 +206,7 @@ async function applyConstraint(patch) {
 function setDenoise(value) {
   denoise.value = value
   applyConstraint({ noiseSuppression: value !== 'off' })
-  if (value === 'ai') {
-    showToast({ message: '增强降噪需加载 rtc-ai-denoiser，当前先用浏览器噪声抑制', tone: 'info' })
-  } else if (value === 'off') {
+  if (value === 'off') {
     showToast({ message: '降噪已关闭，将保留完整环境声', tone: 'warning' })
   } else {
     showToast({ message: '降噪档位：基础降噪', tone: 'success' })

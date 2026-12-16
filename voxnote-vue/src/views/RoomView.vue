@@ -49,10 +49,6 @@ let recorder = null
 let recChunks = []
 let recStartedAt = 0
 let captionUnsubscribe = null
-let rtcCredential = null
-
-/* AI 降噪模型随包分发：页面同源的 denoiser/ 目录，安装后不联网下载 */
-const DENOISER_ASSETS = new URL('denoiser/', document.baseURI).href
 
 const tabItems = [
   { label: '实时字幕', value: 'subs' },
@@ -202,7 +198,6 @@ function withTimeout(promise, ms, label) {
 async function enterRoom(target) {
   const credential = await fetchRtcCredential()
   localUserId = credential.userId
-  rtcCredential = credential
 
   trtc = TRTC.create()
   attachTrtcEvents()
@@ -230,7 +225,7 @@ async function enterRoom(target) {
         profile: 'standard',
         echoCancellation: true,
         autoGainControl: true,
-        noiseSuppression: true,
+        noiseSuppression: denoiseOn.value,
         ...(micId.value ? { microphoneId: micId.value } : {})
       }
     }),
@@ -238,12 +233,6 @@ async function enterRoom(target) {
     '打开麦克风'
   )
   roomReady.value = true
-
-  /* 设置里勾了增强降噪就在基础降噪之上叠加 AI 降噪 */
-  if (denoiseOn.value) {
-    const ok = await enableAiDenoise()
-    if (!ok) denoiseOn.value = false
-  }
 
   /* 会前预览勾了「入会时静音」就直接以静音状态进房 */
   const startMuted = Boolean(loadSettings().autoMute)
@@ -360,53 +349,18 @@ async function toggleMute() {
   }
 }
 
-/* AI 降噪：腾讯 rtc-ai-denoiser 的 wasm 模型，叠加在 3A 基础降噪之上；
- * 远场增强用 FAR_FIELD_REDUCTION 模式，主要针对会议室远距离拾音与混响 */
-async function enableAiDenoise() {
-  if (!trtc || !rtcCredential) return false
-  try {
-    await trtc.startPlugin('AIDenoiser', {
-      sdkAppId: rtcCredential.sdkAppId,
-      userId: rtcCredential.userId,
-      userSig: rtcCredential.userSig,
-      assetsPath: DENOISER_ASSETS,
-      mode: loadSettings().farFieldMode ? 1 : 0
-    })
-    return true
-  } catch (e) {
-    const raw = e && e.message ? e.message : ''
-    /* 账户未购买尊享版时 SDK 只回英文 "not pay yet"，这里翻成人话 */
-    lastDenoiseError = /not pay/i.test(raw)
-      ? '当前 TRTC 套餐未开通 AI 降噪，需购买尊享版'
-      : raw || '插件启动失败'
-    return false
-  }
-}
-
-let lastDenoiseError = ''
-
-/* 降噪：AI 降噪可用时切 AI，不可用时保留基础 3A 降噪并说明原因 */
+/* 降噪：切 WebRTC 3A 里的噪声抑制，作用在本地上行音轨上，不额外产生费用 */
 async function toggleDenoise() {
   if (!trtc || !roomReady.value) return
-  if (denoiseOn.value) {
-    await trtc.stopPlugin('AIDenoiser').catch(() => {})
-    denoiseOn.value = false
-    saveSettings({ enhanceDenoise: false })
-    showToast({ message: '已关闭 AI 降噪，保留基础降噪', tone: 'info' })
-    return
+  const next = !denoiseOn.value
+  try {
+    await trtc.updateLocalAudio({ option: { noiseSuppression: next } })
+    denoiseOn.value = next
+    saveSettings({ enhanceDenoise: next })
+    showToast({ message: next ? '已开启降噪' : '已关闭降噪', tone: next ? 'success' : 'info' })
+  } catch (e) {
+    showToast({ message: `切换降噪失败：${e.message}`, tone: 'error' })
   }
-
-  const ok = await enableAiDenoise()
-  if (!ok) {
-    showToast({ message: `AI 降噪不可用：${lastDenoiseError}`, tone: 'error' })
-    return
-  }
-  denoiseOn.value = true
-  saveSettings({ enhanceDenoise: true })
-  showToast({
-    message: loadSettings().farFieldMode ? '已开启 AI 降噪（远场增强）' : '已开启 AI 降噪',
-    tone: 'success'
-  })
 }
 
 /* 设备：会中换麦克风 / 扬声器，都落在真实设备上 */
@@ -644,8 +598,6 @@ function teardown() {
   trtc = null
   roomReady.value = false
   Promise.resolve()
-    .then(() => current.stopPlugin('AIDenoiser'))
-    .catch(() => {})
     .then(() => current.exitRoom())
     .catch(() => {})
     .then(() => current.destroy())

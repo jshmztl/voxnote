@@ -8,7 +8,6 @@ export const SETTINGS_DEFAULTS = {
   prejoinPreview: true,
   mic: 'default',
   enhanceDenoise: false,
-  farFieldMode: false,
   captionSize: 16,
   captionPosition: 'bottom',
   sounds: true,
