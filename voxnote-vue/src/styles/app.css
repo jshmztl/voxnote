@@ -638,6 +638,9 @@ html[data-theme="dark"] .seg-tabs { background: rgba(255, 255, 255, 0.06); }
 }
 .ctrl:hover { color: var(--color-text-primary); }
 .ctrl:hover .ctrl-ico { background: var(--surface-3); }
+.ctrl:disabled { opacity: 0.42; cursor: not-allowed; }
+.ctrl:disabled:hover { color: inherit; }
+.ctrl:disabled:hover .ctrl-ico { background: transparent; }
 .ctrl:active .ctrl-ico { transform: scale(0.92); }
 .ctrl.active { color: var(--color-accent); }
 .ctrl.active .ctrl-ico { background: var(--color-accent-soft); border-color: transparent; color: var(--color-accent); }
