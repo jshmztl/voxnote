@@ -39,9 +39,6 @@ Thumbs.db
 # 诊断页从 node_modules 复制的 SDK 产物
 /desktop/poc/vendor/
 
-# AI 降噪模型资源（构建前从 rtc-ai-denoiser 复制，不重复入库）
-/voxnote-vue/public/denoiser/
-
 # 诊断页 --report 落盘的结果与主进程日志
 /desktop/poc-report*.json
 

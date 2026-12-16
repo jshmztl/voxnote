@@ -7,9 +7,9 @@
   "author": "LeonAmour",
   "main": "./out/main/index.js",
   "scripts": {
-    "dev": "node scripts/copy-denoiser.mjs && electron-vite dev",
-    "build": "node scripts/copy-denoiser.mjs && electron-vite build",
-    "preview": "node scripts/copy-denoiser.mjs && electron-vite preview",
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
     "pack": "npm run build && electron-builder --dir",
     "dist:win": "npm run build && electron-builder --win",
     "poc:prepare": "node scripts/prepare-poc.mjs",

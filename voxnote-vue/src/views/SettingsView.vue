@@ -160,15 +160,9 @@ function openPolicy(name) {
         <h2>字幕与音频</h2>
       </div>
       <div class="settings-row">
-        <div class="settings-label">默认开启增强降噪</div>
+        <div class="settings-label">默认开启降噪</div>
         <div class="settings-control">
           <FpSwitch v-model="settings.enhanceDenoise" size="sm" />
-        </div>
-      </div>
-      <div class="settings-row">
-        <div class="settings-label">远场增强</div>
-        <div class="settings-control">
-          <FpSwitch v-model="settings.farFieldMode" size="sm" />
         </div>
       </div>
       <div class="settings-row">
