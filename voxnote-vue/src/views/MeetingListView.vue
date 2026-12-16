@@ -8,6 +8,7 @@ import { activeMeeting, armedMeeting } from '../data/session'
 import { displayName } from '../data/auth'
 import { loadSettings } from '../data/settings'
 import { statusMeta, fmtDuration, fmtMeetingNo, avatarColor } from '../utils/meeting'
+import { copyText } from '../utils/clipboard'
 
 const router = useRouter()
 
@@ -118,12 +119,12 @@ async function joinMeeting() {
 
 async function copyInvite(meeting) {
   const link = meeting.invite || `https://voxnote.app/j/${meeting.inviteCode || meeting.id}`
-  try {
-    await navigator.clipboard.writeText(link)
-    showToast({ message: '邀请链接已复制', tone: 'success' })
-  } catch (e) {
-    showToast({ message: '复制失败，请手动复制邀请链接', tone: 'error' })
-  }
+  const ok = await copyText(link)
+  showToast(
+    ok
+      ? { message: '邀请链接已复制', tone: 'success' }
+      : { message: '复制失败，请手动复制邀请链接', tone: 'error' }
+  )
 }
 
 function openMeeting(meeting) {

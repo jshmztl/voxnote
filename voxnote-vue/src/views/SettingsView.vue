@@ -94,17 +94,13 @@ function openPolicy(name) {
     </template>
   </PageHeader>
 
-  <div class="settings-grid">
+  <div class="settings-page">
     <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
       <div class="card-head">
-        <div>
-          <h2>外观</h2>
-        </div>
+        <h2>外观</h2>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">主题</div>
-        </div>
+        <div class="settings-label">主题</div>
         <div class="settings-control">
           <FpSegmented v-model="themeModel" :items="themeItems" size="sm" />
         </div>
@@ -113,30 +109,22 @@ function openPolicy(name) {
 
     <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
       <div class="card-head">
-        <div>
-          <h2>设备与入会</h2>
-        </div>
+        <h2>设备与入会</h2>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">默认麦克风</div>
-        </div>
-        <div class="settings-control wide">
+        <div class="settings-label">默认麦克风</div>
+        <div class="settings-control">
           <FpSelect v-model="settings.mic" :options="micOptions" size="sm" />
         </div>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">入会前预览</div>
-        </div>
+        <div class="settings-label">入会前预览</div>
         <div class="settings-control">
           <FpSwitch v-model="settings.prejoinPreview" size="sm" />
         </div>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">设备检测</div>
-        </div>
+        <div class="settings-label">设备检测</div>
         <div class="settings-control">
           <FpButton size="sm" variant="glass" @click="router.push('/device')">打开检测</FpButton>
         </div>
@@ -145,30 +133,22 @@ function openPolicy(name) {
 
     <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
       <div class="card-head">
-        <div>
-          <h2>会议默认</h2>
-        </div>
+        <h2>会议默认</h2>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">默认开启录音</div>
-        </div>
+        <div class="settings-label">默认开启录音</div>
         <div class="settings-control">
           <FpSwitch v-model="settings.defaultRecording" size="sm" />
         </div>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">默认开启实时字幕</div>
-        </div>
+        <div class="settings-label">默认开启实时字幕</div>
         <div class="settings-control">
           <FpSwitch v-model="settings.defaultCaptions" size="sm" />
         </div>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">入会时自动静音</div>
-        </div>
+        <div class="settings-label">入会时自动静音</div>
         <div class="settings-control">
           <FpSwitch v-model="settings.autoMute" size="sm" />
         </div>
@@ -177,23 +157,17 @@ function openPolicy(name) {
 
     <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
       <div class="card-head">
-        <div>
-          <h2>字幕与音频</h2>
-        </div>
+        <h2>字幕与音频</h2>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">默认开启增强降噪</div>
-        </div>
+        <div class="settings-label">默认开启增强降噪</div>
         <div class="settings-control">
           <FpSwitch v-model="settings.enhanceDenoise" size="sm" />
         </div>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">字幕字号</div>
-        </div>
-        <div class="settings-control wide">
+        <div class="settings-label">字幕字号</div>
+        <div class="settings-control">
           <FpSlider
             v-model="settings.captionSize"
             :min="12"
@@ -205,17 +179,13 @@ function openPolicy(name) {
         </div>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">字幕位置</div>
-        </div>
+        <div class="settings-label">字幕位置</div>
         <div class="settings-control">
           <FpSegmented v-model="settings.captionPosition" :items="positionItems" size="sm" />
         </div>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">提示音</div>
-        </div>
+        <div class="settings-label">提示音</div>
         <div class="settings-control">
           <FpSwitch v-model="settings.sounds" size="sm" />
         </div>
@@ -227,72 +197,54 @@ function openPolicy(name) {
 
     <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
       <div class="card-head">
-        <div>
-          <h2>数据与存储</h2>
-        </div>
+        <h2>数据与存储</h2>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">录音与原文保留</div>
-        </div>
-        <div class="settings-control wide">
+        <div class="settings-label">录音与原文保留</div>
+        <div class="settings-control">
           <FpSelect v-model="settings.retention" :options="retentionOptions" size="sm" />
         </div>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">导出文件保留</div>
-        </div>
-        <div class="settings-control wide">
+        <div class="settings-label">导出文件保留</div>
+        <div class="settings-control">
           <FpSelect v-model="settings.exportRetention" :options="exportRetentionOptions" size="sm" />
         </div>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">本地缓存</div>
-        </div>
+        <div class="settings-label">本地缓存</div>
         <div class="settings-control">
           <FpButton size="sm" variant="glass" @click="clearCache">清理</FpButton>
         </div>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">自动更新</div>
-        </div>
+        <div class="settings-label">自动更新</div>
         <div class="settings-control">
           <FpSwitch v-model="settings.autoUpdate" size="sm" />
         </div>
       </div>
     </FpCard>
 
-    <FpCard class="glass-card settings-card span-2 reveal" :bordered="false" shadow="never">
+    <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
       <div class="card-head">
-        <div>
-          <h2>关于</h2>
-        </div>
+        <h2>关于</h2>
         <span class="badge neutral mono">v0.1.0</span>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">版本与更新</div>
-        </div>
+        <div class="settings-label">版本与更新</div>
         <div class="settings-control">
           <FpButton size="sm" variant="glass" @click="checkUpdate">检查更新</FpButton>
         </div>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">诊断日志</div>
-        </div>
+        <div class="settings-label">诊断日志</div>
         <div class="settings-control">
           <FpButton size="sm" variant="glass" @click="exportDiagnostics">导出日志</FpButton>
         </div>
       </div>
       <div class="settings-row">
-        <div>
-          <div class="settings-label">协议与条款</div>
-        </div>
-        <div class="settings-control about-links">
+        <div class="settings-label">协议与条款</div>
+        <div class="settings-control">
           <button type="button" class="link-btn" @click="openPolicy('服务协议')">服务协议</button>
           <button type="button" class="link-btn" @click="openPolicy('隐私政策')">隐私政策</button>
         </div>

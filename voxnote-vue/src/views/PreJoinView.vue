@@ -9,6 +9,7 @@ import { displayName } from '../data/auth'
 import { loadSettings, saveSettings } from '../data/settings'
 import { listAudioInputs, stopStream } from '../utils/audio'
 import { fmtMeetingNo } from '../utils/meeting'
+import { copyText } from '../utils/clipboard'
 
 const route = useRoute()
 const router = useRouter()
@@ -244,12 +245,12 @@ function cancel() {
 async function copyInvite() {
   if (!meeting.value) return
   const link = meeting.value.invite || `https://voxnote.app/j/${meeting.value.inviteCode || meeting.value.id}`
-  try {
-    await navigator.clipboard.writeText(link)
-    showToast({ message: '邀请链接已复制', tone: 'success' })
-  } catch (e) {
-    showToast({ message: '复制失败，请手动复制', tone: 'error' })
-  }
+  const ok = await copyText(link)
+  showToast(
+    ok
+      ? { message: '邀请链接已复制', tone: 'success' }
+      : { message: '复制失败，请手动复制', tone: 'error' }
+  )
 }
 
 onMounted(load)

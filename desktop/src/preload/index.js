@@ -15,6 +15,20 @@ contextBridge.exposeInMainWorld('voxnote', {
     // 系统麦克风授权状态 + 最近的权限请求记录（设置页/诊断页展示用）
     getStatus: () => ipcRenderer.invoke('media:status')
   },
+  clipboard: {
+    // 走系统剪贴板，窗口未聚焦时也能复制
+    write: (text) => ipcRenderer.invoke('clipboard:write', text)
+  },
+  captions: {
+    // 会中实时字幕：本地离线识别，结果由主进程按句推送
+    start: () => ipcRenderer.invoke('captions:start'),
+    stop: () => ipcRenderer.invoke('captions:stop'),
+    onResult: (handler) => {
+      const listener = (_event, payload) => handler(payload)
+      ipcRenderer.on('captions:result', listener)
+      return () => ipcRenderer.removeListener('captions:result', listener)
+    }
+  },
   poc: {
     // 仅兼容性诊断页使用：运行环境信息 + 环境变量注入的 TRTC 凭据
     getConfig: () => ipcRenderer.invoke('poc:config'),

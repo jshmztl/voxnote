@@ -7,8 +7,9 @@ import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
 import { activeMeeting, armedMeeting } from '../data/session'
 import { displayName, fetchRtcCredential } from '../data/auth'
-import { loadSettings } from '../data/settings'
+import { loadSettings, saveSettings } from '../data/settings'
 import { avatarColor, fmtMeetingNo } from '../utils/meeting'
+import { copyText } from '../utils/clipboard'
 
 const route = useRoute()
 const router = useRouter()
@@ -21,10 +22,16 @@ const error = ref('')
 const elapsed = ref(0)
 const tab = ref('subs')
 const captions = ref(true)
-const denoiseOn = ref(true)
+const denoiseOn = ref(Boolean(loadSettings().enhanceDenoise))
 const recording = ref(true)
 const inviteOpen = ref(false)
 const leaveOpen = ref(false)
+const deviceOpen = ref(false)
+const deviceLoading = ref(false)
+const micList = ref([])
+const speakerList = ref([])
+const currentMic = ref('')
+const currentSpeaker = ref('')
 const inviteLink = ref('')
 const subListRef = ref(null)
 const volumes = ref({})
@@ -33,12 +40,15 @@ const connectionState = ref('')
 const roomReady = ref(false)
 const locking = ref(false)
 
+const captionSize = loadSettings().captionSize || 16
+
 let subCursor = 0
 let trtc = null
 let localUserId = ''
 let recorder = null
 let recChunks = []
 let recStartedAt = 0
+let captionUnsubscribe = null
 
 const tabItems = [
   { label: '实时字幕', value: 'subs' },
@@ -217,6 +227,9 @@ async function enterRoom(target) {
   )
   roomReady.value = true
 
+  /* 设置里的降噪偏好直接作用到本地上行音轨 */
+  await trtc.updateLocalAudio({ option: { noiseSuppression: denoiseOn.value } }).catch(() => {})
+
   /* 会前预览勾了「入会时静音」就直接以静音状态进房 */
   const startMuted = Boolean(loadSettings().autoMute)
   if (startMuted) {
@@ -281,6 +294,7 @@ async function load() {
     await enterRoom(current)
 
     if (recording.value) await startLocalRecording()
+    if (captions.value) await startCaptionFeed()
 
     const feed = await API.fetchSubtitles(current.id, 0).catch(() => ({ items: [], cursor: 0 }))
     subCursor = feed.cursor || 0
@@ -331,9 +345,81 @@ async function toggleMute() {
   }
 }
 
-function toggleDenoise() {
-  denoiseOn.value = !denoiseOn.value
-  showToast({ message: 'AI 降噪插件尚未随包分发，暂不生效', tone: 'warning' })
+/* 降噪：直接切 SDK 的音频 3A 噪声抑制，切换立即作用在本地上行音轨上 */
+async function toggleDenoise() {
+  if (!trtc || !roomReady.value) return
+  const next = !denoiseOn.value
+  try {
+    await trtc.updateLocalAudio({ option: { noiseSuppression: next } })
+    denoiseOn.value = next
+    saveSettings({ enhanceDenoise: next })
+    showToast({ message: next ? '已开启降噪' : '已关闭降噪', tone: next ? 'success' : 'info' })
+  } catch (e) {
+    showToast({ message: `切换降噪失败：${e.message}`, tone: 'error' })
+  }
+}
+
+/* 设备：会中换麦克风 / 扬声器，都落在真实设备上 */
+async function openDevices() {
+  deviceOpen.value = true
+  deviceLoading.value = true
+  try {
+    const [mics, speakers] = await Promise.all([
+      TRTC.getMicrophoneList(true),
+      TRTC.getSpeakerList(true)
+    ])
+    micList.value = mics.map((item, index) => ({
+      label: item.label || `麦克风 ${index + 1}`,
+      value: item.deviceId
+    }))
+    speakerList.value = speakers.map((item, index) => ({
+      label: item.label || `扬声器 ${index + 1}`,
+      value: item.deviceId
+    }))
+    const savedMic = loadSettings().mic
+    if (!currentMic.value) {
+      currentMic.value = micList.value.some((item) => item.value === savedMic)
+        ? savedMic
+        : (micList.value[0] && micList.value[0].value) || ''
+    }
+    if (!currentSpeaker.value) {
+      currentSpeaker.value = (speakerList.value[0] && speakerList.value[0].value) || ''
+    }
+  } catch (e) {
+    showToast({ message: `读取设备失败：${e.message}`, tone: 'error' })
+  } finally {
+    deviceLoading.value = false
+  }
+}
+
+async function switchMic(deviceId) {
+  if (!trtc || !roomReady.value || !deviceId) return
+  try {
+    await trtc.updateLocalAudio({ option: { microphoneId: deviceId } })
+    currentMic.value = deviceId
+    saveSettings({ mic: deviceId })
+    /* 本地录音也绑着麦克风，切换后分段保存，避免继续录旧设备 */
+    if (recorder) {
+      await stopLocalRecording().catch(() => {})
+      await startLocalRecording()
+      showToast({ message: '麦克风已切换，录音已分段保存', tone: 'success' })
+      return
+    }
+    showToast({ message: '麦克风已切换', tone: 'success' })
+  } catch (e) {
+    showToast({ message: `切换麦克风失败：${e.message}`, tone: 'error' })
+  }
+}
+
+async function switchSpeaker(deviceId) {
+  if (!deviceId) return
+  try {
+    await TRTC.setCurrentSpeaker(deviceId)
+    currentSpeaker.value = deviceId
+    showToast({ message: '扬声器已切换', tone: 'success' })
+  } catch (e) {
+    showToast({ message: `切换扬声器失败：${e.message}`, tone: 'error' })
+  }
 }
 
 /* 本地录音：录自己的麦克风，文件留在本机，不产生云端费用 */
@@ -411,17 +497,56 @@ async function toggleRecording() {
   }
 }
 
-function toggleCaptions() {
-  captions.value = !captions.value
+/* 实时字幕：桌面端用本机离线识别，逐句落到字幕列表里 */
+function appendCaption(data) {
+  if (!data || !data.text) return
+  const item = {
+    id: `sub-local-${Date.now()}-${subs.value.length}`,
+    pid: localUserId,
+    t: elapsed.value,
+    text: data.text,
+    draft: Number(data.confidence) < 0.6
+  }
+  subs.value = subs.value.concat([item]).slice(-40)
+  scrollSubs()
+}
+
+async function startCaptionFeed() {
+  if (!window.voxnote || !window.voxnote.captions) {
+    showToast({ message: '当前环境不支持本地字幕识别', tone: 'warning' })
+    return
+  }
+  try {
+    await window.voxnote.captions.start()
+    if (!captionUnsubscribe) captionUnsubscribe = window.voxnote.captions.onResult(appendCaption)
+  } catch (e) {
+    showToast({ message: `字幕开启失败：${e.message}`, tone: 'error' })
+  }
+}
+
+async function stopCaptionFeed() {
+  if (captionUnsubscribe) {
+    captionUnsubscribe()
+    captionUnsubscribe = null
+  }
+  if (window.voxnote && window.voxnote.captions) {
+    await window.voxnote.captions.stop().catch(() => {})
+  }
+}
+
+async function setCaptions(next) {
+  captions.value = next
+  if (next) await startCaptionFeed()
+  else await stopCaptionFeed()
 }
 
 async function copyLink() {
-  try {
-    await navigator.clipboard.writeText(inviteLink.value)
-    showToast({ message: '邀请链接已复制', tone: 'success' })
-  } catch (e) {
-    showToast({ message: '复制失败，请手动选择链接', tone: 'error' })
-  }
+  const ok = await copyText(inviteLink.value)
+  showToast(
+    ok
+      ? { message: '邀请链接已复制', tone: 'success' }
+      : { message: '复制失败，请手动选择链接', tone: 'error' }
+  )
   inviteOpen.value = false
 }
 
@@ -431,12 +556,12 @@ async function copyMeetingNo() {
     showToast({ message: '这场会议没有会议号', tone: 'warning' })
     return
   }
-  try {
-    await navigator.clipboard.writeText(String(no))
-    showToast({ message: `会议号 ${fmtMeetingNo(no)} 已复制`, tone: 'success' })
-  } catch (e) {
-    showToast({ message: '复制失败，请手动记录会议号', tone: 'error' })
-  }
+  const ok = await copyText(String(no))
+  showToast(
+    ok
+      ? { message: `会议号 ${fmtMeetingNo(no)} 已复制`, tone: 'success' }
+      : { message: '复制失败，请手动记录会议号', tone: 'error' }
+  )
 }
 
 /* 锁定会议：锁定后其他人拿会议号也进不来，已在会中的不受影响 */
@@ -459,6 +584,7 @@ async function toggleLock() {
 }
 
 function teardown() {
+  stopCaptionFeed()
   if (!trtc) return
   const current = trtc
   trtc = null
@@ -623,11 +749,11 @@ onBeforeUnmount(() => {
           <FpSegmented v-model="tab" :items="tabItems" size="sm" />
           <div class="subs-switch">
             <span class="text-dim">字幕</span>
-            <FpSwitch v-model="captions" size="sm" />
+            <FpSwitch :model-value="captions" size="sm" @update:model-value="setCaptions" />
           </div>
         </div>
 
-        <div v-if="tab === 'subs'" ref="subListRef" class="subs-list">
+        <div v-if="tab === 'subs'" ref="subListRef" class="subs-list" :style="{ fontSize: `${captionSize}px` }">
           <template v-if="captions">
             <div v-for="item in subs" :key="item.id" class="sub-item">
               <div class="avatar" :style="{ '--c': pById(item.pid).c }">
@@ -643,11 +769,11 @@ onBeforeUnmount(() => {
             </div>
             <FpEmpty
               v-if="!subs.length"
-              description="还没有字幕片段，开始说话后会自动出现"
+              description="还没有字幕，开口说话就会生成"
               :image-size="56"
             />
           </template>
-          <FpEmpty v-else description="字幕已关闭，实时识别仍在后台进行" :image-size="64" />
+          <FpEmpty v-else description="字幕已关闭" :image-size="64" />
         </div>
 
         <div v-else class="subs-list">
@@ -663,10 +789,6 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="subs-foot">
-          <Icon name="radio" :size="13" />
-          实时结果仅用于会中提示，会后将用录音重新识别
-        </div>
       </FpCard>
     </div>
 
@@ -679,11 +801,7 @@ onBeforeUnmount(() => {
         <span class="ctrl-ico"><Icon name="headphones" :size="20" /></span>
         <span>降噪</span>
       </button>
-      <button
-        type="button"
-        class="ctrl"
-        @click="showToast({ message: '会议中切换设备会记录一次音轨事件', tone: 'warning' })"
-      >
+      <button type="button" class="ctrl" @click="openDevices">
         <span class="ctrl-ico"><Icon name="sliders" :size="20" /></span>
         <span>设备</span>
       </button>
@@ -691,7 +809,7 @@ onBeforeUnmount(() => {
         <span class="ctrl-ico"><Icon name="radio" :size="20" /></span>
         <span>{{ recording ? '录音中' : '已停止' }}</span>
       </button>
-      <button type="button" class="ctrl" :class="{ active: captions }" @click="toggleCaptions">
+      <button type="button" class="ctrl" :class="{ active: captions }" @click="setCaptions(!captions)">
         <span class="ctrl-ico"><Icon name="captions" :size="20" /></span>
         <span>字幕</span>
       </button>
@@ -735,11 +853,52 @@ onBeforeUnmount(() => {
     <div class="label">邀请链接</div>
     <FpInput v-model="inviteLink" readonly />
     <p class="modal-note" style="margin: 12px 0 0">
-      {{ locked ? '当前已锁定会议，需先解除锁定对方才能加入。' : '链接长期有效，会议结束后自动失效。' }}
+      {{ locked ? '当前已锁定会议，需先解除锁定对方才能加入。' : '对方把链接粘贴到首页的「加入会议」即可入会。' }}
     </p>
     <template #footer>
       <FpButton variant="ghost" @click="inviteOpen = false">关闭</FpButton>
       <FpButton variant="primary" @click="copyLink">复制链接</FpButton>
+    </template>
+  </FpModal>
+
+  <FpModal v-model:visible="deviceOpen" title="会议设备">
+    <template #header>
+      <h3 class="modal-title">会议设备</h3>
+    </template>
+    <div v-if="deviceLoading" class="state-panel">
+      <span class="spinner" />
+      <span>正在读取设备…</span>
+    </div>
+    <template v-else>
+      <div class="invite-no">
+        <div>
+          <span class="label">麦克风</span>
+          <strong class="invite-no-value mono">{{ micList.length }} 个可用设备</strong>
+        </div>
+      </div>
+      <FpSelect
+        :model-value="currentMic"
+        :options="micList"
+        size="sm"
+        placeholder="选择麦克风"
+        @update:model-value="switchMic"
+      />
+      <div class="invite-no" style="margin-top: 16px">
+        <div>
+          <span class="label">扬声器</span>
+          <strong class="invite-no-value mono">{{ speakerList.length }} 个可用设备</strong>
+        </div>
+      </div>
+      <FpSelect
+        :model-value="currentSpeaker"
+        :options="speakerList"
+        size="sm"
+        placeholder="选择扬声器"
+        @update:model-value="switchSpeaker"
+      />
+    </template>
+    <template #footer>
+      <FpButton variant="ghost" @click="deviceOpen = false">关闭</FpButton>
     </template>
   </FpModal>
 
