@@ -49,6 +49,10 @@ let recorder = null
 let recChunks = []
 let recStartedAt = 0
 let captionUnsubscribe = null
+let rtcCredential = null
+
+/* AI 降噪模型随包分发：页面同源的 denoiser/ 目录，安装后不联网下载 */
+const DENOISER_ASSETS = new URL('denoiser/', document.baseURI).href
 
 const tabItems = [
   { label: '实时字幕', value: 'subs' },
@@ -198,6 +202,7 @@ function withTimeout(promise, ms, label) {
 async function enterRoom(target) {
   const credential = await fetchRtcCredential()
   localUserId = credential.userId
+  rtcCredential = credential
 
   trtc = TRTC.create()
   attachTrtcEvents()
@@ -216,19 +221,29 @@ async function enterRoom(target) {
     20000,
     '进房'
   )
+  /* standard = 48 kHz 单声道 40 kbps，语音场景不要立体声和高码率；
+   * 3A（回声消除 / 自动增益 / 基础降噪）显式打开，不依赖浏览器默认值 */
   await withTimeout(
     trtc.startLocalAudio({
       publish: true,
-      audioQuality: 'speech',
-      option: micId.value ? { microphoneId: micId.value } : undefined
+      option: {
+        profile: 'standard',
+        echoCancellation: true,
+        autoGainControl: true,
+        noiseSuppression: true,
+        ...(micId.value ? { microphoneId: micId.value } : {})
+      }
     }),
     25000,
     '打开麦克风'
   )
   roomReady.value = true
 
-  /* 设置里的降噪偏好直接作用到本地上行音轨 */
-  await trtc.updateLocalAudio({ option: { noiseSuppression: denoiseOn.value } }).catch(() => {})
+  /* 设置里勾了增强降噪就在基础降噪之上叠加 AI 降噪 */
+  if (denoiseOn.value) {
+    const ok = await enableAiDenoise()
+    if (!ok) denoiseOn.value = false
+  }
 
   /* 会前预览勾了「入会时静音」就直接以静音状态进房 */
   const startMuted = Boolean(loadSettings().autoMute)
@@ -345,18 +360,53 @@ async function toggleMute() {
   }
 }
 
-/* 降噪：直接切 SDK 的音频 3A 噪声抑制，切换立即作用在本地上行音轨上 */
+/* AI 降噪：腾讯 rtc-ai-denoiser 的 wasm 模型，叠加在 3A 基础降噪之上；
+ * 远场增强用 FAR_FIELD_REDUCTION 模式，主要针对会议室远距离拾音与混响 */
+async function enableAiDenoise() {
+  if (!trtc || !rtcCredential) return false
+  try {
+    await trtc.startPlugin('AIDenoiser', {
+      sdkAppId: rtcCredential.sdkAppId,
+      userId: rtcCredential.userId,
+      userSig: rtcCredential.userSig,
+      assetsPath: DENOISER_ASSETS,
+      mode: loadSettings().farFieldMode ? 1 : 0
+    })
+    return true
+  } catch (e) {
+    const raw = e && e.message ? e.message : ''
+    /* 账户未购买尊享版时 SDK 只回英文 "not pay yet"，这里翻成人话 */
+    lastDenoiseError = /not pay/i.test(raw)
+      ? '当前 TRTC 套餐未开通 AI 降噪，需购买尊享版'
+      : raw || '插件启动失败'
+    return false
+  }
+}
+
+let lastDenoiseError = ''
+
+/* 降噪：AI 降噪可用时切 AI，不可用时保留基础 3A 降噪并说明原因 */
 async function toggleDenoise() {
   if (!trtc || !roomReady.value) return
-  const next = !denoiseOn.value
-  try {
-    await trtc.updateLocalAudio({ option: { noiseSuppression: next } })
-    denoiseOn.value = next
-    saveSettings({ enhanceDenoise: next })
-    showToast({ message: next ? '已开启降噪' : '已关闭降噪', tone: next ? 'success' : 'info' })
-  } catch (e) {
-    showToast({ message: `切换降噪失败：${e.message}`, tone: 'error' })
+  if (denoiseOn.value) {
+    await trtc.stopPlugin('AIDenoiser').catch(() => {})
+    denoiseOn.value = false
+    saveSettings({ enhanceDenoise: false })
+    showToast({ message: '已关闭 AI 降噪，保留基础降噪', tone: 'info' })
+    return
   }
+
+  const ok = await enableAiDenoise()
+  if (!ok) {
+    showToast({ message: `AI 降噪不可用：${lastDenoiseError}`, tone: 'error' })
+    return
+  }
+  denoiseOn.value = true
+  saveSettings({ enhanceDenoise: true })
+  showToast({
+    message: loadSettings().farFieldMode ? '已开启 AI 降噪（远场增强）' : '已开启 AI 降噪',
+    tone: 'success'
+  })
 }
 
 /* 设备：会中换麦克风 / 扬声器，都落在真实设备上 */
@@ -431,8 +481,12 @@ async function startLocalRecording() {
     return
   }
   try {
+    /* 录音固定单声道：与上行音轨保持一致，后续做 16 kHz 识别也不用再降混 */
     const stream = await navigator.mediaDevices.getUserMedia({
-      audio: micId.value ? { deviceId: { exact: micId.value } } : true
+      audio: {
+        channelCount: 1,
+        ...(micId.value ? { deviceId: { exact: micId.value } } : {})
+      }
     })
     const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
       ? 'audio/webm;codecs=opus'
@@ -590,6 +644,8 @@ function teardown() {
   trtc = null
   roomReady.value = false
   Promise.resolve()
+    .then(() => current.stopPlugin('AIDenoiser'))
+    .catch(() => {})
     .then(() => current.exitRoom())
     .catch(() => {})
     .then(() => current.destroy())
@@ -793,15 +849,15 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="ctrlbar">
-      <button type="button" class="ctrl" :class="{ active: selfMuted }" @click="toggleMute">
+      <button type="button" class="ctrl" :class="{ active: selfMuted }" :disabled="!roomReady" @click="toggleMute">
         <span class="ctrl-ico"><Icon :name="selfMuted ? 'mic-off' : 'mic'" :size="20" /></span>
         <span>{{ selfMuted ? '已静音' : '静音' }}</span>
       </button>
-      <button type="button" class="ctrl" :class="{ active: denoiseOn }" @click="toggleDenoise">
+      <button type="button" class="ctrl" :class="{ active: denoiseOn }" :disabled="!roomReady" @click="toggleDenoise">
         <span class="ctrl-ico"><Icon name="headphones" :size="20" /></span>
         <span>降噪</span>
       </button>
-      <button type="button" class="ctrl" @click="openDevices">
+      <button type="button" class="ctrl" :disabled="!roomReady" @click="openDevices">
         <span class="ctrl-ico"><Icon name="sliders" :size="20" /></span>
         <span>设备</span>
       </button>

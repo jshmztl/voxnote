@@ -166,6 +166,12 @@ function openPolicy(name) {
         </div>
       </div>
       <div class="settings-row">
+        <div class="settings-label">远场增强</div>
+        <div class="settings-control">
+          <FpSwitch v-model="settings.farFieldMode" size="sm" />
+        </div>
+      </div>
+      <div class="settings-row">
         <div class="settings-label">字幕字号</div>
         <div class="settings-control">
           <FpSlider
