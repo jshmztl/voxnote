@@ -15,6 +15,11 @@ contextBridge.exposeInMainWorld('voxnote', {
     // 系统麦克风授权状态 + 最近的权限请求记录（设置页/诊断页展示用）
     getStatus: () => ipcRenderer.invoke('media:status')
   },
+  update: {
+    // 检查更新：读服务端 update.json 并与当前版本比较；install 下载安装包并拉起安装程序
+    check: (baseUrl) => ipcRenderer.invoke('update:check', baseUrl),
+    install: (url) => ipcRenderer.invoke('update:install', url)
+  },
   clipboard: {
     // 走系统剪贴板，窗口未聚焦时也能复制
     write: (text) => ipcRenderer.invoke('clipboard:write', text)
@@ -28,6 +33,10 @@ contextBridge.exposeInMainWorld('voxnote', {
       ipcRenderer.on('captions:result', listener)
       return () => ipcRenderer.removeListener('captions:result', listener)
     }
+  },
+  asr: {
+    // 会后识别：渲染层传 16 kHz WAV，主进程返回逐句 { text, confidence, start, end }
+    recognize: (buffer, options) => ipcRenderer.invoke('asr:recognize', buffer, options || {})
   },
   poc: {
     // 仅兼容性诊断页使用：运行环境信息 + 环境变量注入的 TRTC 凭据

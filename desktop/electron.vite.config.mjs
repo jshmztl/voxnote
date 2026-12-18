@@ -22,6 +22,8 @@ export default defineConfig({
   },
   renderer: {
     root: rendererRoot,
+    /* .env 系列放在 desktop 目录，生产包靠 .env.production 指向 ECS 接口 */
+    envDir: desktopRoot,
     // 生产态通过 file:// 加载，必须使用相对基址
     base: './',
     plugins: [vue()],
