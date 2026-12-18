@@ -43,6 +43,21 @@ export function hit(key, windowMs, now = Date.now()) {
   return times.length
 }
 
+/* 通用限流：一次调用即记账并返回是否放行
+ * limit 是窗口内允许的次数，超了给 retryAfterSec，调用方回 429 + Retry-After */
+export function consume(key, limit, windowMs, now = Date.now()) {
+  const count = hit(key, windowMs, now)
+  if (count <= limit) return { allowed: true, remaining: limit - count, retryAfterSec: 0 }
+  const item = buckets.get(key)
+  const times = item ? item.times : []
+  const oldest = times.length ? times[0] : now
+  return {
+    allowed: false,
+    remaining: 0,
+    retryAfterSec: Math.max(1, Math.ceil((windowMs - (now - oldest)) / 1000))
+  }
+}
+
 export function reset(key) {
   buckets.delete(key)
 }
