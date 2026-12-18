@@ -32,10 +32,13 @@ function textOf(seg, content) {
   return content === 'raw' ? `${base} （实时：${seg.realtime}）` : base
 }
 
-/* range: all=合并时间轴，per=逐人轨，one=仅当前段 */
-function pickSegments(segments, participants, range) {
+/* range: all=合并时间轴，per=逐人轨（每人一个文件），one=仅指定片段 */
+function pickSegments(segments, participants, range, segmentId) {
   const list = (segments || []).map((seg, index) => ({ seg, index }))
-  if (range === 'one') return list.slice(0, 1).map((item) => item.seg)
+  if (range === 'one') {
+    const target = segmentId ? list.find((item) => item.seg.id === segmentId) : null
+    return (target ? [target] : list.slice(0, 1)).map((item) => item.seg)
+  }
   if (range === 'per') {
     const order = (participants || []).map((item) => item.id)
     return list
@@ -49,12 +52,35 @@ function pickSegments(segments, participants, range) {
   return list.sort((a, b) => a.seg.start - b.seg.start || a.index - b.index).map((item) => item.seg)
 }
 
+/* 逐人拆文件：一个说话人一组，顺序按参会者列表，不在列表里的放最后 */
+export function groupBySpeaker(segments, participants) {
+  const groups = new Map()
+  ;(segments || []).forEach((seg) => {
+    const pid = String(seg.pid || '')
+    if (!groups.has(pid)) groups.set(pid, [])
+    groups.get(pid).push(seg)
+  })
+  const order = (participants || []).map((item) => item.id)
+  return Array.from(groups.entries())
+    .map(([pid, list]) => ({
+      pid,
+      name: nameOf(pid, participants),
+      segments: list.slice().sort((a, b) => a.start - b.start)
+    }))
+    .sort((a, b) => {
+      const ia = order.indexOf(a.pid)
+      const ib = order.indexOf(b.pid)
+      return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib)
+    })
+}
+
 function normalizeOptions(options) {
   const raw = options || {}
   return {
     range: raw.range === 'per' || raw.range === 'one' ? raw.range : 'all',
     content: raw.content === 'finalonly' || raw.content === 'raw' ? raw.content : 'final',
-    showWho: Boolean(raw.showWho)
+    showWho: Boolean(raw.showWho),
+    segmentId: String(raw.segmentId || '')
   }
 }
 
@@ -62,7 +88,7 @@ export function buildSrt(segments, participants, options) {
   const opts = normalizeOptions(options)
   const blocks = []
 
-  pickSegments(segments, participants, opts.range).forEach((seg) => {
+  pickSegments(segments, participants, opts.range, opts.segmentId).forEach((seg) => {
     const text = textOf(seg, opts.content)
     if (text === null) return
     const who = opts.showWho ? `${nameOf(seg.pid, participants)}：` : ''
@@ -92,7 +118,7 @@ export function buildAss(segments, participants, options) {
   ].join('\n')
 
   const lines = []
-  pickSegments(segments, participants, opts.range).forEach((seg) => {
+  pickSegments(segments, participants, opts.range, opts.segmentId).forEach((seg) => {
     const text = textOf(seg, opts.content)
     if (text === null) return
     const who = opts.showWho ? `${nameOf(seg.pid, participants)}：` : ''

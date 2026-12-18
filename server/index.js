@@ -6,13 +6,17 @@ import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, rm, stat, unlink } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import { buildMeetingDetail } from './detail.js'
-import { buildSrt, buildAss } from './exporters.js'
+import { buildMeetingDetail, trtcIdForUser } from './detail.js'
+import { buildSrt, buildAss, groupBySpeaker } from './exporters.js'
 import { eventFrame, publish, subscribe } from './events.js'
 import {
   addMeetingMember,
+  advanceAssetChunk,
   appendAssetChunk,
+  claimAsrTrack,
+  countAssets,
   countSubtitles,
+  createAsrJob,
   deleteMeeting,
   deleteSegmentsByAsset,
   findAsset,
@@ -20,28 +24,42 @@ import {
   findExport,
   findLiveMeetingForUser,
   findMeetingByCode,
+  findSegment,
+  finishAsrTrack,
+  getAsrJob,
   getCurrentMeeting,
   getExportContent,
+  getLatestAsrJob,
   getMeeting,
+  getMemberConsent,
+  getUserRetention,
   insertAsset,
   insertExport,
   insertMeeting,
   insertSegments,
   insertSubtitle,
+  insertTrackEvent,
   listAssetPaths,
   listAssets,
   listExports,
+  listLiveMeetings,
   listMeetingNos,
   listMeetingsForUser,
   listParticipants,
+  listRetentionCandidates,
   listSegments,
+  listSegmentRevisions,
   listSubtitles,
+  listTrackEvents,
+  purgeMeetingData,
   setCurrentMeeting,
+  setMemberConsent,
+  setUserRetention,
   updateMeeting,
   updateSegment
 } from './db.js'
 import { login, register, userFromToken } from './auth.js'
-import { blocked, hit, reset, retryText } from './limiter.js'
+import { blocked, consume, hit, reset, retryText } from './limiter.js'
 import { genUserSig, readTrtcConfig } from './sig.js'
 import { newMeetingNo, parseJoinCode } from './meetingNo.js'
 
@@ -64,9 +82,17 @@ const MAX_MEETING_MEMBERS = Number(process.env.MAX_MEETING_MEMBERS) || 10
 const MAX_SEGMENT_BATCH = Number(process.env.SEGMENT_MAX_BATCH) || 500
 const MAX_SEGMENT_TEXT = Number(process.env.SEGMENT_MAX_TEXT) || 1000
 
+/* 导出文件默认保留 7 天，客户端可在 1~30 天内调整，过期后拒绝下载 */
+const EXPORT_TTL_DAYS = Number(process.env.EXPORT_TTL_DAYS) || 7
+const EXPORT_TTL_MAX_DAYS = Number(process.env.EXPORT_TTL_MAX_DAYS) || 30
+/* PNG 由客户端 Canvas 渲染后以 dataURL 回传，服务端只做上限校验与落库 */
+const MAX_PNG_BYTES = Number(process.env.EXPORT_PNG_MAX_BYTES) || 8 * 1024 * 1024
+
 /* 录音资产：单段上限 300 MB（约 20 小时 32 kbps），落盘目录默认在数据库同级的 uploads/ */
 const MAX_ASSET_BYTES = Number(process.env.ASSET_MAX_BYTES) || 300 * 1024 * 1024
 const UPLOAD_DIR = resolve(process.env.VOXNOTE_UPLOAD_DIR || join(process.cwd(), 'uploads'))
+/* 网页版静态资源目录：存在时由同一端口托管前端，邀请链接才能直接打开 */
+const PUBLIC_DIR = resolve(process.env.VOXNOTE_PUBLIC_DIR || join(process.cwd(), 'public'))
 
 /* 直连部署，只认 socket 地址；带 X-Forwarded-For 反而可被伪造绕过 */
 function clientIp(req) {
@@ -80,6 +106,24 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Methods': 'GET,POST,PATCH,DELETE,OPTIONS'
 }
 
+/* 固定安全响应头：禁内容嗅探、禁被内嵌、不发 Referer */
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer'
+}
+
+/* 全局限流：按客户端 IP 与请求类型分桶（单实例内存计数，重启清零）
+ * 读接口 240/分钟、写接口 60/分钟、录音回放 120/分钟、安装包 20/小时 */
+const RATE_READ = Number(process.env.RATE_READ_MAX) || 240
+const RATE_WRITE = Number(process.env.RATE_WRITE_MAX) || 60
+const RATE_MEDIA = Number(process.env.RATE_MEDIA_MAX) || 120
+const RATE_UPDATE = Number(process.env.RATE_UPDATE_MAX) || 20
+const RATE_WINDOW_MS = 60 * 1000
+const RATE_UPDATE_WINDOW_MS = 60 * 60 * 1000
+/* 登录失败：同一账号 5 次、同一 IP 累计 20 次，防止换账号撞库 */
+const LOGIN_IP_MAX_FAILS = Number(process.env.LOGIN_IP_MAX_FAILS) || 20
+
 function pad(value) {
   return String(value).padStart(2, '0')
 }
@@ -88,6 +132,7 @@ function sendJson(res, status, payload) {
   const body = JSON.stringify(payload)
   res.writeHead(status, {
     ...CORS_HEADERS,
+    ...SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body)
   })
@@ -151,15 +196,33 @@ function drainBody(req) {
   })
 }
 
-async function streamAsset(res, asset) {
+/* 录音文件回放：支持 Range，拖动进度条时浏览器只取需要的那一段
+ * MediaRecorder 产出的 webm 没有索引，整段拉下来再定位会很慢，分段读取更稳 */
+async function streamAsset(req, res, asset) {
   try {
     const info = await stat(asset.filePath)
-    res.writeHead(200, {
+    const headers = {
       ...CORS_HEADERS,
+      ...SECURITY_HEADERS,
       'Content-Type': asset.mime || 'application/octet-stream',
-      'Content-Length': info.size,
+      'Accept-Ranges': 'bytes',
       'Content-Disposition': `inline; filename="${asset.id}.webm"`
-    })
+    }
+    const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || '').trim())
+    if (range && (range[1] || range[2])) {
+      const size = info.size
+      const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]))
+      const end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= size) {
+        res.writeHead(416, { ...CORS_HEADERS, 'Content-Range': `bytes */${size}` })
+        res.end()
+        return
+      }
+      res.writeHead(206, { ...headers, 'Content-Range': `bytes ${start}-${end}/${size}`, 'Content-Length': end - start + 1 })
+      createReadStream(asset.filePath, { start, end }).pipe(res)
+      return
+    }
+    res.writeHead(200, { ...headers, 'Content-Length': info.size })
     createReadStream(asset.filePath).pipe(res)
   } catch (e) {
     sendError(res, 404, 40401, '录音文件不存在')
@@ -170,15 +233,15 @@ function methodNotAllowed(res) {
   sendError(res, 405, 40001, '不支持的请求方法')
 }
 
-/* 空 body 视为 {}；非法 JSON 返回 null */
-function readBody(req) {
+/* 空 body 视为 {}；非法 JSON 返回 null；limit 可按接口放宽（PNG 回传比普通 JSON 大） */
+function readBody(req, limit = MAX_BODY_BYTES) {
   return new Promise((resolve) => {
     const chunks = []
     let size = 0
     req.on('data', (chunk) => {
       size += chunk.length
       /* 字幕写入是唯一的批量写入接口，超过上限直接拒绝，避免超大请求体吃内存 */
-      if (size > MAX_BODY_BYTES) {
+      if (size > limit) {
         resolve(null)
         req.destroy()
         return
@@ -198,14 +261,135 @@ function readBody(req) {
   })
 }
 
-/* 会议成员 → 带颜色的参会者对象 */
+/* 识别片段入参校验：时间区间、说话人、文本长度都要合法，合法时返回 { rows } */
+function normalizeSegments(list) {
+  const rows = []
+  for (const source of list) {
+    const raw = source || {}
+    const start = Number(raw.start)
+    const end = Number(raw.end)
+    if (!Number.isFinite(start) || start < 0 || !Number.isFinite(end) || end <= start) {
+      return { error: '片段时间区间不合法（要求 0 ≤ start < end）' }
+    }
+    const pid = String(raw.pid || '').slice(0, 64)
+    if (!pid) return { error: '片段缺少说话人' }
+
+    const clip = (value) => String(value || '').slice(0, MAX_SEGMENT_TEXT)
+    const realtime = clip(raw.realtime)
+    const post = clip(raw.post)
+    const final = clip(raw.final)
+    if (!realtime && !post && !final) return { error: '片段内容不能为空' }
+
+    const confidence = Number(raw.confidence)
+    rows.push({
+      id: `seg_${Date.now()}_${randomCode(4)}_${rows.length}`,
+      body: {
+        pid,
+        start: Math.round(start * 100) / 100,
+        end: Math.round(end * 100) / 100,
+        realtime,
+        post,
+        final,
+        confidence: Number.isFinite(confidence) ? Math.min(1, Math.max(0, confidence)) : null,
+        locked: Boolean(raw.locked),
+        assetId: String(raw.assetId || '').slice(0, 64),
+        source: String(raw.source || 'asr').slice(0, 16),
+        revision: 1
+      }
+    })
+  }
+  return { rows }
+}
+
+/* 片段补丁校验：单条 PATCH 与批量接口共用
+ * 支持定稿（finalText）、锁定与解锁（locked）、时间微调（start/end）、纠正说话人（pid） */
+function segmentPatchFrom(body) {
+  const patch = {}
+  if (typeof body.finalText === 'string') {
+    const text = body.finalText.trim()
+    if (!text) return { error: '定稿内容不能为空' }
+    if (text.length > MAX_SEGMENT_TEXT) {
+      return { error: `定稿内容不能超过 ${MAX_SEGMENT_TEXT} 字` }
+    }
+    patch.final = text
+    /* 定稿即锁定，调用方明确传 locked=false 时保留可继续编辑 */
+    patch.locked = body.locked === false ? false : true
+  } else if (typeof body.locked === 'boolean') {
+    patch.locked = body.locked
+  }
+
+  if (typeof body.pid === 'string') {
+    const pid = body.pid.trim()
+    if (!pid || pid.length > 64) return { error: '说话人标识不合法' }
+    patch.pid = pid
+  }
+
+  if (body.start !== undefined || body.end !== undefined) {
+    const start = Number(body.start)
+    const end = Number(body.end)
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
+      return { error: '片段时间区间不合法（要求 0 ≤ start < end）' }
+    }
+    patch.start = Math.round(start * 100) / 100
+    patch.end = Math.round(end * 100) / 100
+  }
+
+  const revision = Number(body.revision)
+  if (Number.isFinite(revision)) patch.revision = revision
+  return { patch }
+}
+
+/* 片段 → 返回给客户端的最小结构 */
+function segmentView(segment) {
+  return {
+    id: segment.id,
+    revision: segment.revision,
+    final: segment.final || '',
+    start: segment.start,
+    end: segment.end,
+    locked: Boolean(segment.locked),
+    pid: segment.pid || ''
+  }
+}
+
+/* 任务 → 返回给客户端的最小结构 */
+function jobSummary(job) {
+  if (!job) return null
+  return {
+    id: job.id,
+    status: job.status,
+    tracksTotal: job.tracksTotal,
+    tracksDone: job.tracksDone,
+    tracksFailed: job.tracksFailed,
+    error: job.error
+  }
+}
+
+/* 任务进度回写会议：跑的过程中是 processing，收尾时切 ready / partial_ready */
+function applyJobToMeeting(job) {
+  if (!job) return null
+  const total = job.tracksTotal || 0
+  const done = job.tracksDone || 0
+  const finished = job.status === 'done' || job.status === 'partial' || job.status === 'failed'
+  return updateMeeting(job.meetingId, {
+    status: job.status === 'done' ? 'ready' : finished ? 'partial_ready' : 'processing',
+    progress: finished ? 100 : total ? Math.round((done / total) * 100) : 0,
+    doneTracks: done,
+    totalTracks: total
+  })
+}
+
+/* 会议成员 → 带颜色的参会者对象
+ * id 用 TRTC userId 规则生成，和录音资产、字幕片段、时间轴的 pid 是同一口径 */
 function meetingParticipants(meeting, participants) {
   const members = meeting && meeting.members && meeting.members.length ? meeting.members : []
+  const memberIds = (meeting && meeting.memberIds) || []
   const list = members
     .map((name, index) => {
       const person = participants.find((item) => item.name === name)
-      if (person) return { ...person }
-      return { id: `p${index + 1}`, name, role: '参会者', c: '#8E8E93', muted: false }
+      const id = trtcIdForUser(memberIds[index]) || `p${index + 1}`
+      if (person) return { ...person, id }
+      return { id, name, role: index === 0 ? '主持人' : '参会者', c: '#8E8E93', muted: false }
     })
   return list.length ? list : participants.map((item) => ({ ...item }))
 }
@@ -222,7 +406,14 @@ function isMember(meeting, user) {
 
 /* 返回给调用方的会议带上当前用户的角色，列表和详情共用 */
 function forUser(meeting, user) {
-  return { ...meeting, role: isHost(meeting, user) ? 'host' : 'member' }
+  const view = { ...meeting, role: isHost(meeting, user) ? 'host' : 'member' }
+  /* 进行中的会议按开始时间实时算时长：duration_sec 只在结束时落库，
+   * 不补这一步列表与详情会一直显示 00:00 */
+  if (view.status === 'live' && Number(view.startedMs) > 0) {
+    const live = Math.max(0, Math.round((Date.now() - Number(view.startedMs)) / 1000))
+    view.durationSec = Math.max(Number(view.durationSec) || 0, live)
+  }
+  return view
 }
 
 function forbidden(res, message = '无权访问该会议') {
@@ -233,6 +424,12 @@ function titleBase(meeting) {
   const base = String((meeting && meeting.title) || '会议').split('·')[0].trim()
   const safe = base.replace(/[\\/:*?"<>|]/g, '')
   return safe || '会议'
+}
+
+/* 逐人拆文件时用说话人名字做文件名后缀，去掉文件名非法字符 */
+function safeFilePart(name) {
+  const safe = String(name || '未命名').replace(/[\\/:*?"<>|\s]/g, '')
+  return safe.slice(0, 24) || '未命名'
 }
 
 function monthDay(meeting) {
@@ -268,7 +465,9 @@ function createMeeting(body, user) {
   const now = new Date()
   const hh = pad(now.getHours())
   const mm = pad(now.getMinutes())
-  const id = `m_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${hh}${mm}${pad(now.getSeconds())}`
+  let id = `m_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${hh}${mm}${pad(now.getSeconds())}`
+  /* 同一秒内连开两场会议会撞 id，撞上就补 4 位随机码 */
+  if (getMeeting(id)) id = `${id}_${randomCode(4)}`
   const meetingNo = newMeetingNo(listMeetingNos())
   const inviteCode = randomCode(6)
   const host = user.displayName || user.username
@@ -291,7 +490,8 @@ function createMeeting(body, user) {
     meetingNo,
     roomId: meetingNo,
     locked: false,
-    invite: `https://voxnote.app/j/${inviteCode}`,
+    /* 邀请链接由客户端按实际访问地址拼，这里不再硬编码域名 */
+    invite: '',
     members: [host]
   })
 
@@ -382,9 +582,16 @@ async function handleMeetings(req, res, rest, url, user) {
     /* /v1/meetings/:id/detail */
     if (sub === 'detail') {
       if (method !== 'GET') return methodNotAllowed(res)
-      const detail = buildMeetingDetail(meeting, listParticipants())
+      const job = getLatestAsrJob(meeting.id)
+      const detail = buildMeetingDetail(meeting, listParticipants(), {
+        assets: listAssets(meeting.id),
+        segments: listSegments(meeting.id),
+        events: listTrackEvents(meeting.id),
+        trackStatuses: job ? job.tracks.map((item) => ({ assetId: item.assetId, status: item.status })) : []
+      })
       return sendOk(res, {
         meeting: forUser(meeting, user),
+        job: jobSummary(job),
         stats: detail.stats,
         participants: detail.participants,
         assets: detail.assets,
@@ -402,7 +609,9 @@ async function handleMeetings(req, res, rest, url, user) {
           status: 'live',
           startedAt: `今天 ${pad(now.getHours())}:${pad(now.getMinutes())}`,
           durationSec: 0,
-          participants: Math.max(1, meeting.members.length)
+          participants: Math.max(1, meeting.members.length),
+          startedMs: now.getTime(),
+          hostSeenMs: now.getTime()
         })
         setCurrentMeeting(meeting.id, 0)
         return sendOk(res, { meeting: forUser(updated, user) })
@@ -418,6 +627,52 @@ async function handleMeetings(req, res, rest, url, user) {
       })
       setCurrentMeeting('', durationSec)
       return sendOk(res, { meeting: forUser(updated, user) })
+    }
+
+    /* /v1/meetings/:id/consent —— 录音告知：成员确认后落 consent_at */
+    if (sub === 'consent') {
+      if (method === 'GET') {
+        return sendOk(res, { consentAt: getMemberConsent(meeting.id, user.id) })
+      }
+      if (method !== 'POST') return methodNotAllowed(res)
+      const body = await readBody(req)
+      if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+      if (meeting.recording === false) {
+        return sendError(res, 400, 40001, '这场会议没有开启录音，无需确认')
+      }
+      if (body.consent !== true) return sendError(res, 400, 40001, '请先确认录音告知')
+      setMemberConsent(meeting.id, user.id)
+      return sendOk(res, { consentAt: getMemberConsent(meeting.id, user.id) })
+    }
+
+    /* /v1/meetings/:id/heartbeat —— 主持人心跳，用于掉线 60 秒自动结束 */
+    if (sub === 'heartbeat') {
+      if (method !== 'POST') return methodNotAllowed(res)
+      if (!isHost(meeting, user)) return forbidden(res, '只有主持人需要上报心跳')
+      updateMeeting(meeting.id, { hostSeenMs: Date.now() })
+      return sendOk(res, { ok: true })
+    }
+
+    /* /v1/meetings/:id/manage —— 主持人管理：静音他人 / 移出参会者 */
+    if (sub === 'manage') {
+      if (method !== 'POST') return methodNotAllowed(res)
+      if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以管理参会者')
+      const body = await readBody(req)
+      if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+      const action = String(body.action || '')
+      if (action !== 'mute' && action !== 'kick') return sendError(res, 400, 40001, '不支持的管理操作')
+      const target = meeting.memberIds.find((id) => id === String(body.userId || ''))
+      if (!target) return sendError(res, 404, 40401, '这位参会者不在会议里')
+      if (target === meeting.ownerId) return sendError(res, 400, 40001, '不能对自己执行这个操作')
+
+      publish(meeting.id, 'member', { action, userId: target, at: Date.now() })
+      insertTrackEvent(meeting.id, {
+        pid: trtcIdForUser(target),
+        t: Math.max(0, Math.round((Date.now() - (meeting.startedMs || Date.now())) / 1000)),
+        type: action === 'mute' ? 'mute' : 'leave',
+        body: { detail: action === 'mute' ? '主持人静音了该成员' : '主持人将该成员移出会议' }
+      })
+      return sendOk(res, { action, userId: target })
     }
 
     /* /v1/meetings/:id/lock  主持人锁定后其他人无法加入 */
@@ -497,6 +752,11 @@ async function handleMeetings(req, res, rest, url, user) {
         const pid = String(url.searchParams.get('pid') || user.id).slice(0, 64)
         const part = Math.max(1, Math.floor(Number(url.searchParams.get('part')) || 1))
         const offsetMs = Math.max(0, Math.round(Number(url.searchParams.get('offsetMs')) || 0))
+        /* 墙钟起点：与 OBS 录制的画面对齐时以此为基准，缺省回落到服务端当前时间 */
+        const startedAtMs = Math.max(
+          0,
+          Math.round(Number(url.searchParams.get('startedAtMs')) || 0)
+        ) || Date.now()
         const durationMs = Math.max(0, Math.round(Number(url.searchParams.get('durationMs')) || 0))
         const seq = Math.max(0, Math.floor(Number(url.searchParams.get('seq')) || 0))
 
@@ -507,6 +767,18 @@ async function handleMeetings(req, res, rest, url, user) {
             code: 0,
             data: { ...existing, duplicate: true }
           })
+        }
+
+        /* 空场优化：静音分片不上传音频，只推进分片号与时长，时间轴保持连续；
+         * 首片必须真实上传，否则这一路没有 webm 头，回放与识别都读不出来 */
+        if (url.searchParams.get('silent') === '1') {
+          await drainBody(req)
+          if (!existing) return sendError(res, 400, 40001, '静音分片前必须先上传首片')
+          const asset = advanceAssetChunk(existing.id, {
+            durationMs: Math.max(existing.durationMs, offsetMs + durationMs),
+            seq
+          })
+          return sendJson(res, 200, { code: 0, data: { ...asset, silent: true } })
         }
 
         const id = existing ? existing.id : `asset_${Date.now()}_${randomCode(4)}`
@@ -542,6 +814,7 @@ async function handleMeetings(req, res, rest, url, user) {
           pid,
           part,
           offsetMs,
+          startedAtMs,
           durationMs,
           sizeBytes,
           mime,
@@ -567,8 +840,22 @@ async function handleMeetings(req, res, rest, url, user) {
     }
 
     /* /v1/meetings/:id/events —— SSE：字幕与录音状态实时推送
-     * EventSource 不能带 Authorization，这里允许 ?token= 传登录令牌；断线重连带 ?after= 补齐 */
+     * GET 订阅（EventSource 不能带 Authorization，允许 ?token=）；POST 由客户端上报会中事件 */
     if (sub === 'events') {
+      if (method === 'POST') {
+        const body = await readBody(req)
+        if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+        const type = String(body.type || '').slice(0, 24)
+        if (!type) return sendError(res, 400, 40001, '事件类型不能为空')
+        const t = Number(body.t)
+        insertTrackEvent(meeting.id, {
+          pid: String(body.pid || '').slice(0, 64),
+          t: Number.isFinite(t) && t > 0 ? Math.round(t * 10) / 10 : 0,
+          type,
+          body: body.body && typeof body.body === 'object' ? body.body : null
+        })
+        return sendJson(res, 201, { code: 0, data: { ok: true } })
+      }
       if (method !== 'GET') return methodNotAllowed(res)
       const raw = Number(url.searchParams.get('after'))
       const start = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0
@@ -605,41 +892,9 @@ async function handleMeetings(req, res, rest, url, user) {
         return sendError(res, 400, 40001, `一次最多写入 ${MAX_SEGMENT_BATCH} 个片段`)
       }
 
-      const rows = []
-      for (const source of list) {
-        const raw = source || {}
-        const start = Number(raw.start)
-        const end = Number(raw.end)
-        if (!Number.isFinite(start) || start < 0 || !Number.isFinite(end) || end <= start) {
-          return sendError(res, 400, 40001, '片段时间区间不合法（要求 0 ≤ start < end）')
-        }
-        const pid = String(raw.pid || '').slice(0, 64)
-        if (!pid) return sendError(res, 400, 40001, '片段缺少说话人')
-
-        const clip = (value) => String(value || '').slice(0, MAX_SEGMENT_TEXT)
-        const realtime = clip(raw.realtime)
-        const post = clip(raw.post)
-        const final = clip(raw.final)
-        if (!realtime && !post && !final) return sendError(res, 400, 40001, '片段内容不能为空')
-
-        const confidence = Number(raw.confidence)
-        rows.push({
-          id: `seg_${Date.now()}_${randomCode(4)}_${rows.length}`,
-          body: {
-            pid,
-            start: Math.round(start * 100) / 100,
-            end: Math.round(end * 100) / 100,
-            realtime,
-            post,
-            final,
-            confidence: Number.isFinite(confidence) ? Math.min(1, Math.max(0, confidence)) : null,
-            locked: Boolean(raw.locked),
-            assetId: String(raw.assetId || '').slice(0, 64),
-            source: String(raw.source || 'asr').slice(0, 16),
-            revision: 1
-          }
-        })
-      }
+      const normalized = normalizeSegments(list)
+      if (normalized.error) return sendError(res, 400, 40001, normalized.error)
+      const rows = normalized.rows
 
       const replaceAssetId = url.searchParams.get('replaceAssetId')
       if (replaceAssetId) deleteSegmentsByAsset(meeting.id, replaceAssetId)
@@ -654,38 +909,102 @@ async function handleMeetings(req, res, rest, url, user) {
     if (sub === 'exports') {
       if (method === 'GET') return sendOk(res, listExports(meeting.id))
       if (method === 'POST') {
-        const body = await readBody(req)
+        const body = await readBody(req, MAX_PNG_BYTES + 64 * 1024)
         if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
         const type = String(body.type || 'srt').toLowerCase()
-        if (type === 'png') return sendError(res, 400, 40001, 'PNG 导出尚未实现')
-        if (type !== 'srt' && type !== 'ass') return sendError(res, 400, 40001, '不支持的导出格式')
+        if (type !== 'srt' && type !== 'ass' && type !== 'png') {
+          return sendError(res, 400, 40001, '不支持的导出格式')
+        }
 
+        const range = body.range === 'per' || body.range === 'one' ? body.range : 'all'
+        const segmentId = String(body.segmentId || '')
         const segments = listSegments(meeting.id)
-        const participants = listParticipants()
-        const options = { range: body.range, content: body.content, showWho: body.showWho }
-        const content = type === 'srt'
-          ? buildSrt(segments, participants, options)
-          : buildAss(segments, participants, { ...options, title: meeting.title })
+        /* 说话人名字来自会议成员，id 与片段 pid 同一口径 */
+        const participants = meetingParticipants(meeting, listParticipants())
+        if (range === 'one' && segmentId && !segments.some((item) => item.id === segmentId)) {
+          return sendError(res, 404, 40401, '要导出的片段不存在')
+        }
+
+        /* 逐人轨：一个说话人一个文件；其他范围仍是一个文件 */
+        const groups =
+          range === 'per'
+            ? groupBySpeaker(segments, participants)
+            : [{ pid: '', name: '', segments }]
+        if (!groups.length) return sendError(res, 400, 40001, '没有可导出的片段')
 
         const now = new Date()
-        const fileName = `${titleBase(meeting)}_${monthDay(meeting)}.${type}`
-        const size = formatSize(Buffer.byteLength(content, 'utf8'))
-        const exportId = `exp_${stamp(now)}`
+        const at = `${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`
+        const requestedDays = Number(body.retentionDays)
+        const retentionDays = Number.isFinite(requestedDays)
+          ? Math.min(EXPORT_TTL_MAX_DAYS, Math.max(1, Math.round(requestedDays)))
+          : EXPORT_TTL_DAYS
+        const expiresAt = Date.now() + retentionDays * 24 * 60 * 60 * 1000
+        const options = { range, content: body.content, showWho: body.showWho, segmentId }
+        const usedFileNames = new Set()
 
-        insertExport(
-          meeting.id,
-          {
-            id: exportId,
-            name: fileName,
-            type: type === 'srt' ? 'SRT' : 'ASS',
-            size,
-            at: `${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`,
-            status: 'done'
-          },
-          content
-        )
+        /* PNG：画面由客户端按预览样式渲染好再回传，服务端只校验、落库、转发下载 */
+        if (type === 'png') {
+          const match = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(String(body.image || ''))
+          if (!match) return sendError(res, 400, 40001, 'PNG 内容不是合法的 dataURL')
+          const bytes = Buffer.from(match[1], 'base64')
+          if (!bytes.length) return sendError(res, 400, 40001, 'PNG 内容为空')
+          if (bytes.length > MAX_PNG_BYTES) {
+            return sendError(res, 413, 41302, `PNG 不能超过 ${Math.round(MAX_PNG_BYTES / 1024 / 1024)} MB`)
+          }
+          const fileName = `${titleBase(meeting)}_${monthDay(meeting)}.png`
+          const size = formatSize(bytes.length)
+          const exportId = `exp_${stamp(now)}_0_${randomCode(3)}`
+          insertExport(
+            meeting.id,
+            { id: exportId, name: fileName, type: 'PNG', size, at, status: 'done', expiresAt },
+            match[1]
+          )
+          return sendOk(res, { exportId, fileName, size, content: '', image: `data:image/png;base64,${match[1]}`, expiresAt })
+        }
 
-        return sendOk(res, { exportId, fileName, size, content })
+        const files = groups.map((group, index) => {
+          const content =
+            type === 'srt'
+              ? buildSrt(group.segments, participants, options)
+              : buildAss(group.segments, participants, { ...options, title: meeting.title })
+          const suffix = range === 'per' ? `_${safeFilePart(group.name)}` : ''
+          const base = `${titleBase(meeting)}_${monthDay(meeting)}${suffix}`
+          /* 同名说话人（或未识别说话人）会撞文件名，撞了就加序号 */
+          let fileName = `${base}.${type}`
+          let dedupe = 2
+          while (usedFileNames.has(fileName)) {
+            fileName = `${base}_${dedupe}.${type}`
+            dedupe += 1
+          }
+          usedFileNames.add(fileName)
+          const size = formatSize(Buffer.byteLength(content, 'utf8'))
+          const exportId = `exp_${stamp(now)}_${index}_${randomCode(3)}`
+          insertExport(
+            meeting.id,
+            {
+              id: exportId,
+              name: fileName,
+              type: type === 'srt' ? 'SRT' : 'ASS',
+              size,
+              at,
+              status: 'done',
+              expiresAt
+            },
+            content
+          )
+          return { exportId, fileName, size, content, pid: group.pid, name: group.name }
+        })
+
+        const totalBytes = files.reduce((sum, file) => sum + Buffer.byteLength(file.content, 'utf8'), 0)
+        return sendOk(res, {
+          /* 单文件范围沿用原来的字段，逐人轨时以 files 为准 */
+          exportId: files[0].exportId,
+          fileName: files[0].fileName,
+          size: formatSize(totalBytes),
+          content: files.length === 1 ? files[0].content : '',
+          files,
+          expiresAt
+        })
       }
       return methodNotAllowed(res)
     }
@@ -698,17 +1017,148 @@ async function handleMeetings(req, res, rest, url, user) {
     if (!isMember(meeting, user)) return forbidden(res)
     const asset = findAsset(rest[2])
     if (!asset || asset.meetingId !== meeting.id) return sendError(res, 404, 40401, '录音不存在')
-    return streamAsset(res, asset)
+    return streamAsset(req, res, asset)
   }
 
-  /* /v1/meetings/:id/asr/rerun */
+  /* /v1/meetings/:id/asr/rerun —— 建会后识别任务
+   * 识别在主持人客户端跑，服务端只负责建任务、派音轨、收回执 */
   if (rest.length === 3 && rest[1] === 'asr' && rest[2] === 'rerun') {
     if (method !== 'POST') return methodNotAllowed(res)
     if (!meeting) return sendError(res, 404, 40401, '会议不存在')
-    return sendOk(res, { jobId: `job_${Date.now()}`, queued: meeting.participants || 10 })
+    if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以发起会后识别')
+    if (meeting.status === 'live') return sendError(res, 400, 40001, '会议还在进行中，结束后再发起识别')
+    if (!countAssets(meeting.id)) return sendError(res, 400, 40001, '这场会议没有可识别的录音资产')
+
+    const job = createAsrJob(meeting.id)
+    const updated = applyJobToMeeting(job)
+    publish(meeting.id, 'asr', { ...jobSummary(job), meetingStatus: updated.status })
+    return sendOk(res, {
+      jobId: job.id,
+      queued: job.tracksTotal,
+      job: jobSummary(job),
+      meeting: forUser(updated, user)
+    })
   }
 
   return sendError(res, 404, 40401, '接口不存在')
+}
+
+/* ---------- 静态托管：产品落地页 + 安装包（网页版已下线，不再回退到 SPA 入口） ---------- */
+const STATIC_MIME = {
+  html: 'text/html; charset=utf-8',
+  js: 'text/javascript; charset=utf-8',
+  css: 'text/css; charset=utf-8',
+  json: 'application/json; charset=utf-8',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  svg: 'image/svg+xml',
+  ico: 'image/x-icon',
+  webp: 'image/webp',
+  woff: 'font/woff',
+  woff2: 'font/woff2',
+  map: 'application/json; charset=utf-8',
+  txt: 'text/plain; charset=utf-8'
+}
+
+async function servePublic(req, res, pathname) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false
+  const indexFile = join(PUBLIC_DIR, 'index.html')
+  try {
+    const info = await stat(indexFile)
+    if (!info.isFile()) return false
+  } catch (e) {
+    /* 没有落地页时只提供接口 */
+    return false
+  }
+
+  /* 网页版时代的邀请链接 /j/<code>：跳到落地页并带上会议号，由页面提示用桌面端加入 */
+  const legacy = /^\/j\/([0-9A-Za-z_-]+)\/?$/.exec(pathname)
+  if (legacy) {
+    const code = encodeURIComponent(decodeURIComponent(legacy[1]))
+    res.writeHead(302, {
+      ...SECURITY_HEADERS,
+      Location: `/?join=${code}`
+    })
+    res.end()
+    return true
+  }
+
+  const relative = decodeURIComponent(pathname.replace(/^\/+/, ''))
+  const target = resolve(PUBLIC_DIR, relative)
+  /* 防目录穿越 */
+  if (!target.startsWith(PUBLIC_DIR)) return false
+
+  let filePath = indexFile
+  let fileSize = 0
+  let cache = 'no-cache'
+  if (relative) {
+    try {
+      const info = await stat(target)
+      if (!info.isFile()) return false
+      filePath = target
+      fileSize = info.size
+      cache = /-[0-9a-zA-Z_-]{6,}\.(js|css)$/.test(relative)
+        ? 'public, max-age=31536000, immutable'
+        : 'no-cache'
+    } catch (e) {
+      /* 落地页没有前端路由，未知路径不再回退，交给调用方返回 404 */
+      return false
+    }
+  } else {
+    try {
+      fileSize = (await stat(indexFile)).size
+    } catch (e) {
+      return false
+    }
+  }
+
+  const ext = filePath === indexFile ? 'html' : filePath.split('.').pop().toLowerCase()
+  const headers = {
+    ...SECURITY_HEADERS,
+    'Content-Type': STATIC_MIME[ext] || 'application/octet-stream',
+    'Cache-Control': cache,
+    'Accept-Ranges': 'bytes'
+  }
+
+  /* 安装包是百兆级文件：支持单段 Range，浏览器可断点续传，
+   * IDM / aria2 这类多线程工具也能分段并发（总速率仍受出口带宽约束） */
+  let start = 0
+  let end = fileSize - 1
+  let status = 200
+  const range = req.headers.range
+  if (range && fileSize > 0) {
+    const matched = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim())
+    if (matched) {
+      if (matched[1] !== '') {
+        start = Number(matched[1])
+        end = matched[2] === '' ? fileSize - 1 : Number(matched[2])
+      } else if (matched[2] !== '') {
+        /* bytes=-N 表示最后 N 字节 */
+        start = Math.max(0, fileSize - Number(matched[2]))
+        end = fileSize - 1
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= fileSize) {
+        res.writeHead(416, {
+          ...SECURITY_HEADERS,
+          'Content-Range': `bytes */${fileSize}`
+        })
+        res.end()
+        return true
+      }
+      end = Math.min(end, fileSize - 1)
+      status = 206
+      headers['Content-Range'] = `bytes ${start}-${end}/${fileSize}`
+    }
+  }
+  headers['Content-Length'] = fileSize === 0 ? 0 : end - start + 1
+  res.writeHead(status, headers)
+  if (req.method === 'HEAD' || fileSize === 0) {
+    res.end()
+    return true
+  }
+  createReadStream(filePath, { start, end }).pipe(res)
+  return true
 }
 
 const server = http.createServer(async (req, res) => {
@@ -721,8 +1171,34 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`)
   const parts = url.pathname.split('/').filter(Boolean)
 
+  /* 全局限流：安装包、录音回放、读写接口分别计数，超限直接 429 + Retry-After
+   * 直连部署只认 socket 地址，X-Forwarded-For 可被伪造，不参与判断 */
+  const ip = clientIp(req)
+  const pathname = url.pathname
+  const rate = pathname.startsWith('/update/')
+    ? { key: `rate:update:${ip}`, limit: RATE_UPDATE, windowMs: RATE_UPDATE_WINDOW_MS }
+    : /\/assets\/[^/]+\/file$/.test(pathname)
+      ? { key: `rate:media:${ip}`, limit: RATE_MEDIA, windowMs: RATE_WINDOW_MS }
+      : req.method === 'GET' || req.method === 'HEAD'
+        ? { key: `rate:read:${ip}`, limit: RATE_READ, windowMs: RATE_WINDOW_MS }
+        : { key: `rate:write:${ip}`, limit: RATE_WRITE, windowMs: RATE_WINDOW_MS }
+  const quota = consume(rate.key, rate.limit, rate.windowMs)
+  if (!quota.allowed) {
+    res.writeHead(429, {
+      ...CORS_HEADERS,
+      ...SECURITY_HEADERS,
+      'Content-Type': 'application/json; charset=utf-8',
+      'Retry-After': String(quota.retryAfterSec)
+    })
+    res.end(JSON.stringify({ code: 42901, message: `请求过于频繁，请 ${retryText(quota.retryAfterSec)}后再试` }))
+    return
+  }
+
   try {
-    if (parts[0] !== 'v1') return sendError(res, 404, 40401, '接口不存在')
+    if (parts[0] !== 'v1') {
+      if (await servePublic(req, res, url.pathname)) return
+      return sendError(res, 404, 40401, '接口不存在')
+    }
 
     const resource = parts[1]
     const rest = parts.slice(2)
@@ -738,24 +1214,49 @@ const server = http.createServer(async (req, res) => {
       if (req.method !== 'POST') return methodNotAllowed(res)
 
       const isRegister = rest[0] === 'register'
-      const key = `${isRegister ? 'register' : 'login'}:${clientIp(req)}`
-      const limit = isRegister ? REGISTER_MAX_ATTEMPTS : LOGIN_MAX_FAILS
-      const windowMs = isRegister ? REGISTER_WINDOW_MS : LOGIN_WINDOW_MS
-      const state = blocked(key, limit, windowMs)
-      if (state.blocked) {
-        return sendError(res, 429, 42901, `尝试过于频繁，请 ${retryText(state.retryAfterSec)}后再试`)
-      }
-
       const body = await readBody(req)
       if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+
+      /* 注册按 IP 计，成功也占配额，防止脚本刷号 */
+      if (isRegister) {
+        const key = `register:${ip}`
+        const state = blocked(key, REGISTER_MAX_ATTEMPTS, REGISTER_WINDOW_MS)
+        if (state.blocked) {
+          return sendError(res, 429, 42901, `尝试过于频繁，请 ${retryText(state.retryAfterSec)}后再试`)
+        }
+        try {
+          const result = register(body)
+          hit(key, REGISTER_WINDOW_MS)
+          return sendOk(res, result)
+        } catch (err) {
+          hit(key, REGISTER_WINDOW_MS)
+          return sendError(res, err.status || 400, 40101, err.message)
+        }
+      }
+
+      /* 登录双桶：同一账号 5 次、同一 IP 累计 20 次；
+       * 成功只清账号桶，避免拿一个有效账号把 IP 计数清零后继续撞库 */
+      const username = String((body && body.username) || '').trim().toLowerCase().slice(0, 64)
+      const accountKey = `login:${ip}:${username}`
+      const ipKey = `login-ip:${ip}`
+      const accountState = blocked(accountKey, LOGIN_MAX_FAILS, LOGIN_WINDOW_MS)
+      if (accountState.blocked) {
+        return sendError(res, 429, 42901, `尝试过于频繁，请 ${retryText(accountState.retryAfterSec)}后再试`)
+      }
+      const ipState = blocked(ipKey, LOGIN_IP_MAX_FAILS, LOGIN_WINDOW_MS)
+      if (ipState.blocked) {
+        return sendError(res, 429, 42901, `尝试过于频繁，请 ${retryText(ipState.retryAfterSec)}后再试`)
+      }
+
       try {
-        const result = isRegister ? register(body) : login(body)
-        /* 登录成功清掉失败计数；注册成功也占配额，防止脚本刷号 */
-        if (isRegister) hit(key, windowMs)
-        else reset(key)
+        const result = login(body)
+        reset(accountKey)
         return sendOk(res, result)
       } catch (err) {
-        if (isRegister || err.status === 401) hit(key, windowMs)
+        if (err.status === 401) {
+          hit(accountKey, LOGIN_WINDOW_MS)
+          hit(ipKey, LOGIN_WINDOW_MS)
+        }
         return sendError(res, err.status || 400, 40101, err.message)
       }
     }
@@ -765,6 +1266,22 @@ const server = http.createServer(async (req, res) => {
       const user = userFromToken(req.headers.authorization)
       if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
       return sendOk(res, { user })
+    }
+
+    /* /v1/me/settings —— 账号级保留策略：到期由服务端巡检真实清理，不再是界面上的估算
+     * retentionDays=0 表示永久保留，1~3650 按天算 */
+    if (resource === 'me' && rest.length === 1 && rest[0] === 'settings') {
+      const user = userFromToken(req.headers.authorization)
+      if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
+      if (req.method === 'GET') return sendOk(res, { retentionDays: getUserRetention(user.id) })
+      if (req.method !== 'PATCH') return methodNotAllowed(res)
+      const body = await readBody(req)
+      if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+      const raw = body.retentionDays === 'forever' ? 0 : Number(body.retentionDays)
+      if (!Number.isFinite(raw) || raw < 0 || raw > 3650) {
+        return sendError(res, 400, 40001, '保留天数需在 0~3650 之间（0 表示永久）')
+      }
+      return sendOk(res, { retentionDays: setUserRetention(user.id, raw) })
     }
 
     /* 入会凭证：UserSig 只由服务端签发，SecretKey 不出服务端 */
@@ -788,26 +1305,187 @@ const server = http.createServer(async (req, res) => {
     if (resource === 'meetings') {
       /* 会议是账号数据：所有会议接口都要求登录，按账号隔离 */
       let user = userFromToken(req.headers.authorization)
-      /* EventSource 带不了请求头，只对事件流放行 ?token= */
-      if (!user && rest[1] === 'events') {
+      /* EventSource 与 <audio src> 带不了请求头，只对事件流和录音回放放行 ?token= */
+      if (!user && (rest[1] === 'events' || (rest.length === 4 && rest[1] === 'assets' && rest[3] === 'file'))) {
         user = userFromToken(`Bearer ${url.searchParams.get('token') || ''}`)
       }
       if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
       return await handleMeetings(req, res, rest, url, user)
     }
 
-    /* PATCH /v1/segments/:id */
-    if (resource === 'segments' && rest.length === 1) {
-      if (req.method !== 'PATCH') return methodNotAllowed(res)
+    /* 会后识别 worker：主持人客户端领任务、回执结果，识别本身不在服务端跑 */
+    if (resource === 'asr') {
+      const user = userFromToken(req.headers.authorization)
+      if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
+
+      /* GET /v1/asr/next —— 领一路待识别音轨 */
+      if (rest.length === 1 && rest[0] === 'next') {
+        if (req.method !== 'GET') return methodNotAllowed(res)
+        const claimed = claimAsrTrack(user.id)
+        if (!claimed) return sendOk(res, { job: null, track: null })
+        const asset = findAsset(claimed.assetId)
+        return sendOk(res, {
+          job: jobSummary(getAsrJob(claimed.jobId)),
+          track: {
+            jobId: claimed.jobId,
+            meetingId: claimed.meetingId,
+            assetId: claimed.assetId,
+            pid: asset ? asset.pid : '',
+            part: asset ? asset.part : 1,
+            offsetMs: asset ? asset.offsetMs : 0,
+            durationMs: asset ? asset.durationMs : 0,
+            url: `/v1/meetings/${claimed.meetingId}/assets/${claimed.assetId}/file`
+          }
+        })
+      }
+
+      /* POST /v1/asr/result —— 回执一路音轨的识别结果（text 或 error 二选一） */
+      if (rest.length === 1 && rest[0] === 'result') {
+        if (req.method !== 'POST') return methodNotAllowed(res)
+        const body = await readBody(req)
+        if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+
+        const jobId = String(body.jobId || '')
+        const assetId = String(body.assetId || '')
+        const job = getAsrJob(jobId)
+        if (!job) return sendError(res, 404, 40401, '识别任务不存在')
+        const meeting = getMeeting(job.meetingId)
+        if (!meeting) return sendError(res, 404, 40401, '会议不存在')
+        if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以回执识别结果')
+
+        const track = job.tracks.find((item) => item.assetId === assetId)
+        if (!track) return sendError(res, 404, 40401, '这一路音轨不在任务里')
+        if (track.status === 'done' || track.status === 'failed') {
+          return sendOk(res, { job: jobSummary(job), meeting: forUser(meeting, user), duplicate: true })
+        }
+
+        const failed = Boolean(body.error)
+        let inserted = 0
+        if (!failed) {
+          const list = Array.isArray(body.segments) ? body.segments : []
+          if (list.length > MAX_SEGMENT_BATCH) {
+            return sendError(res, 400, 40001, `一次最多写入 ${MAX_SEGMENT_BATCH} 个片段`)
+          }
+          const normalized = normalizeSegments(list)
+          if (normalized.error) return sendError(res, 400, 40001, normalized.error)
+          /* 同一路音轨重跑时先清旧结果，避免片段重复 */
+          deleteSegmentsByAsset(meeting.id, assetId)
+          inserted = insertSegments(meeting.id, normalized.rows)
+        }
+
+        const finished = finishAsrTrack(jobId, assetId, { error: failed ? String(body.error) : '' })
+        const updated = applyJobToMeeting(finished)
+        publish(meeting.id, 'asr', { ...jobSummary(finished), meetingStatus: updated.status })
+        return sendOk(res, { job: jobSummary(finished), meeting: forUser(updated, user), inserted })
+      }
+
+      return sendError(res, 404, 40401, '接口不存在')
+    }
+
+    /* POST /v1/segments/batch
+     * 批量定稿 / 批量解锁 / 批量改说话人 / 撤销重做都走这里；
+     * 逐条处理，单条失败不拖累整批，客户端按 skipped 提示 */
+    if (resource === 'segments' && rest.length === 1 && rest[0] === 'batch') {
+      if (req.method !== 'POST') return methodNotAllowed(res)
+      const user = userFromToken(req.headers.authorization)
+      if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
       const body = await readBody(req)
       if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
-      const patch = {}
-      if (typeof body.finalText === 'string') patch.final = body.finalText
-      const revision = Number(body.revision)
-      patch.revision = Number.isFinite(revision) ? revision : undefined
-      const segment = updateSegment(rest[0], patch)
-      if (!segment) return sendError(res, 404, 40401, '片段不存在')
-      return sendOk(res, { id: segment.id, revision: segment.revision, final: segment.final })
+      const list = Array.isArray(body.items) ? body.items : []
+      if (!list.length) return sendError(res, 400, 40001, '没有要更新的片段')
+      if (list.length > MAX_SEGMENT_BATCH) {
+        return sendError(res, 400, 40001, `一次最多更新 ${MAX_SEGMENT_BATCH} 个片段`)
+      }
+
+      const editor = { id: user.id, name: user.displayName || user.username }
+      const updated = []
+      const skipped = []
+      for (const source of list) {
+        const item = source || {}
+        const id = String(item.id || '')
+        if (!id) {
+          skipped.push({ id: '', message: '缺少片段 ID' })
+          continue
+        }
+        const built = segmentPatchFrom(item)
+        if (built.error) {
+          skipped.push({ id, message: built.error })
+          continue
+        }
+        if (!Object.keys(built.patch).length) {
+          skipped.push({ id, message: '没有可更新的字段' })
+          continue
+        }
+        const target = findSegment(id)
+        if (!target) {
+          skipped.push({ id, message: '片段不存在' })
+          continue
+        }
+        const targetMeeting = getMeeting(target.meetingId)
+        if (!targetMeeting || !isMember(targetMeeting, user)) {
+          skipped.push({ id, message: '无权修改该片段' })
+          continue
+        }
+        const result = updateSegment(id, built.patch, editor)
+        if (result.error === 'conflict') {
+          skipped.push({ id, code: 40902, message: '这段字幕已被其他人改动，请刷新后再试' })
+          continue
+        }
+        if (result.error === 'locked') {
+          skipped.push({ id, code: 40901, message: '这段字幕已定稿锁定，需先解锁再修改' })
+          continue
+        }
+        if (result.error) {
+          skipped.push({ id, message: '片段不存在' })
+          continue
+        }
+        updated.push(segmentView(result.segment))
+      }
+      return sendOk(res, { updated, skipped })
+    }
+
+    /* GET /v1/segments/:id/revisions —— 最近 20 次修订（新的在前） */
+    if (resource === 'segments' && rest.length === 2 && rest[1] === 'revisions') {
+      if (req.method !== 'GET') return methodNotAllowed(res)
+      const user = userFromToken(req.headers.authorization)
+      if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
+      const target = findSegment(rest[0])
+      if (!target) return sendError(res, 404, 40401, '片段不存在')
+      const targetMeeting = getMeeting(target.meetingId)
+      if (!targetMeeting || !isMember(targetMeeting, user)) return forbidden(res)
+      return sendOk(res, listSegmentRevisions(rest[0], 20))
+    }
+
+    /* PATCH /v1/segments/:id
+     * 定稿（finalText）、时间微调（start/end）、锁定与解锁（locked）、
+     * 纠正说话人（pid）都落到这里；已锁定片段再改正文返回 409，客户端需先解锁 */
+    if (resource === 'segments' && rest.length === 1) {
+      if (req.method !== 'PATCH') return methodNotAllowed(res)
+      const user = userFromToken(req.headers.authorization)
+      if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
+      const body = await readBody(req)
+      if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+
+      const target = findSegment(rest[0])
+      if (!target) return sendError(res, 404, 40401, '片段不存在')
+      const targetMeeting = getMeeting(target.meetingId)
+      if (!targetMeeting || !isMember(targetMeeting, user)) return forbidden(res)
+
+      const built = segmentPatchFrom(body)
+      if (built.error) return sendError(res, 400, 40001, built.error)
+      if (!Object.keys(built.patch).length) return sendError(res, 400, 40001, '没有可更新的字段')
+
+      const editor = { id: user.id, name: user.displayName || user.username }
+      const result = updateSegment(rest[0], built.patch, editor)
+      if (result.error === 'not_found') return sendError(res, 404, 40401, '片段不存在')
+      if (result.error === 'conflict') {
+        return sendError(res, 409, 40902, '这段字幕已被其他人改动，请刷新后再试')
+      }
+      if (result.error === 'locked') {
+        return sendError(res, 409, 40901, '这段字幕已定稿锁定，需先解锁再修改')
+      }
+
+      return sendOk(res, segmentView(result.segment))
     }
 
     /* GET /v1/exports/:id/download */
@@ -815,11 +1493,30 @@ const server = http.createServer(async (req, res) => {
       if (req.method !== 'GET') return methodNotAllowed(res)
       const item = findExport(rest[0])
       if (!item) return sendError(res, 404, 40401, '导出文件不存在')
+      /* 历史导出只保留 7 天 */
+      if (item.expires_at && Date.now() > item.expires_at) {
+        return sendError(res, 410, 41001, '导出文件已过期（默认保留 7 天），请重新导出')
+      }
 
       let content = getExportContent(item.id)
+      if (item.type === 'PNG') {
+        if (typeof content !== 'string' || !content) return sendError(res, 404, 40401, '导出文件不存在')
+        const bytes = Buffer.from(content, 'base64')
+        res.writeHead(200, {
+          ...CORS_HEADERS,
+          'Content-Type': 'image/png',
+          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(item.name)}`,
+          'Content-Length': bytes.length
+        })
+        res.end(bytes)
+        return undefined
+      }
       if (typeof content !== 'string') {
+        const meeting = getMeeting(item.meeting_id)
         const segments = listSegments(item.meeting_id)
-        const participants = listParticipants()
+        const participants = meeting
+          ? meetingParticipants(meeting, listParticipants())
+          : listParticipants()
         if (item.type === 'SRT') content = buildSrt(segments, participants, {})
         else if (item.type === 'ASS') content = buildAss(segments, participants, {})
         else return sendError(res, 404, 40401, '导出文件不存在')
@@ -841,6 +1538,70 @@ const server = http.createServer(async (req, res) => {
     return sendError(res, 500, 50001, '服务器内部错误')
   }
 })
+
+/* 结束与掉线规则：单场最长 4 小时，主持人掉线 60 秒判异常结束（可用环境变量缩短，便于联调） */
+const MAX_MEETING_MS = Number(process.env.MAX_MEETING_MS) || 4 * 60 * 60 * 1000
+const HOST_OFFLINE_MS = Number(process.env.HOST_OFFLINE_MS) || 60 * 1000
+const SWEEP_INTERVAL_MS = Number(process.env.SWEEP_INTERVAL_MS) || 30 * 1000
+
+function sweepLiveMeetings() {
+  const now = Date.now()
+  listLiveMeetings().forEach((meeting) => {
+    const started = meeting.startedMs || 0
+    if (!started) return
+    const seen = meeting.hostSeenMs || started
+    let reason = ''
+    let durationSec = 0
+    if (now - started > MAX_MEETING_MS) {
+      reason = 'max_duration'
+      durationSec = Math.round(MAX_MEETING_MS / 1000)
+    } else if (seen && now - seen > HOST_OFFLINE_MS) {
+      reason = 'host_offline'
+      durationSec = Math.round((now - started) / 1000)
+    }
+    if (!reason) return
+
+    updateMeeting(meeting.id, {
+      status: 'ended_unexpected',
+      durationSec,
+      participants: Math.max(1, meeting.members.length)
+    })
+    setCurrentMeeting('', durationSec)
+    publish(meeting.id, 'meeting', { status: 'ended_unexpected', reason, durationSec })
+  })
+}
+
+const sweepTimer = setInterval(sweepLiveMeetings, SWEEP_INTERVAL_MS)
+sweepTimer.unref()
+
+/* 保留策略巡检：主持人账号设置的保留天数到期后，真实删掉录音与文本，
+ * 只保留会议标题、时间与成员名单（详情页按 expired 展示） */
+const RETENTION_SWEEP_MS = Number(process.env.RETENTION_SWEEP_MS) || 60 * 60 * 1000
+
+function sweepRetention() {
+  const now = Date.now()
+  listRetentionCandidates().forEach((item) => {
+    if (!item.retentionDays || !item.baseMs) return
+    if (now - item.baseMs < item.retentionDays * 24 * 60 * 60 * 1000) return
+    try {
+      const paths = purgeMeetingData(item.id)
+      updateMeeting(item.id, { status: 'expired' })
+      paths.forEach((file) => unlink(file).catch(() => {}))
+      rm(join(UPLOAD_DIR, item.id), { recursive: true, force: true }).catch(() => {})
+      console.log(
+        `[voxnote-server] 保留到期清理 ${item.id}（${item.retentionDays} 天，${paths.length} 个录音文件）`
+      )
+    } catch (err) {
+      console.error('[voxnote-server] 保留清理失败', item.id, err.message)
+    }
+  })
+}
+
+const retentionTimer = setInterval(sweepRetention, RETENTION_SWEEP_MS)
+retentionTimer.unref()
+/* 启动后先跑一次，避免长时间不重启时永远等不到巡检 */
+const retentionBoot = setTimeout(sweepRetention, 10 * 1000)
+retentionBoot.unref()
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`voxnote-server listening on http://localhost:${PORT}`)

@@ -64,6 +64,7 @@ db.exec(`
     seq INTEGER NOT NULL,
     user_id TEXT NOT NULL,
     name TEXT NOT NULL,
+    consent_at INTEGER,
     PRIMARY KEY (meeting_id, user_id)
   );
   CREATE INDEX IF NOT EXISTS idx_members_user ON meeting_members(user_id);
@@ -103,6 +104,7 @@ db.exec(`
     size TEXT,
     at TEXT,
     status TEXT,
+    expires_at INTEGER,
     created_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_exports_meeting ON exports(meeting_id, created_at);
@@ -120,6 +122,7 @@ db.exec(`
     pid TEXT NOT NULL,
     part INTEGER NOT NULL DEFAULT 1,
     offset_ms INTEGER NOT NULL DEFAULT 0,
+    started_at_ms INTEGER NOT NULL DEFAULT 0,
     duration_ms INTEGER NOT NULL DEFAULT 0,
     size_bytes INTEGER NOT NULL DEFAULT 0,
     mime TEXT,
@@ -129,12 +132,77 @@ db.exec(`
     created_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_assets_meeting ON recording_assets(meeting_id, offset_ms);
+
+  /* 会中事件：入会、离会、重连、切设备、静音、录音缺口都记在这里，缺口归因要用 */
+  CREATE TABLE IF NOT EXISTS track_event (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    meeting_id TEXT NOT NULL,
+    pid TEXT NOT NULL DEFAULT '',
+    t REAL NOT NULL DEFAULT 0,
+    type TEXT NOT NULL,
+    body TEXT,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_events_meeting ON track_event(meeting_id, t);
+
+  /* 会后识别任务：服务端只编排，真正的识别在主持人客户端跑。
+   * 一个任务对应一场会议，任务下面按录音资产拆成多条音轨任务 */
+  CREATE TABLE IF NOT EXISTS asr_jobs (
+    id TEXT PRIMARY KEY,
+    meeting_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    tracks_total INTEGER NOT NULL DEFAULT 0,
+    tracks_done INTEGER NOT NULL DEFAULT 0,
+    tracks_failed INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_jobs_meeting ON asr_jobs(meeting_id, created_at);
+
+  CREATE TABLE IF NOT EXISTS asr_tracks (
+    job_id TEXT NOT NULL,
+    asset_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (job_id, asset_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_tracks_status ON asr_tracks(status);
+
+  /* 校对修订历史：每次实际变更留一份前后快照，前端可回看并恢复旧版本 */
+  CREATE TABLE IF NOT EXISTS segment_revisions (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    segment_id TEXT NOT NULL,
+    meeting_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    before TEXT NOT NULL,
+    after TEXT NOT NULL,
+    editor_id TEXT,
+    editor_name TEXT,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_revisions_segment ON segment_revisions(segment_id, seq);
 `)
 
 /* 旧库升级：邀请有效期 24 小时，需要 expires_at 列 */
 const meetingColumns = db.prepare('PRAGMA table_info(meetings)').all().map((col) => col.name)
 if (!meetingColumns.includes('expires_at')) {
   db.exec('ALTER TABLE meetings ADD COLUMN expires_at INTEGER')
+}
+/* 旧库升级：结束与掉线规则需要真实的开始时间戳与主持人心跳 */
+if (!meetingColumns.includes('started_ms')) {
+  db.exec('ALTER TABLE meetings ADD COLUMN started_ms INTEGER')
+}
+if (!meetingColumns.includes('host_seen_ms')) {
+  db.exec('ALTER TABLE meetings ADD COLUMN host_seen_ms INTEGER')
+}
+
+/* 旧库升级：录音告知时间落在成员关系上 */
+const memberColumns = db.prepare('PRAGMA table_info(meeting_members)').all().map((col) => col.name)
+if (!memberColumns.includes('consent_at')) {
+  db.exec('ALTER TABLE meeting_members ADD COLUMN consent_at INTEGER')
 }
 
 /* 旧库升级：录音改成边录边传后需要分片计数与最大分片号 */
@@ -144,6 +212,22 @@ if (!assetColumns.includes('chunks')) {
 }
 if (!assetColumns.includes('last_seq')) {
   db.exec('ALTER TABLE recording_assets ADD COLUMN last_seq INTEGER NOT NULL DEFAULT -1')
+}
+/* 旧库升级：音轨记下落盘时的墙钟起点，用于和 OBS 录制画面对齐 */
+if (!assetColumns.includes('started_at_ms')) {
+  db.exec('ALTER TABLE recording_assets ADD COLUMN started_at_ms INTEGER NOT NULL DEFAULT 0')
+}
+
+/* 旧库升级：导出文件保留 7 天，需要过期时间 */
+const exportColumns = db.prepare('PRAGMA table_info(exports)').all().map((col) => col.name)
+if (!exportColumns.includes('expires_at')) {
+  db.exec('ALTER TABLE exports ADD COLUMN expires_at INTEGER')
+}
+
+/* 旧库升级：保留策略按账号存，巡检到期后自动清理录音与文本 */
+const userColumns = db.prepare('PRAGMA table_info(users)').all().map((col) => col.name)
+if (!userColumns.includes('retention_days')) {
+  db.exec('ALTER TABLE users ADD COLUMN retention_days INTEGER NOT NULL DEFAULT 90')
 }
 
 /* ---------- meta ---------- */
@@ -187,6 +271,17 @@ export function insertUser(user) {
   ).run(user.id, user.username, user.displayName, user.salt, user.passwordHash, user.createdAt)
 }
 
+/* 保留策略：0 表示永久保留，其余按天算；默认 90 天 */
+export function getUserRetention(userId) {
+  const row = db.prepare('SELECT retention_days FROM users WHERE id = ?').get(String(userId || ''))
+  return row ? Number(row.retention_days) || 0 : 90
+}
+
+export function setUserRetention(userId, days) {
+  db.prepare('UPDATE users SET retention_days = ? WHERE id = ?').run(Math.max(0, Math.round(days)), String(userId))
+  return getUserRetention(userId)
+}
+
 /* JWT 签名密钥：首次生成后固定，重启不会把所有人登出 */
 export function getAuthSecret() {
   let secret = getMeta('auth_secret')
@@ -227,7 +322,9 @@ function hydrateMeeting(row) {
     expiresAt: row.expires_at || 0,
     progress: row.progress === null ? undefined : row.progress,
     doneTracks: row.done_tracks === null ? undefined : row.done_tracks,
-    totalTracks: row.total_tracks === null ? undefined : row.total_tracks
+    totalTracks: row.total_tracks === null ? undefined : row.total_tracks,
+    startedMs: row.started_ms || 0,
+    hostSeenMs: row.host_seen_ms || 0
   }
 }
 
@@ -271,6 +368,9 @@ export function deleteMeeting(id) {
     db.prepare('DELETE FROM export_files WHERE export_id IN (SELECT id FROM exports WHERE meeting_id = ?)').run(target)
     db.prepare('DELETE FROM exports WHERE meeting_id = ?').run(target)
     db.prepare('DELETE FROM recording_assets WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM track_event WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM asr_tracks WHERE job_id IN (SELECT id FROM asr_jobs WHERE meeting_id = ?)').run(target)
+    db.prepare('DELETE FROM asr_jobs WHERE meeting_id = ?').run(target)
     db.prepare('DELETE FROM meeting_members WHERE meeting_id = ?').run(target)
     const result = db.prepare('DELETE FROM meetings WHERE id = ?').run(target)
     db.exec('COMMIT')
@@ -279,6 +379,49 @@ export function deleteMeeting(id) {
     db.exec('ROLLBACK')
     throw err
   }
+}
+
+/* 保留策略到期：只清录音与文本，会议标题、时间、成员名单保留下来 */
+export function purgeMeetingData(meetingId) {
+  const target = String(meetingId || '')
+  const paths = listAssetPaths(target)
+  db.exec('BEGIN')
+  try {
+    db.prepare('DELETE FROM subtitles WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM segments WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM segment_revisions WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM export_files WHERE export_id IN (SELECT id FROM exports WHERE meeting_id = ?)').run(target)
+    db.prepare('DELETE FROM exports WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM recording_assets WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM track_event WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM asr_tracks WHERE job_id IN (SELECT id FROM asr_jobs WHERE meeting_id = ?)').run(target)
+    db.prepare('DELETE FROM asr_jobs WHERE meeting_id = ?').run(target)
+    db.prepare('UPDATE meetings SET segments_count = 0, progress = 0, done_tracks = 0, total_tracks = 0 WHERE id = ?').run(target)
+    db.exec('COMMIT')
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+  return paths
+}
+
+/* 保留巡检对象：已结束但还没清理的会议，带上主持人的保留天数（0=永久） */
+export function listRetentionCandidates() {
+  return db
+    .prepare(`
+      SELECT m.id, m.owner_id AS ownerId, m.started_ms AS startedMs, m.created_at AS createdAt,
+             u.retention_days AS retentionDays
+      FROM meetings m
+      LEFT JOIN users u ON u.id = m.owner_id
+      WHERE m.status NOT IN ('live', 'scheduled', 'expired')
+    `)
+    .all()
+    .map((row) => ({
+      id: row.id,
+      ownerId: row.ownerId || '',
+      baseMs: Number(row.startedMs) || Date.parse(row.createdAt) || 0,
+      retentionDays: row.retentionDays === null || row.retentionDays === undefined ? 90 : Number(row.retentionDays) || 0
+    }))
 }
 
 export function insertMeeting(meeting) {
@@ -352,7 +495,9 @@ const MEETING_COLUMNS = {
   locked: 'locked',
   progress: 'progress',
   doneTracks: 'done_tracks',
-  totalTracks: 'total_tracks'
+  totalTracks: 'total_tracks',
+  startedMs: 'started_ms',
+  hostSeenMs: 'host_seen_ms'
 }
 
 function columnValue(key, value) {
@@ -382,6 +527,29 @@ export function addMeetingMember(meetingId, userId, name) {
     name
   )
   return getMeeting(meetingId)
+}
+
+/* 录音告知：成员在会前确认后才落库，时间戳用于事后追溯 */
+export function setMemberConsent(meetingId, userId, consentAt = Date.now()) {
+  const result = db
+    .prepare('UPDATE meeting_members SET consent_at = ? WHERE meeting_id = ? AND user_id = ?')
+    .run(consentAt, String(meetingId), String(userId))
+  return result.changes > 0
+}
+
+export function getMemberConsent(meetingId, userId) {
+  const row = db
+    .prepare('SELECT consent_at FROM meeting_members WHERE meeting_id = ? AND user_id = ?')
+    .get(String(meetingId), String(userId))
+  return row ? row.consent_at || 0 : 0
+}
+
+/* 结束与掉线规则的巡检对象：所有进行中的会议 */
+export function listLiveMeetings() {
+  return db
+    .prepare("SELECT * FROM meetings WHERE status = 'live' ORDER BY seq")
+    .all()
+    .map(hydrateMeeting)
 }
 
 export function findLiveMeetingForUser(userId) {
@@ -436,6 +604,7 @@ export function insertAsset(meetingId, item) {
     pid: String(item.pid || ''),
     part: Number(item.part) || 1,
     offsetMs: Math.max(0, Math.round(Number(item.offsetMs) || 0)),
+    startedAtMs: Math.max(0, Math.round(Number(item.startedAtMs) || 0)),
     durationMs: Math.max(0, Math.round(Number(item.durationMs) || 0)),
     sizeBytes: Math.max(0, Math.round(Number(item.sizeBytes) || 0)),
     mime: String(item.mime || 'audio/webm'),
@@ -445,14 +614,15 @@ export function insertAsset(meetingId, item) {
     createdAt: Date.now()
   }
   db.prepare(
-    `INSERT INTO recording_assets (id, meeting_id, pid, part, offset_ms, duration_ms, size_bytes, mime, file_path, chunks, last_seq, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO recording_assets (id, meeting_id, pid, part, offset_ms, started_at_ms, duration_ms, size_bytes, mime, file_path, chunks, last_seq, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     row.id,
     meetingId,
     row.pid,
     row.part,
     row.offsetMs,
+    row.startedAtMs,
     row.durationMs,
     row.sizeBytes,
     row.mime,
@@ -480,12 +650,27 @@ export function appendAssetChunk(id, { sizeBytes, durationMs, seq }) {
   return findAsset(id)
 }
 
+/* 静音分片不上传音频，只推进分片号与时长，保证时间轴连续（首片仍然落盘，保住 webm 头） */
+export function advanceAssetChunk(id, { durationMs, seq }) {
+  db.prepare(
+    `UPDATE recording_assets
+     SET last_seq = ?, duration_ms = MAX(duration_ms, ?)
+     WHERE id = ?`
+  ).run(
+    Math.max(0, Math.round(Number(seq) || 0)),
+    Math.max(0, Math.round(Number(durationMs) || 0)),
+    String(id)
+  )
+  return findAsset(id)
+}
+
 /* 按 会议 + 说话人 + 分段号 找回同一路音轨，客户端重传分片时不会多建文件 */
 export function findAssetByPart(meetingId, pid, part) {
   return (
     db
       .prepare(
-        `SELECT id, meeting_id AS meetingId, pid, part, offset_ms AS offsetMs, duration_ms AS durationMs,
+        `SELECT id, meeting_id AS meetingId, pid, part, offset_ms AS offsetMs, started_at_ms AS startedAtMs,
+                duration_ms AS durationMs,
                 size_bytes AS sizeBytes, mime, file_path AS filePath, chunks, last_seq AS lastSeq
          FROM recording_assets WHERE meeting_id = ? AND pid = ? AND part = ? LIMIT 1`
       )
@@ -496,7 +681,8 @@ export function findAssetByPart(meetingId, pid, part) {
 export function listAssets(meetingId) {
   return db
     .prepare(
-      `SELECT id, pid, part, offset_ms AS offsetMs, duration_ms AS durationMs, size_bytes AS sizeBytes,
+      `SELECT id, pid, part, offset_ms AS offsetMs, started_at_ms AS startedAtMs,
+              duration_ms AS durationMs, size_bytes AS sizeBytes,
               mime, chunks, created_at AS createdAt
        FROM recording_assets WHERE meeting_id = ? ORDER BY offset_ms, part, created_at`
     )
@@ -507,8 +693,8 @@ export function findAsset(id) {
   return (
     db
       .prepare(
-        `SELECT id, meeting_id AS meetingId, pid, part, offset_ms AS offsetMs, duration_ms AS durationMs,
-                size_bytes AS sizeBytes, mime, file_path AS filePath
+        `SELECT id, meeting_id AS meetingId, pid, part, offset_ms AS offsetMs, started_at_ms AS startedAtMs,
+                duration_ms AS durationMs, size_bytes AS sizeBytes, mime, file_path AS filePath
          FROM recording_assets WHERE id = ?`
       )
       .get(String(id || '')) || null
@@ -521,6 +707,190 @@ export function listAssetPaths(meetingId) {
     .all(meetingId)
     .map((row) => row.filePath)
 }
+
+export function countAssets(meetingId) {
+  return db.prepare('SELECT COUNT(*) AS n FROM recording_assets WHERE meeting_id = ?').get(meetingId).n
+}
+
+/* ---------- 会中事件 ---------- */
+
+export function insertTrackEvent(meetingId, event) {
+  db.prepare(
+    'INSERT INTO track_event (meeting_id, pid, t, type, body, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(
+    String(meetingId),
+    String(event.pid || ''),
+    Math.max(0, Number(event.t) || 0),
+    String(event.type || 'event'),
+    event.body ? JSON.stringify(event.body) : null,
+    Date.now()
+  )
+}
+
+export function listTrackEvents(meetingId) {
+  return db
+    .prepare('SELECT seq, pid, t, type, body FROM track_event WHERE meeting_id = ? ORDER BY t, seq')
+    .all(meetingId)
+    .map((row) => {
+      let body = {}
+      if (row.body) {
+        try {
+          body = JSON.parse(row.body)
+        } catch (e) {
+          body = {}
+        }
+      }
+      return { id: `e${row.seq}`, pid: row.pid, t: row.t, type: row.type, body }
+    })
+}
+
+/* ---------- 会后识别任务 ---------- */
+
+function rowToJob(row) {
+  if (!row) return null
+  return {
+    id: row.id,
+    meetingId: row.meeting_id,
+    status: row.status,
+    tracksTotal: row.tracks_total,
+    tracksDone: row.tracks_done,
+    tracksFailed: row.tracks_failed,
+    error: row.error || '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    tracks: db
+      .prepare('SELECT asset_id AS assetId, status, attempts, error FROM asr_tracks WHERE job_id = ? ORDER BY rowid')
+      .all(row.id)
+  }
+}
+
+export function getAsrJob(id) {
+  return rowToJob(db.prepare('SELECT * FROM asr_jobs WHERE id = ?').get(String(id || '')))
+}
+
+/* 最近一次任务：详情页据此判断哪些音轨已经识别完 */
+export function getLatestAsrJob(meetingId) {
+  return rowToJob(
+    db.prepare('SELECT * FROM asr_jobs WHERE meeting_id = ? ORDER BY created_at DESC LIMIT 1').get(String(meetingId))
+  )
+}
+
+/* 建任务：把当前会议的录音资产全部派成待认领的音轨任务；
+ * 上一轮还没跑完的任务作废，避免两次重跑的结果互相覆盖 */
+export function createAsrJob(meetingId) {
+  const assets = db
+    .prepare('SELECT id FROM recording_assets WHERE meeting_id = ? ORDER BY offset_ms, part')
+    .all(meetingId)
+  const now = Date.now()
+  const jobId = `job_${now}_${db.prepare('SELECT COUNT(*) AS n FROM asr_jobs').get().n + 1}`
+  db.exec('BEGIN')
+  try {
+    db.prepare(
+      `UPDATE asr_tracks SET status = 'canceled', updated_at = ?
+       WHERE status IN ('pending', 'running')
+         AND job_id IN (SELECT id FROM asr_jobs WHERE meeting_id = ? AND status IN ('queued', 'running'))`
+    ).run(now, meetingId)
+    db.prepare("UPDATE asr_jobs SET status = 'canceled', updated_at = ? WHERE meeting_id = ? AND status IN ('queued', 'running')").run(
+      now,
+      meetingId
+    )
+    db.prepare(
+      `INSERT INTO asr_jobs (id, meeting_id, status, tracks_total, tracks_done, tracks_failed, created_at, updated_at)
+       VALUES (?, ?, 'queued', ?, 0, 0, ?, ?)`
+    ).run(jobId, meetingId, assets.length, now, now)
+    const insertTrack = db.prepare(
+      "INSERT INTO asr_tracks (job_id, asset_id, status, attempts, updated_at) VALUES (?, ?, 'pending', 0, ?)"
+    )
+    assets.forEach((asset) => insertTrack.run(jobId, asset.id, now))
+    db.exec('COMMIT')
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+  return getAsrJob(jobId)
+}
+
+/* 领任务：只从当前账号主持的会议里取一条待处理音轨，认领即置 running */
+export function claimAsrTrack(userId) {
+  const now = Date.now()
+  /* worker 崩溃或断网时音轨会停在 running，超过 10 分钟重新放回待处理 */
+  db.prepare("UPDATE asr_tracks SET status = 'pending', updated_at = ? WHERE status = 'running' AND updated_at < ?").run(
+    now,
+    now - 10 * 60 * 1000
+  )
+  const row = db
+    .prepare(`
+      SELECT t.job_id AS jobId, t.asset_id AS assetId, j.meeting_id AS meetingId
+      FROM asr_tracks t
+      JOIN asr_jobs j ON j.id = t.job_id
+      JOIN meetings m ON m.id = j.meeting_id
+      WHERE t.status = 'pending' AND j.status IN ('queued', 'running')
+        AND (m.owner_id IS NULL OR m.owner_id = ?)
+      ORDER BY j.created_at, t.rowid
+      LIMIT 1
+    `)
+    .get(String(userId || ''))
+  if (!row) return null
+
+  db.exec('BEGIN')
+  try {
+    db.prepare("UPDATE asr_tracks SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE job_id = ? AND asset_id = ?").run(
+      now,
+      row.jobId,
+      row.assetId
+    )
+    db.prepare("UPDATE asr_jobs SET status = 'running', updated_at = ? WHERE id = ?").run(now, row.jobId)
+    db.exec('COMMIT')
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+  return row
+}
+
+/* 音轨回执：done 或 failed；全部音轨都有结果时把任务收尾 */
+export function finishAsrTrack(jobId, assetId, { error } = {}) {
+  const job = getAsrJob(jobId)
+  if (!job) return null
+  const track = job.tracks.find((item) => item.assetId === assetId)
+  if (!track) return null
+
+  const failed = Boolean(error)
+  const now = Date.now()
+  db.exec('BEGIN')
+  try {
+    db.prepare('UPDATE asr_tracks SET status = ?, error = ?, updated_at = ? WHERE job_id = ? AND asset_id = ?').run(
+      failed ? 'failed' : 'done',
+      failed ? String(error || '识别失败').slice(0, 200) : null,
+      now,
+      String(jobId),
+      String(assetId)
+    )
+    const counts = db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done,
+           SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+           SUM(CASE WHEN status IN ('pending', 'running') THEN 1 ELSE 0 END) AS open
+         FROM asr_tracks WHERE job_id = ?`
+      )
+      .get(String(jobId))
+    const done = Number(counts.done) || 0
+    const failures = Number(counts.failed) || 0
+    const open = Number(counts.open) || 0
+    let status = 'running'
+    if (open === 0) status = failures === 0 ? 'done' : done > 0 ? 'partial' : 'failed'
+    db.prepare(
+      'UPDATE asr_jobs SET status = ?, tracks_done = ?, tracks_failed = ?, updated_at = ? WHERE id = ?'
+    ).run(status, done, failures, now, String(jobId))
+    db.exec('COMMIT')
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+  return getAsrJob(jobId)
+}
+
 
 export function listSegments(meetingId) {
   return db
@@ -567,19 +937,107 @@ export function deleteSegmentsByAsset(meetingId, assetId) {
     })
     .map((row) => row.id)
   ids.forEach((id) => db.prepare('DELETE FROM segments WHERE id = ?').run(id))
+  db.prepare('UPDATE meetings SET segments_count = (SELECT COUNT(*) FROM segments WHERE meeting_id = ?) WHERE id = ?').run(
+    meetingId,
+    meetingId
+  )
   return ids.length
 }
 
-export function updateSegment(id, patch) {
+/* 片段更新：定稿、时间微调、解锁、纠正说话人
+ * 每次实际变更都追加一条修订记录（前后快照），供校对页回看与恢复
+ * 返回 { segment } 或 { error, segment }，由调用方翻译成 HTTP 状态码 */
+export function updateSegment(id, patch, editor = null) {
+  const row = db.prepare('SELECT id, meeting_id, body FROM segments WHERE id = ?').get(String(id || ''))
+  if (!row) return { error: 'not_found' }
+  const current = JSON.parse(row.body)
+  const currentRevision = Number(current.revision) || 0
+  const next = { ...patch }
+
+  /* 乐观并发：客户端基于旧版本提交时直接判冲突，避免两处编辑互相覆盖 */
+  if (Number.isFinite(next.revision) && next.revision !== currentRevision) {
+    return { error: 'conflict', segment: { ...current, id: row.id } }
+  }
+
+  /* 定稿即锁定：锁定后正文、时间和说话人都不能再改，
+   * 但允许在同一次请求里带 locked=false 完成「解锁并改写」 */
+  const keys = ['final', 'start', 'end', 'locked', 'pid']
+  const changed = keys.filter((key) => next[key] !== undefined && next[key] !== current[key])
+  if (!changed.length) {
+    return { segment: { ...current, id: row.id, meetingId: row.meeting_id } }
+  }
+  const unlock = next.locked === false
+  const editing = changed.some((key) => key !== 'locked')
+  if (current.locked && editing && !unlock) {
+    return { error: 'locked', segment: { ...current, id: row.id } }
+  }
+
+  delete next.revision
+  const body = { ...current, ...next, revision: currentRevision + 1 }
+  db.prepare('UPDATE segments SET body = ? WHERE id = ?').run(JSON.stringify(body), row.id)
+
+  const before = {}
+  const after = {}
+  changed.forEach((key) => {
+    before[key] = current[key] === undefined ? null : current[key]
+    after[key] = body[key] === undefined ? null : body[key]
+  })
+  db.prepare(
+    `INSERT INTO segment_revisions
+     (segment_id, meeting_id, revision, before, after, editor_id, editor_name, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    row.id,
+    row.meeting_id,
+    body.revision,
+    JSON.stringify(before),
+    JSON.stringify(after),
+    editor && editor.id ? String(editor.id) : '',
+    editor && editor.name ? String(editor.name).slice(0, 64) : '',
+    Date.now()
+  )
+
+  return { segment: { ...body, id: row.id, meetingId: row.meeting_id } }
+}
+
+/* 按 ID 查片段：批量更新与修订查询要先用它确认归属会议 */
+export function findSegment(id) {
   const row = db.prepare('SELECT id, meeting_id, body FROM segments WHERE id = ?').get(String(id || ''))
   if (!row) return null
-  const current = JSON.parse(row.body)
-  const next = { ...patch }
-  /* 没带版本号时自增，和原来的行为一致 */
-  if (next.revision === undefined) next.revision = (Number(current.revision) || 0) + 1
-  const body = { ...current, ...next }
-  db.prepare('UPDATE segments SET body = ? WHERE id = ?').run(JSON.stringify(body), row.id)
-  return { ...body, id: row.id, meetingId: row.meeting_id }
+  return { ...JSON.parse(row.body), id: row.id, meetingId: row.meeting_id }
+}
+
+/* 最近 N 次修订，新的在前 */
+export function listSegmentRevisions(segmentId, limit = 20) {
+  const max = Number.isFinite(Number(limit)) ? Math.max(1, Math.min(100, Number(limit))) : 20
+  return db
+    .prepare(
+      'SELECT seq, revision, before, after, editor_id, editor_name, created_at FROM segment_revisions WHERE segment_id = ? ORDER BY seq DESC LIMIT ?'
+    )
+    .all(String(segmentId || ''), max)
+    .map((row) => {
+      let before = {}
+      let after = {}
+      try {
+        before = JSON.parse(row.before)
+      } catch (e) {
+        before = {}
+      }
+      try {
+        after = JSON.parse(row.after)
+      } catch (e) {
+        after = {}
+      }
+      return {
+        seq: row.seq,
+        revision: row.revision,
+        before,
+        after,
+        editorId: row.editor_id || '',
+        editorName: row.editor_name || '',
+        createdAt: row.created_at
+      }
+    })
 }
 
 export function getCurrentMeeting() {
@@ -600,21 +1058,47 @@ export function setCurrentMeeting(id, durationSec) {
 /* ---------- 导出 ---------- */
 
 export function listExports(meetingId) {
+  const now = Date.now()
   return db
-    .prepare('SELECT id, name, type, size, at, status FROM exports WHERE meeting_id = ? ORDER BY created_at DESC')
+    .prepare(
+      'SELECT id, name, type, size, at, status, expires_at FROM exports WHERE meeting_id = ? ORDER BY created_at DESC'
+    )
     .all(meetingId)
+    .map((row) => ({
+      id: row.id,
+      name: row.name,
+      type: row.type,
+      size: row.size,
+      at: row.at,
+      status: row.status,
+      expiresAt: row.expires_at || null,
+      /* 历史导出只保留 7 天，过期后由服务端拒绝下载 */
+      expired: Boolean(row.expires_at && now > row.expires_at)
+    }))
 }
 
 export function findExport(id) {
-  return db.prepare('SELECT id, meeting_id, name, type, size, at, status FROM exports WHERE id = ?').get(String(id || ''))
+  return db
+    .prepare('SELECT id, meeting_id, name, type, size, at, status, expires_at FROM exports WHERE id = ?')
+    .get(String(id || ''))
 }
 
 export function insertExport(meetingId, entry, content) {
   db.exec('BEGIN')
   try {
     db.prepare(
-      'INSERT INTO exports (id, meeting_id, name, type, size, at, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(entry.id, meetingId, entry.name, entry.type, entry.size || '', entry.at || '', entry.status || 'done', Date.now())
+      'INSERT INTO exports (id, meeting_id, name, type, size, at, status, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      entry.id,
+      meetingId,
+      entry.name,
+      entry.type,
+      entry.size || '',
+      entry.at || '',
+      entry.status || 'done',
+      Number.isFinite(entry.expiresAt) ? entry.expiresAt : null,
+      Date.now()
+    )
     db.prepare('INSERT INTO export_files (export_id, content) VALUES (?, ?)').run(entry.id, content)
     db.exec('COMMIT')
   } catch (err) {
