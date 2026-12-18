@@ -5,6 +5,7 @@ import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
 import { activeMeeting } from '../data/session'
+import { loadSettings } from '../data/settings'
 
 const route = useRoute()
 const router = useRouter()
@@ -26,6 +27,9 @@ const position = ref('bottom')
 const showWho = ref(true)
 const shadow = ref(true)
 const exporting = ref(false)
+
+/* 导出保留天数跟着设置页走（7 / 30 天），服务端按这个值算过期时间 */
+const retentionDays = Number(loadSettings().exportRetention) || 7
 
 const formatCards = [
   { value: 'srt', title: 'SRT 字幕', desc: '通用兼容，保留文本与时间', icon: 'file-text' },
@@ -62,6 +66,16 @@ const previewTitle = computed(() => `导出预览 · ${formatName[format.value]}
 const sizeTooltip = (value) => `${value} px`
 const finalized = computed(() => segments.value.filter((seg) => seg.final).length)
 
+/* 从时间轴进来时带着选中的片段，「仅当前段」导出的就是这一段 */
+const segmentId = computed(() => String(route.query.segment || ''))
+
+/* 预览只展示本次导出会包含的片段，避免预览与文件内容不一致 */
+const rangeSegments = computed(() => {
+  if (range.value !== 'one') return segments.value
+  const target = segments.value.find((seg) => seg.id === segmentId.value)
+  return target ? [target] : segments.value.slice(0, 1)
+})
+
 function textOf(seg) {
   return seg.final || seg.post
 }
@@ -89,9 +103,9 @@ function assTime(seconds) {
 
 const codeText = computed(() => {
   if (format.value === 'png') return ''
-  const preview = segments.value.slice(0, 4)
-  const suffix = segments.value.length > preview.length
-    ? `\n\n… 共 ${segments.value.length} 段（此处仅预览前 ${preview.length} 段）`
+  const preview = rangeSegments.value.slice(0, 4)
+  const suffix = rangeSegments.value.length > preview.length
+    ? `\n\n… 共 ${rangeSegments.value.length} 段（此处仅预览前 ${preview.length} 段）`
     : ''
 
   if (format.value === 'srt') {
@@ -135,18 +149,23 @@ const stageAlign = computed(() => {
 
 const whoColor = computed(() => (color.value === '#0A84FF' ? '#FFFFFF' : '#0A84FF'))
 
-const sampleSeg = computed(() => segments.value[0] || null)
+const sampleSeg = computed(() => rangeSegments.value[0] || null)
 
 const summary = computed(() => {
   const rangeLabel = rangeChips.find((item) => item.value === range.value).label
   const count =
     range.value === 'one'
-      ? 1
+      ? rangeSegments.value.length
       : range.value === 'per'
         ? participants.value.length
         : segments.value.length
-  const sizeText = format.value === 'png' ? 'PNG 尚未实现' : '按服务端生成结果为准'
-  return `${rangeLabel} · ${count} 段 · ${sizeText}`
+  const sizeText =
+    format.value === 'png'
+      ? `1920 × 1080 画面 · 保留 ${retentionDays} 天`
+      : range.value === 'per'
+        ? `每人一个文件，保留 ${retentionDays} 天`
+        : `按服务端生成结果为准，保留 ${retentionDays} 天`
+  return `${rangeLabel} · ${count} ${range.value === 'per' ? '个文件' : '段'} · ${sizeText}`
 })
 
 function stampNow() {
@@ -166,26 +185,135 @@ function saveContent(text, fileName) {
   URL.revokeObjectURL(url)
 }
 
+function saveDataUrl(dataUrl, fileName) {
+  const anchor = document.createElement('a')
+  anchor.href = dataUrl
+  anchor.download = fileName
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+}
+
+/* 按字符宽度断行：中英混排都按测量宽度来，避免长句溢出画面 */
+function wrapText(ctx, text, maxWidth) {
+  const lines = []
+  let line = ''
+  for (const char of String(text || '')) {
+    const next = line + char
+    if (line && ctx.measureText(next).width > maxWidth) {
+      lines.push(line)
+      line = char
+    } else {
+      line = next
+    }
+  }
+  if (line) lines.push(line)
+  return lines.length ? lines : ['']
+}
+
+/* PNG 导出与样式预览用同一套参数：字号、颜色、位置、说话人、阴影
+ * 画布按 1920 × 1080，字号相对预览放大 1.5 倍，缩放后观感一致 */
+function renderPngDataUrl() {
+  const canvas = document.createElement('canvas')
+  canvas.width = 1920
+  canvas.height = 1080
+  const ctx = canvas.getContext('2d')
+  const fontSize = Math.round(size.value * 1.5)
+  ctx.font = `600 ${fontSize}px "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif`
+  ctx.textBaseline = 'alphabetic'
+  ctx.textAlign = 'left'
+
+  const seg = sampleSeg.value
+  const who = showWho.value ? `${seg ? pName(seg.pid) : '发言者'}：` : ''
+  const text = seg ? textOf(seg) : '暂无字幕内容'
+  const padX = 120
+  const lines = wrapText(ctx, `${who}${text}`, canvas.width - padX * 2)
+  const lineHeight = Math.round(fontSize * 1.38)
+  const totalHeight = lines.length * lineHeight
+
+  let startY = canvas.height - 120 - totalHeight + lineHeight
+  if (position.value === 'top') startY = 120 + lineHeight
+  if (position.value === 'center') startY = (canvas.height - totalHeight) / 2 + lineHeight
+
+  lines.forEach((line, index) => {
+    const y = startY + index * lineHeight
+    ctx.shadowColor = shadow.value ? 'rgba(0, 0, 0, 0.75)' : 'transparent'
+    ctx.shadowBlur = shadow.value ? 18 : 0
+    ctx.shadowOffsetY = shadow.value ? 4 : 0
+    let x = padX
+    /* 第一行行首的说话人用另一种颜色，正文沿用导出颜色 */
+    if (index === 0 && who && line.startsWith(who)) {
+      ctx.fillStyle = whoColor.value
+      ctx.fillText(who, x, y)
+      x += ctx.measureText(who).width
+      ctx.fillStyle = color.value
+      ctx.fillText(line.slice(who.length), x, y)
+      return
+    }
+    ctx.fillStyle = color.value
+    ctx.fillText(line, x, y)
+  })
+
+  return canvas.toDataURL('image/png')
+}
+
 async function doExport() {
   if (exporting.value || !meetingId.value) return
   exporting.value = true
   try {
+    /* PNG：浏览器 Canvas 渲染好后回传 dataURL，服务端校验、落库并支持从历史下载 */
+    if (format.value === 'png') {
+      const image = renderPngDataUrl()
+      const data = await API.createExport(meetingId.value, {
+        type: 'png',
+        image,
+        retentionDays,
+        segmentId: segmentId.value
+      })
+      saveDataUrl(data.image || image, data.fileName)
+      history.value.unshift({
+        id: data.exportId,
+        name: data.fileName,
+        type: 'PNG',
+        size: data.size,
+        at: stampNow(),
+        expiresAt: data.expiresAt || null,
+        expired: false
+      })
+      showToast({ message: 'PNG 已生成并开始下载', tone: 'success' })
+      return
+    }
+
     const data = await API.createExport(meetingId.value, {
       type: format.value,
       range: range.value,
       content: content.value,
-      showWho: showWho.value
+      showWho: showWho.value,
+      segmentId: range.value === 'one' ? segmentId.value : '',
+      retentionDays
     })
-    history.value.unshift({
-      id: data.exportId,
-      name: data.fileName,
-      type: formatName[format.value],
-      size: data.size,
-      at: stampNow(),
-      status: 'done'
+    /* 逐人轨服务端会返回多个文件，逐个落盘并各记一条历史 */
+    const files = Array.isArray(data.files) && data.files.length ? data.files : [data]
+    files.forEach((file, index) => {
+      if (!file.content) return
+      setTimeout(() => saveContent(file.content, file.fileName), index * 300)
+      history.value.unshift({
+        id: file.exportId,
+        name: file.fileName,
+        type: formatName[format.value],
+        size: file.size,
+        at: stampNow(),
+        expiresAt: data.expiresAt || null,
+        expired: false
+      })
     })
-    saveContent(data.content, data.fileName)
-    showToast({ message: `${formatName[format.value]} 已生成并开始下载`, tone: 'success' })
+    showToast({
+      message:
+        files.length > 1
+          ? `已按人拆成 ${files.length} 个文件并开始下载`
+          : `${formatName[format.value]} 已生成并开始下载`,
+      tone: 'success'
+    })
   } catch (e) {
     showToast({ message: e.message, tone: 'error' })
   } finally {
@@ -193,7 +321,20 @@ async function doExport() {
   }
 }
 
+/* 历史导出的过期时间显示成 MM-DD，过期的直接标出来 */
+function expiryText(ms) {
+  if (!ms) return ''
+  const date = new Date(ms)
+  const m = String(date.getMonth() + 1).padStart(2, '0')
+  const d = String(date.getDate()).padStart(2, '0')
+  return ` · 保留至 ${m}-${d}`
+}
+
 async function download(item) {
+  if (item.expired) {
+    showToast({ message: '导出文件只保留 7 天，已过期，请重新导出', tone: 'warning' })
+    return
+  }
   try {
     await API.downloadExport(item)
   } catch (e) {
@@ -430,9 +571,12 @@ onMounted(load)
             <span class="hi-ico"><Icon :name="historyIcon(item.type)" :size="15" /></span>
             <div>
               <strong>{{ item.name }}</strong>
-              <span>{{ item.type }} · {{ item.size }} · {{ item.at }}</span>
+              <span>
+                {{ item.type }} · {{ item.size }} · {{ item.at
+                }}{{ item.expired ? ' · 已过期' : expiryText(item.expiresAt) }}
+              </span>
             </div>
-            <FpButton size="sm" variant="glass" @click="download(item)">
+            <FpButton size="sm" variant="glass" :disabled="item.expired" @click="download(item)">
               <Icon name="download" :size="13" />
             </FpButton>
           </div>

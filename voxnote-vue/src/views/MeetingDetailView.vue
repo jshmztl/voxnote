@@ -1,11 +1,12 @@
 <script setup>
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
 import { activeMeeting } from '../data/session'
-import { statusMeta, fmtDuration, fmtMeetingNo } from '../utils/meeting'
+import { loadSettings } from '../data/settings'
+import { statusMeta, fmtDuration, fmtMeetingNo, inviteUrl } from '../utils/meeting'
 import { copyText } from '../utils/clipboard'
 
 const route = useRoute()
@@ -24,33 +25,65 @@ const tabItems = [
   { label: '事件记录', value: 'events' }
 ]
 
-async function load() {
-  loading.value = true
+let pollTimer = null
+
+/* 会后识别在主持人设备上跑，详情页在 processing 时每 3 秒静默刷新一次进度 */
+function schedulePoll() {
+  window.clearTimeout(pollTimer)
+  if (meeting.value && meeting.value.status === 'processing') {
+    pollTimer = window.setTimeout(() => load(true), 3000)
+  }
+}
+
+async function load(silent = false) {
+  if (!silent) loading.value = true
   error.value = ''
   try {
     let data
     try {
       data = await API.fetchMeetingDetail(route.params.id)
     } catch (err) {
-      /* 会议在别的设备创建、本机还没镜像时，先同步一次再读本地详情 */
-      if (err.code !== 40401) throw err
+      /* 会议在别的设备创建、本机还没镜像时，先同步一次再读 */
+      if (err.code !== 40401 || silent) throw err
       await API.fetchMeeting(route.params.id)
       data = await API.fetchMeetingDetail(route.params.id)
     }
     meeting.value = data.meeting
     detail.value = data
-    tab.value = 'overview'
+    if (!silent) tab.value = 'overview'
     activeMeeting.set(data.meeting.id)
   } catch (e) {
-    meeting.value = null
-    detail.value = null
-    error.value = e.message
+    if (!silent) {
+      meeting.value = null
+      detail.value = null
+      error.value = e.message
+    }
   } finally {
-    loading.value = false
+    if (!silent) loading.value = false
+    schedulePoll()
   }
 }
 
-watch(() => route.params.id, load, { immediate: true })
+onUnmounted(() => window.clearTimeout(pollTimer))
+
+watch(() => route.params.id, () => load(), { immediate: true })
+
+const rerunning = ref(false)
+
+/* 识别有音轨失败时，主持人可以在详情页直接重排一轮 */
+async function retryAsr() {
+  if (rerunning.value || !meeting.value) return
+  rerunning.value = true
+  try {
+    const data = await API.rerunAsr(meeting.value.id)
+    showToast({ message: `已重新排队：${data.queued} 路音轨`, tone: 'success' })
+    await load(true)
+  } catch (e) {
+    showToast({ message: e.message, tone: 'error' })
+  } finally {
+    rerunning.value = false
+  }
+}
 
 const headerMeta = computed(() => {
   const m = meeting.value
@@ -64,21 +97,38 @@ const headerMeta = computed(() => {
   return items
 })
 
+/* 保留策略来自设置页：录音与文字稿按 retention 天，导出按 exportRetention 天 */
+const retentionText = computed(() => {
+  const m = meeting.value
+  if (!m) return '—'
+  const prefs = loadSettings()
+  const exportDays = Number(prefs.exportRetention) || 7
+  if (m.status === 'expired') return '已到期清理'
+  if (prefs.retention === 'forever') return `录音与原文永久保留 · 导出 ${exportDays} 天`
+
+  const days = Number(prefs.retention) || 90
+  const base = m.startedMs || m.expiresAt || 0
+  const head = `录音与原文 ${days} 天 · 导出 ${exportDays} 天`
+  if (!base) return head
+  /* 开始时间 + 保留天数就是预计清理日期 */
+  const until = new Date(Number(base) + days * 24 * 60 * 60 * 1000)
+  const month = String(until.getMonth() + 1).padStart(2, '0')
+  const day = String(until.getDate()).padStart(2, '0')
+  return `${head} · 约 ${until.getFullYear()}-${month}-${day} 清理`
+})
+
 const infoRows = computed(() => {
   const m = meeting.value
   if (!m) return []
   return [
     { label: '会议号', value: fmtMeetingNo(m.meetingNo) || '—', mono: true },
     { label: '会议 ID', value: m.id, mono: true },
-    { label: '主持人', value: m.host || '—' },
+    { label: '主持人', value: (m.members && m.members[0]) || '—' },
     { label: '开始时间', value: m.startedAt || '—' },
     { label: '会议时长', value: m.durationSec ? fmtDuration(m.durationSec) : '—' },
     { label: '语言', value: m.languages || '中文（普通话）' },
     { label: '录音', value: m.recording === false ? '未开启' : '逐人分轨' },
-    {
-      label: '保留策略',
-      value: m.status === 'expired' ? '已到期清理' : '录音与原文 90 天 · 导出 7 天'
-    }
+    { label: '保留策略', value: retentionText.value }
   ]
 })
 
@@ -96,17 +146,33 @@ const statusRows = computed(() => {
   if (m.status === 'processing') {
     return [
       { label: '当前阶段', value: '会后重识别' },
-      { label: '已完成音轨', value: `${m.doneTracks}/${m.totalTracks} 路` },
-      { label: '字幕', value: '生成中' },
+      { label: '已完成音轨', value: `${m.doneTracks || 0}/${m.totalTracks || 0} 路` },
+      { label: '字幕', value: `已生成 ${detail.value.stats.segments} 段` },
+      { label: '缺口', value: `${detail.value.stats.gaps} 处` }
+    ]
+  }
+  if (m.status === 'partial_ready') {
+    return [
+      { label: '后处理', value: '部分完成' },
+      { label: '识别失败', value: `${m.tracksFailed || 0}/${m.totalTracks || 0} 路` },
+      { label: '字幕段', value: `${m.segments} 段` },
+      { label: '缺口', value: `${detail.value.stats.gaps} 处` }
+    ]
+  }
+  if (m.status === 'ended_unexpected') {
+    return [
+      { label: '结束方式', value: '主持人掉线或达到时长上限' },
+      { label: '后处理', value: '可重新发起识别' },
+      { label: '字幕段', value: `${m.segments} 段` },
       { label: '缺口', value: `${detail.value.stats.gaps} 处` }
     ]
   }
   if (m.status === 'ready') {
     return [
       { label: '后处理', value: '已完成' },
-      { label: '识别引擎', value: '16k_zh_en' },
+      { label: '识别方式', value: '主持人设备本机识别' },
       { label: '字幕段', value: `${m.segments} 段` },
-      { label: '待确认', value: `${Math.min(6, m.segments)} 段` }
+      { label: '缺口', value: `${detail.value.stats.gaps} 处` }
     ]
   }
   if (m.status === 'scheduled') {
@@ -131,6 +197,7 @@ const assetSummary = computed(() => {
     total: list.length,
     uploaded: list.filter((item) => item.status === 'uploaded').length,
     processing: list.filter((item) => item.status === 'processing').length,
+    failed: list.filter((item) => item.status === 'failed').length,
     recording: list.filter((item) => item.status === 'recording').length
   }
 })
@@ -150,15 +217,16 @@ function fmtOffset(ms) {
 }
 
 function assetStatus(status) {
-  if (status === 'uploaded') return { label: '已上传', type: 'success' }
-  if (status === 'processing') return { label: '处理中', type: 'warning' }
+  if (status === 'uploaded') return { label: '已识别', type: 'success' }
+  if (status === 'processing') return { label: '识别中', type: 'warning' }
+  if (status === 'failed') return { label: '识别失败', type: 'danger' }
   return { label: '录制中', type: 'danger' }
 }
 
 async function copyInvite() {
   const m = meeting.value
   if (!m) return
-  const link = m.invite || `https://voxnote.app/j/${m.id}`
+  const link = inviteUrl(m.inviteCode || m.id)
   const ok = await copyText(link)
   showToast(
     ok
@@ -167,8 +235,13 @@ async function copyInvite() {
   )
 }
 
+/* 试听直接进合流回放，并定位到这一段在时间轴上的位置 */
 function replay(asset) {
-  showToast({ message: `试听 ${asset.name} 的片段 ${asset.part}，需接入录音回放`, tone: 'info' })
+  const offset = Number(asset.offsetMs) || 0
+  router.push({
+    path: `/meetings/${meeting.value.id}/replay`,
+    query: offset > 0 ? { t: Math.round(offset / 100) / 10 } : {}
+  })
 }
 
 const deleteOpen = ref(false)
@@ -239,6 +312,12 @@ async function confirmDelete() {
           查看进度
         </FpButton>
       </template>
+      <template v-else-if="meeting.status === 'partial_ready' || meeting.status === 'ended_unexpected'">
+        <FpButton variant="glass" :loading="rerunning" @click="retryAsr">重新识别</FpButton>
+        <FpButton variant="ghost" @click="router.push(`/meetings/${meeting.id}/timeline`)">
+          时间轴校对
+        </FpButton>
+      </template>
       <template v-else-if="meeting.status === 'ready'">
         <FpButton variant="ghost" @click="router.push(`/meetings/${meeting.id}/timeline`)">
           时间轴校对
@@ -247,6 +326,13 @@ async function confirmDelete() {
           <Icon name="download" :size="16" />导出
         </FpButton>
       </template>
+      <FpButton
+        v-if="detail && detail.assets.length && ['ready', 'partial_ready', 'ended_unexpected'].includes(meeting.status)"
+        variant="glass"
+        @click="router.push(`/meetings/${meeting.id}/replay`)"
+      >
+        <Icon name="headphones" :size="16" />合流回放
+      </FpButton>
       <FpButton
         v-if="meeting.status !== 'live'"
         variant="ghost"
@@ -334,7 +420,7 @@ async function confirmDelete() {
           <span class="alert-icon"><Icon name="alert-triangle" :size="18" /></span>
           <div class="alert-text">
             <strong>检测到 {{ detail.stats.gaps }} 处录音缺口</strong>
-            <span>每处缺口都已对应到重连或设备变更事件，没有无法解释的静音。</span>
+            <span>缺口按同一路音轨相邻片段的间隔计算，可在事件记录里对照重连与设备变更。</span>
           </div>
           <FpButton size="sm" variant="glass" @click="tab = 'events'">查看事件</FpButton>
         </div>
@@ -416,8 +502,9 @@ async function confirmDelete() {
         <div>
           <h2>录音资产</h2>
           <p>
-            共 {{ assetSummary.total }} 段 · 已上传 {{ assetSummary.uploaded }}
-            <template v-if="assetSummary.processing">· 处理中 {{ assetSummary.processing }}</template>
+            共 {{ assetSummary.total }} 段 · 已识别 {{ assetSummary.uploaded }}
+            <template v-if="assetSummary.processing">· 识别中 {{ assetSummary.processing }}</template>
+            <template v-if="assetSummary.failed">· 识别失败 {{ assetSummary.failed }}</template>
             <template v-if="assetSummary.recording">· 录制中 {{ assetSummary.recording }}</template>
           </p>
         </div>

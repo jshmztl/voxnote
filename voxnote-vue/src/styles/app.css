@@ -585,6 +585,9 @@ html[data-theme="dark"] .seg-tabs { background: rgba(255, 255, 255, 0.06); }
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
 }
 .subs-list { max-height: 508px; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 14px; scrollbar-width: thin; }
+/* 字幕位置设置：内容不足一屏时贴着顶部或底部显示 */
+.subs-list.pos-top { justify-content: flex-start; }
+.subs-list.pos-bottom { justify-content: flex-end; }
 .sub-item { display: grid; grid-template-columns: 26px 1fr; gap: 10px; }
 .sub-item .avatar { width: 26px; height: 26px; font-size: 10px; }
 .sub-meta { display: flex; align-items: baseline; gap: 8px; margin-bottom: 4px; }
@@ -780,6 +783,53 @@ html[data-theme="dark"] .seg-tabs { background: rgba(255, 255, 255, 0.06); }
 .time-tune .input { height: 32px; padding: 0 9px; font-family: var(--font-mono); font-size: 11.5px; width: 84px; text-align: center; }
 .editor-foot { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--color-border); background: rgba(120, 120, 128, 0.05); }
 .editor-foot .btn { flex: 1; }
+
+/* ---------- 校对增强：多选、词表、修订历史 ---------- */
+.seg.chk { outline: 2px solid var(--color-accent); outline-offset: 1px; }
+.batch-bar {
+  display: flex; align-items: center; gap: 9px;
+  margin-bottom: 12px; padding: 9px 12px;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--color-border);
+  background: rgba(120, 120, 128, 0.06);
+}
+.batch-bar .spacer { flex: 1; }
+.batch-count { font-family: var(--font-mono); font-size: 11.5px; color: var(--color-accent); }
+.glossary-add { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+.glossary-add .input { flex: 1; }
+.glossary-list { display: flex; flex-direction: column; gap: 6px; max-height: 280px; overflow-y: auto; }
+.glossary-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 10px; border-radius: var(--r-md);
+  background: rgba(120, 120, 128, 0.06);
+  font-size: 12px;
+}
+.glossary-from { color: var(--color-warning); font-family: var(--font-mono); }
+.glossary-to { color: var(--color-success); font-family: var(--font-mono); flex: 1; }
+.glossary-empty { margin: 4px 0; font-size: 12px; }
+.rev-list { display: flex; flex-direction: column; gap: 8px; max-height: 380px; overflow-y: auto; }
+.rev-row { border: 1px solid var(--color-border); border-radius: var(--r-md); padding: 9px 11px; }
+.rev-head { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--color-text-tertiary); }
+.rev-head strong { color: var(--color-text-primary); font-family: var(--font-mono); }
+.rev-head span { flex: 1; }
+.rev-body { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+.rev-field {
+  max-width: 100%; padding: 3px 8px;
+  border-radius: var(--r-pill);
+  background: rgba(120, 120, 128, 0.1);
+  font-size: 11px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.rev-field em { font-style: normal; color: var(--color-text-tertiary); margin-right: 5px; }
+.shortcut-list { display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; }
+.shortcut-list div { display: flex; align-items: center; gap: 6px; }
+.shortcut-list span { color: var(--color-text-secondary); margin-left: 6px; }
+.shortcut-list kbd {
+  font-family: var(--font-mono); font-size: 10.5px;
+  padding: 2px 6px; border-radius: var(--r-sm);
+  border: 1px solid var(--color-border);
+  background: rgba(120, 120, 128, 0.1);
+}
 
 /* ---------- 12. Export page ---------- */
 .export-grid { display: grid; grid-template-columns: 300px minmax(0, 1fr) 320px; gap: 16px; align-items: start; }
@@ -1113,6 +1163,13 @@ html[data-theme="dark"] .modal-mask { background: rgba(0, 0, 0, 0.55); }
 .settings-control .fp-select,
 .settings-control .fp-slider-wrap { width: 100%; max-width: none; }
 .settings-control .fp-segmented { width: auto; }
+/* OBS 联动说明：一行小字，跟在开关后面 */
+.obs-tip {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--color-text-tertiary);
+}
 .caption-preview {
   margin-top: 14px; padding: 16px;
   border-radius: 12px;

@@ -7,7 +7,7 @@ import { API } from '../data/api'
 import { activeMeeting, armedMeeting } from '../data/session'
 import { displayName } from '../data/auth'
 import { loadSettings } from '../data/settings'
-import { statusMeta, fmtDuration, fmtMeetingNo, avatarColor } from '../utils/meeting'
+import { statusMeta, fmtDuration, fmtMeetingNo, avatarColor, inviteUrl } from '../utils/meeting'
 import { copyText } from '../utils/clipboard'
 
 const router = useRouter()
@@ -52,7 +52,8 @@ async function load() {
   try {
     meetings.value = await API.fetchMeetings()
     const live = meetings.value.find((item) => item.status === 'live')
-    liveElapsed.value = live ? live.durationSec || 0 : 0
+    /* 进行中会议的时长以服务端 started_ms 计算的结果为准，本地只做递增，不回退 */
+    liveElapsed.value = live ? Math.max(liveElapsed.value, live.durationSec || 0) : 0
   } catch (e) {
     error.value = e.message
     meetings.value = []
@@ -118,7 +119,7 @@ async function joinMeeting() {
 }
 
 async function copyInvite(meeting) {
-  const link = meeting.invite || `https://voxnote.app/j/${meeting.inviteCode || meeting.id}`
+  const link = inviteUrl(meeting.inviteCode || meeting.id)
   const ok = await copyText(link)
   showToast(
     ok
@@ -307,7 +308,7 @@ onBeforeUnmount(() => {
             查看详情
           </FpButton>
           <FpButton
-            v-else-if="meeting.status === 'ready'"
+            v-else-if="meeting.status === 'ready' || meeting.status === 'partial_ready' || meeting.status === 'ended_unexpected'"
             variant="glass"
             size="sm"
             @click="openMeeting(meeting)"

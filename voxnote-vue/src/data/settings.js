@@ -13,7 +13,11 @@ export const SETTINGS_DEFAULTS = {
   sounds: true,
   retention: '90',
   exportRetention: '7',
-  autoUpdate: true
+  autoUpdate: true,
+  /* OBS 联动：OBS 点录制 / 暂停 / 停止，会中录音跟着走（单向，只影响主持人这一侧） */
+  obsSync: false,
+  obsPort: 4455,
+  obsPassword: ''
 }
 
 export function loadSettings() {

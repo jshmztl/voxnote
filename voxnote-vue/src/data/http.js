@@ -3,7 +3,8 @@
  * - 浏览器：走 HTTP，基址优先读 .env 的 VITE_API_BASE，默认本地 8787
  * 两条链路共用同一套路径、请求体与响应信封（{ code, data } / { code, message }）。
  */
-const RAW_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8787'
+/* 空字符串表示同源（网页版由接口服务直接托管时用），未配置才回落到本地 8787 */
+const RAW_BASE = import.meta.env.VITE_API_BASE ?? 'http://127.0.0.1:8787'
 
 export const API_BASE = String(RAW_BASE).replace(/\/$/, '')
 
@@ -193,17 +194,25 @@ function saveText(content, fileName) {
   saveBlob(new Blob([content], { type: 'text/plain;charset=utf-8' }), fileName)
 }
 
-/* 下载接口返回的文本文件（网页端从 HTTP 取，桌面端从 IPC 取） */
-async function downloadText(path, fileName) {
-  const res = await fetch(`${API_BASE}${path}`)
-  if (!res.ok) throw new ApiError('导出文件不存在或已过期', res.status, res.status)
-  saveBlob(await res.blob(), fileName)
-}
-
-export async function downloadExportFile({ id, name }) {
-  const path = `/v1/exports/${encodeURIComponent(id)}/download`
-  if (!isDesktop) return downloadText(path, name)
-
-  const data = await request(path)
-  saveText(data.content, data.name || name)
+/* 下载导出文件：两种运行环境都直接取文本后落盘，过期时把服务端的提示带回来 */
+export async function downloadExportFile({ id, name, content }) {
+  /* 刚生成的文件已经不缺内容，直接落盘，省一次往返 */
+  if (typeof content === 'string' && content) {
+    saveText(content, name)
+    return
+  }
+  const res = await fetch(`${API_BASE}/v1/exports/${encodeURIComponent(id)}/download`, {
+    headers: authHeaders()
+  })
+  if (!res.ok) {
+    let message = '导出文件不存在或已过期'
+    try {
+      const payload = await res.json()
+      if (payload && payload.message) message = payload.message
+    } catch (e) {
+      /* 非 JSON 响应按默认提示处理 */
+    }
+    throw new ApiError(message, res.status, res.status)
+  }
+  saveBlob(await res.blob(), name)
 }
