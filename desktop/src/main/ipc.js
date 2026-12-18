@@ -3,14 +3,17 @@
  * 数据接口按请求路径复用 server 的 REST 契约，渲染层无需感知 HTTP。
  */
 import { app, BrowserWindow, clipboard, ipcMain, shell } from 'electron'
-import { mkdirSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { createWriteStream, mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { unlink } from 'node:fs/promises'
+import { basename, join } from 'node:path'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { randomUUID } from 'node:crypto'
 import { getMainWindow } from './window.js'
 import { handleApiRequest } from './api.js'
 import { getMediaStatus } from './permissions.js'
 import { getDatabase } from './db.js'
-import { startSpeechRecognition, stopSpeechRecognition } from './speech.js'
+import { startSpeechRecognition, stopSpeechRecognition, recognizeWaveFile } from './speech.js'
 
 /* TRTC 凭据只从环境变量读取，绝不写入仓库与安装包；缺省时 POC 页面按 SKIP 处理 */
 function pocCredentials() {
@@ -87,6 +90,61 @@ export function registerIpc() {
 
   ipcMain.handle('media:status', () => getMediaStatus())
 
+  /* 检查更新：读服务端 update.json，比较版本号；下载与安装走下面一条 */
+  ipcMain.handle('update:check', async (_event, baseUrl) => {
+    const base = String(baseUrl || '').replace(/\/$/, '')
+    if (!base) throw new Error('缺少更新服务地址')
+    const res = await fetch(`${base}/update.json?t=${Date.now()}`)
+    if (!res.ok) throw new Error(`更新信息读取失败（HTTP ${res.status}）`)
+    const info = await res.json()
+    const current = app.getVersion()
+    const compare = (a, b) => {
+      const left = String(a).split('.').map((n) => Number(n) || 0)
+      const right = String(b).split('.').map((n) => Number(n) || 0)
+      for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
+        const diff = (left[i] || 0) - (right[i] || 0)
+        if (diff) return diff
+      }
+      return 0
+    }
+    const version = String(info.version || '')
+    if (!version) throw new Error('更新信息缺少版本号')
+    const url = /^https?:/i.test(String(info.url || '')) ? String(info.url) : `${base}/${String(info.url || '').replace(/^\//, '')}`
+    return {
+      current,
+      version,
+      url,
+      notes: String(info.notes || ''),
+      available: compare(version, current) > 0
+    }
+  })
+
+  /* 下载安装包到用户目录后交给系统安装：不依赖第三方更新服务 */
+  ipcMain.handle('update:install', async (event, url) => {
+    const target = String(url || '')
+    if (!/^https?:/i.test(target)) throw new Error('安装包地址不合法')
+    const res = await fetch(target, { redirect: 'follow' })
+    if (!res.ok || !res.body) throw new Error(`下载失败（HTTP ${res.status}）`)
+    const dir = join(app.getPath('userData'), 'updates')
+    mkdirSync(dir, { recursive: true })
+    const name = basename(new URL(target).pathname) || `VoxNote-${Date.now()}.exe`
+    const filePath = join(dir, name)
+    await pipeline(Readable.fromWeb(res.body), createWriteStream(filePath))
+    const size = statSync(filePath).size
+    if (!size) throw new Error('安装包下载为空')
+    /* 静态目录对不存在的路径会回退到 index.html，这里用体积兜底，避免装成网页 */
+    if (size < 5 * 1024 * 1024) {
+      await unlink(filePath).catch(() => {})
+      throw new Error('安装包大小异常，已中止安装')
+    }
+    const win = BrowserWindow.fromWebContents(event.sender)
+    if (win && !win.isDestroyed()) win.hide()
+    /* 安装程序起来后退出当前版本，避免文件被占用 */
+    await shell.openPath(filePath)
+    setTimeout(() => app.quit(), 1200)
+    return { filePath, size }
+  })
+
   /* 剪贴板走主进程：窗口失焦时渲染层的 Clipboard API 会直接拒绝 */
   ipcMain.handle('clipboard:write', (_event, text) => {
     clipboard.writeText(String(text || ''))
@@ -96,6 +154,11 @@ export function registerIpc() {
   /* 会中字幕：本地离线识别进程，结果通过 captions:result 事件推回渲染层 */
   ipcMain.handle('captions:start', () => startSpeechRecognition())
   ipcMain.handle('captions:stop', () => stopSpeechRecognition())
+
+  /* 会后识别：渲染层把重采样好的 16 kHz WAV 交过来，主进程调离线引擎逐句识别 */
+  ipcMain.handle('asr:recognize', (_event, buffer, options) =>
+    recognizeWaveFile(buffer, { sampleRate: Number((options && options.sampleRate) || 16000) })
+  )
 
   /* 诊断结果落盘是可选项：只有显式给了路径才写，默认仍然只在页面内展示 */
   ipcMain.handle('poc:report', (_event, report) => {

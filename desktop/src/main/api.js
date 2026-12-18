@@ -205,7 +205,8 @@ function createMeeting(db, body) {
     meetingNo,
     roomId: meetingNo,
     locked: false,
-    invite: `https://voxnote.app/j/${inviteCode}`,
+    /* 邀请链接由客户端按实际访问地址拼（同源 + hash 路由），本机库不再存域名 */
+    invite: '',
     members: [host]
   }
 
@@ -600,12 +601,7 @@ function handleMeetings(db, method, rest, query) {
     }
   }
 
-  if (rest.length === 3 && rest[1] === 'asr' && rest[2] === 'rerun') {
-    if (method !== 'POST') return METHOD_NOT_ALLOWED()
-    if (!meeting) return fail(40401, '会议不存在')
-    return ok({ jobId: `job_${Date.now()}`, queued: meeting.participants || 10 })
-  }
-
+  /* 会后识别任务由服务端编排（录音资产也在服务端），本机没有对应接口 */
   return fail(40401, '接口不存在')
 }
 

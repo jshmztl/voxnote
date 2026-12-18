@@ -13,7 +13,11 @@ files:
   - '!**/*.map'
 
 asar: true
-compression: normal
+# 中文用户只需要两套语言资源；maximum 让 NSIS 用 LZMA 压到最小，减少下载体积
+compression: maximum
+electronLanguages:
+  - zh-CN
+  - en-US
 
 win:
   icon: build/icon.ico
@@ -31,3 +35,8 @@ nsis:
   createStartMenuShortcut: true
   shortcutName: 声笺 VOXNOTE
   deleteAppDataOnUninstall: false
+
+# 没有发布渠道时 electron-builder 生成更新信息会报错，这里给一个静态地址占位
+publish:
+  provider: generic
+  url: http://47.103.43.223:8787/updates
