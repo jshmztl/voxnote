@@ -8,8 +8,12 @@ import { API } from '../data/api'
 import { activeMeeting, armedMeeting } from '../data/session'
 import { displayName, fetchRtcCredential } from '../data/auth'
 import { loadSettings, saveSettings } from '../data/settings'
-import { avatarColor, fmtMeetingNo } from '../utils/meeting'
+import { createObsBridge } from '../data/obsBridge'
+import { recordDiagnostic } from '../data/diagnostics'
+import { avatarColor, fmtMeetingNo, inviteUrl } from '../utils/meeting'
 import { copyText } from '../utils/clipboard'
+import { playTestTone } from '../utils/audio'
+import { qrSvg } from '../utils/qrcode'
 
 const route = useRoute()
 const router = useRouter()
@@ -33,14 +37,69 @@ const speakerList = ref([])
 const currentMic = ref('')
 const currentSpeaker = ref('')
 const inviteLink = ref('')
+/* 邀请二维码跟着实际访问地址走，手机扫码即可打开落地页 */
+const inviteQr = computed(() => qrSvg(inviteLink.value, { cellSize: 4, margin: 1 }))
 const subListRef = ref(null)
 const volumes = ref({})
 const selfMuted = ref(false)
 const connectionState = ref('')
+/* 网络质量：TRTC 每 2 秒上报一次，连续几次同向变化才判定，避免单次抖动误报 */
+const netQuality = ref(0)
+const netLoss = ref(0)
+const netRtt = ref(0)
+let badNetSamples = 0
+let goodNetSamples = 0
+let netWarned = false
+/* roomReady = 已经进房，界面可以先出来；micReady = 麦克风也打开了，控制条才可用 */
 const roomReady = ref(false)
+const micReady = ref(false)
+const micOpening = ref(false)
 const locking = ref(false)
+/* 接入过程分阶段提示，让“卡住”变成“有进展” */
+const joinStage = ref('正在接入会议…')
+/* OBS 联动：只做 OBS → 声笺 单向，OBS 只录画面，音频仍由声笺分轨负责 */
+const obsStatus = ref('idle')
+const obsRecording = ref(false)
+const recordingPaused = ref(false)
 
 const captionSize = loadSettings().captionSize || 16
+/* 字幕位置与提示音来自设置页 */
+const captionPos = loadSettings().captionPosition === 'top' ? 'top' : 'bottom'
+let toneCtx = null
+
+/* 提示音：入会 / 离会 / 静音各一声，设置页关掉「提示音」后完全静默 */
+function playTone(kind) {
+  if (!loadSettings().sounds) return
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext
+    if (!Ctx) return
+    if (!toneCtx) toneCtx = new Ctx()
+    const now = toneCtx.currentTime
+    const freq = kind === 'leave' ? 420 : kind === 'mute' ? 300 : 660
+    const osc = toneCtx.createOscillator()
+    const gain = toneCtx.createGain()
+    osc.type = 'sine'
+    osc.frequency.value = freq
+    gain.gain.setValueAtTime(0.0001, now)
+    gain.gain.exponentialRampToValueAtTime(0.08, now + 0.02)
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18)
+    osc.connect(gain)
+    gain.connect(toneCtx.destination)
+    osc.start(now)
+    osc.stop(now + 0.2)
+  } catch (e) {
+    /* 音频上下文不可用时静默 */
+  }
+}
+
+/* 字幕延迟：字幕携带的会议时间戳与本机进行计时之差，超过 5 秒提示 */
+const captionLag = ref(0)
+const lagVisible = computed(() => captions.value && captionLag.value > 5)
+let lastCaptionAt = 0
+
+/* 草稿 → 落定：识别结果先本机草稿上屏，1.2 秒不再变化才落定并写入服务端 */
+const DRAFT_SETTLE_MS = 1200
+const settleTimers = new Map()
 
 let subCursor = 0
 let subSeq = 0
@@ -74,14 +133,21 @@ let localUserId = ''
 let captionUnsubscribe = null
 let eventStream = null
 let captionTimer = null
+let heartbeatTimer = null
 const remoteTimers = new Set()
+let memberTimer = null
+let obsBridge = null
 
 /* 主持人按人分轨录音：pid → 一路独立的 MediaRecorder 与上传队列 */
 const tracks = new Map()
-const trackStats = ref({ live: 0, uploaded: 0, lost: 0 })
+const trackStats = ref({ live: 0, uploaded: 0, lost: 0, pending: 0, silent: 0 })
 
 /* 每片 8 秒：断网最多丢这一片，不必等会议结束才传 */
 const CHUNK_MS = 8000
+/* 上传失败按 2/5/10/20/30 秒退避重试；退避用尽就暂停这一路，分片留在队列里等网络恢复续传 */
+const CHUNK_RETRY_STEPS = [2000, 5000, 10000, 20000, 30000]
+/* 停止录音后给剩余分片的收尾时间，超过才记为丢失 */
+const FLUSH_MAX_MS = 15000
 
 const tabItems = [
   { label: '实时字幕', value: 'subs' },
@@ -103,6 +169,19 @@ const micId = computed(() => {
   return value && value !== 'default' ? value : ''
 })
 
+/* 丢包分级：1 级极好、2 级好、3 级较差、4 级很差、5 级极差
+ * 3 级以下不打扰，3 级起在标题栏显示，并带上行丢包率作为依据 */
+const netQualityText = computed(() => {
+  if (!roomReady.value) return ''
+  const loss = Number(netLoss.value) || 0
+  const lossText = loss >= 1 ? ` · 丢包 ${loss >= 10 ? Math.round(loss) : loss.toFixed(1)}%` : ''
+  if (netQuality.value >= 5) return `网络极差${lossText}`
+  if (netQuality.value === 4) return `网络很差${lossText}`
+  if (netQuality.value === 3) return `网络较差${lossText}`
+  if (loss >= 5) return `丢包${lossText}`
+  return ''
+})
+
 const meta = computed(() => {
   if (!meeting.value) return []
   const items = [
@@ -113,6 +192,17 @@ const meta = computed(() => {
   ]
   if (locked.value) items.push({ text: '已锁定' })
   if (connectionState.value) items.push({ text: connectionState.value })
+  if (netQualityText.value) items.push({ text: netQualityText.value })
+  /* OBS 联动状态：只有主持人这一侧能看到连接情况 */
+  if (isHost.value) {
+    if (obsRecording.value) {
+      items.push({ text: recordingPaused.value ? 'OBS 录制已暂停' : 'OBS 同步录制中' })
+    } else if (obsStatus.value === 'connected') {
+      items.push({ text: 'OBS 已连接' })
+    } else if (obsStatus.value === 'connecting') {
+      items.push({ text: 'OBS 连接中…' })
+    }
+  }
   return items
 })
 
@@ -168,6 +258,7 @@ function applySubtitles(items, replace) {
   const mapped = items.map((item) => {
     /* 服务端的字幕可能来自还没进过 TRTC 事件的参会者，先把人补进列表 */
     if (item.pid && item.pid !== localUserId) upsertRemote(item.pid)
+    updateLag(item)
     return {
       pid: item.pid,
       t: item.t,
@@ -179,6 +270,14 @@ function applySubtitles(items, replace) {
   subs.value = replace ? mapped : subs.value.concat(mapped)
   if (subs.value.length > 40) subs.value = subs.value.slice(-40)
   scrollSubs()
+}
+
+/* 收到一条字幕就刷新一次延迟；长时间没有新字幕时定期清零，避免提示一直挂着 */
+function updateLag(item) {
+  const t = Number(item && item.t)
+  if (!Number.isFinite(t)) return
+  lastCaptionAt = Date.now()
+  captionLag.value = Math.round(Math.max(0, elapsed.value - t) * 10) / 10
 }
 
 function upsertRemote(userId) {
@@ -193,15 +292,58 @@ function upsertRemote(userId) {
   })
 }
 
+/* 参会者名字只在服务端成员表里：拉一次详情，把 TRTC userId 对应的真实姓名补上。
+ * 多人同时进会时合并成一次请求，避免每个事件都打一次接口 */
+function scheduleMemberRefresh() {
+  if (memberTimer) clearTimeout(memberTimer)
+  memberTimer = setTimeout(() => {
+    memberTimer = null
+    refreshMembers()
+  }, 600)
+}
+
+async function refreshMembers() {
+  const id = meeting.value && meeting.value.id
+  if (!id) return
+  try {
+    const detail = await API.fetchMeetingDetail(id)
+    const list = (detail && detail.participants) || []
+    list.forEach((item) => {
+      if (!item || !item.id) return
+      const color = item.c || item.color
+      const existing = participants.value.find((person) => person.id === item.id)
+      if (existing) {
+        if (item.name) existing.name = item.name
+        if (item.role) existing.role = item.role
+        if (color) existing.c = color
+        return
+      }
+      participants.value.push({
+        id: item.id,
+        name: item.name || `参会者 ${item.id.slice(-4)}`,
+        role: item.role || '参会者',
+        c: color || avatarColor(item.id),
+        muted: false
+      })
+    })
+  } catch (e) {
+    /* 拉不到就保留占位名，不影响录音、字幕和音频链路 */
+  }
+}
+
 function attachTrtcEvents() {
   const EVT = TRTC.EVENT || {}
   trtc.on(EVT.REMOTE_USER_ENTER, ({ userId }) => {
     upsertRemote(userId)
-    showToast({ message: `有人进入房间（${userId.slice(-4)}）`, tone: 'info' })
+    playTone('join')
+    /* 名字以服务端成员表为准，拉一次把占位名换成真实姓名 */
+    scheduleMemberRefresh()
+    showToast({ message: '有参会者进入房间', tone: 'info' })
   })
   trtc.on(EVT.REMOTE_USER_EXIT, ({ userId }) => {
     participants.value = participants.value.filter((item) => item.id !== userId)
     delete volumes.value[userId]
+    playTone('leave')
     /* 人走了就收掉他这一路录音，资产随即定格 */
     if (tracks.has(userId)) stopTrack(userId).catch(() => {})
   })
@@ -220,9 +362,47 @@ function attachTrtcEvents() {
     })
     volumes.value = next
   })
+  /* 网络质量：连续 3 次（约 6 秒）劣化才判定为真差，恢复也要连续 3 次，
+   * 提示音与 toast 都走 netToast 的 30 秒间隔，避免弱网下反复弹窗 */
+  trtc.on(EVT.NETWORK_QUALITY, (payload) => {
+    if (!joinedOnce || !payload) return
+    const up = Number(payload.uplinkNetworkQuality) || 0
+    netQuality.value = up
+    netLoss.value = Number(payload.uplinkLoss) || 0
+    netRtt.value = Number(payload.uplinkRTT) || 0
+    recordDiagnostic('network', `等级 ${up} · 丢包 ${netLoss.value}% · RTT ${netRtt.value} ms`)
+    if (up >= 3) {
+      badNetSamples += 1
+      goodNetSamples = 0
+    } else if (up >= 1) {
+      goodNetSamples += 1
+      badNetSamples = 0
+    }
+    /* 4 级（很差）起才提示：3 级只上标题栏，足够让人察觉又不吵 */
+    if (badNetSamples >= 3 && !netWarned && up >= 4) {
+      netWarned = true
+      reportEvent('network', {
+        detail: `上行网络劣化：等级 ${up}，丢包 ${netLoss.value}%，RTT ${netRtt.value} ms`
+      })
+      netToast({ message: '网络质量下降，声音可能断续，可换个网络或靠近路由器', tone: 'warning' })
+    }
+    if (netWarned && goodNetSamples >= 3) {
+      netWarned = false
+      netToast({ message: '网络已恢复稳定', tone: 'success' })
+    }
+  })
   trtc.on(EVT.CONNECTION_STATE_CHANGED, (payload) => {
     const state = typeof payload === 'string' ? payload : (payload && payload.state) || ''
-    connectionState.value = state === 'CONNECTED' || state === 'RECONNECTED' ? '' : '连接中…'
+    /* 还没成功进过房时，SDK 的断开/重连只是首次接入过程中的状态，不算“掉线”，
+     * 由 enterRoom 的超时统一收口，否则会一边进不去一边反复弹重连提示 */
+    if (!joinedOnce) return
+    /* 断开与重连中的处理一样：进入自愈流程，抖动由 beginReconnect 内部去噪 */
+    if (state === 'DISCONNECTED' || state === 'RECONNECTING') {
+      beginReconnect()
+      return
+    }
+    connectionState.value = ''
+    finishReconnect()
   })
 }
 
@@ -242,7 +422,7 @@ function withTimeout(promise, ms, label) {
   })
 }
 
-async function enterRoom(target) {
+async function enterRoom(target, { rejoin = false } = {}) {
   const credential = await fetchRtcCredential()
   localUserId = credential.userId
 
@@ -251,6 +431,7 @@ async function enterRoom(target) {
   trtc.enableAudioVolumeEvaluation(200)
 
   const numericRoomId = Number(String(target.roomId || target.id).replace(/\D/g, '')) || 1001
+  const startedAt = Date.now()
   // 信令不可达时 SDK 会一直重试，这里必须自己收口，否则页面永远停在“正在接入会议”
   await withTimeout(
     trtc.enterRoom({
@@ -260,34 +441,24 @@ async function enterRoom(target) {
       roomId: numericRoomId,
       scene: 'rtc'
     }),
-    20000,
+    12000,
     '进房'
   )
-  /* standard = 48 kHz 单声道 40 kbps，语音场景不要立体声和高码率；
-   * 3A（回声消除 / 自动增益 / 基础降噪）显式打开，不依赖浏览器默认值 */
-  await withTimeout(
-    trtc.startLocalAudio({
-      publish: true,
-      option: {
-        profile: 'standard',
-        echoCancellation: true,
-        autoGainControl: true,
-        noiseSuppression: denoiseOn.value,
-        ...(micId.value ? { microphoneId: micId.value } : {})
-      }
-    }),
-    25000,
-    '打开麦克风'
-  )
+  console.info(`[room] 进房耗时 ${Date.now() - startedAt} ms`)
+  /* 进房成功就先让房间显示出来，麦克风在后台打开：
+   * 采集初始化要 1~3 秒，不该把整个界面一起卡住 */
   roomReady.value = true
+  joinedOnce = true
 
-  /* 会前预览勾了「入会时静音」就直接以静音状态进房 */
-  const startMuted = Boolean(loadSettings().autoMute)
-  if (startMuted) {
-    await trtc.muteLocalAudio().catch(() => {})
-    selfMuted.value = true
+  if (rejoin) {
+    /* 重进房时房间里的远端参会者由 SDK 重新发 REMOTE_USER_ENTER，这里补挂一次录音 */
+    participants.value.forEach((item) => {
+      if (item.id !== localUserId) scheduleRemoteAttach(item.id)
+    })
+    return
   }
 
+  const startMuted = Boolean(loadSettings().autoMute)
   participants.value = [
     {
       id: credential.userId,
@@ -300,9 +471,173 @@ async function enterRoom(target) {
   ]
 }
 
+/* 打开麦克风：进房之后再采集，静音入会直接在 startLocalAudio 里带 mute，
+ * 避免先开麦再说一句的瞬间漏音；重连回来保持当前静音状态 */
+async function openMic({ rejoin = false } = {}) {
+  if (!trtc) return
+  const startMuted = rejoin ? selfMuted.value : Boolean(loadSettings().autoMute)
+  const startedAt = Date.now()
+  micOpening.value = true
+  try {
+    await withTimeout(
+      trtc.startLocalAudio({
+        publish: true,
+        mute: startMuted,
+        option: {
+          profile: 'standard',
+          echoCancellation: true,
+          autoGainControl: true,
+          noiseSuppression: denoiseOn.value,
+          ...(micId.value ? { microphoneId: micId.value } : {})
+        }
+      }),
+      25000,
+      '打开麦克风'
+    )
+    console.info(`[room] 打开麦克风耗时 ${Date.now() - startedAt} ms`)
+    if (startMuted) selfMuted.value = true
+    micReady.value = true
+  } catch (e) {
+    showToast({ message: `麦克风打开失败：${e.message}`, tone: 'error' })
+    throw e
+  } finally {
+    micOpening.value = false
+  }
+}
+
+/* ---------- 断线自愈 ----------
+ * SDK 先自己重连，20 秒还没结果就由我们退避重进房（1/2/4/8/16/30 秒），
+ * 60 秒仍未恢复就收尾退出，避免页面永远卡在“重连中”。
+ * 弱网抖动很常见：只有首次进房成功后才会启用自愈；3 秒内自愈当没发生，10 秒以上才提示。 */
+const RECONNECT_GIVEUP_MS = 60000
+const RECONNECT_STEPS = [1000, 2000, 4000, 8000, 16000, 30000]
+/* 交给 SDK 自愈的时间：抖动时它往往一两秒就回来，不要抢着销毁重建 */
+const SDK_SELF_HEAL_MS = 20000
+/* 短于这个时长算抖动，不提示、不记事件 */
+const NET_QUIET_MS = 3000
+/* 断到这个时长才值得记账 */
+const NET_NOTICE_MS = 10000
+/* 断到这个时长才值得弹提示打扰用户，短抖动只在标题栏显示状态 */
+const NET_RESTORE_TOAST_MS = 30000
+/* 两条网络提示之间的最小间隔，避免 toast 刷屏 */
+const NET_TOAST_GAP_MS = 30000
+let reconnectTimer = null
+let reconnectStartedAt = 0
+let reconnectAttempt = 0
+let lastNetToastAt = 0
+/* 至少成功进过一次房，才谈得上“掉线重连”；首次进房阶段的抖动交给超时收口 */
+let joinedOnce = false
+
+function netToast(payload) {
+  const now = Date.now()
+  if (now - lastNetToastAt < NET_TOAST_GAP_MS) return
+  lastNetToastAt = now
+  showToast(payload)
+}
+
+function beginReconnect() {
+  if (!meeting.value || !joinedOnce || reconnectStartedAt) return
+  reconnectStartedAt = Date.now()
+  reconnectAttempt = 0
+  recordDiagnostic('reconnect', '连接中断，进入自愈流程')
+  /* 抖动时只更新标题栏状态，不弹提示；真断久了才由 finishReconnect 或退出时提示 */
+  connectionState.value = '重连中…'
+  /* 远端音轨已经随断线消失，先把这几路收尾，重进房后重新挂新的音轨；
+   * 主持人自己的麦克风是独立采集的，录音不中断 */
+  tracks.forEach((state, pid) => {
+    if (state.remote) stopTrack(pid).catch(() => {})
+  })
+  reconnectTimer = setTimeout(forceReenter, SDK_SELF_HEAL_MS)
+}
+
+function finishReconnect() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
+  if (!reconnectStartedAt) return
+  const ms = Date.now() - reconnectStartedAt
+  const reentered = reconnectAttempt > 0
+  reconnectStartedAt = 0
+  reconnectAttempt = 0
+  connectionState.value = ''
+  /* 连接恢复：录音里没传上去的分片从断点继续 */
+  resumeUploads()
+
+  /* 3 秒内自愈当抖动：不打扰、不记账 */
+  if (ms < NET_QUIET_MS) return
+  const seconds = Math.round(ms / 1000)
+  recordDiagnostic('reconnect', `连接恢复，中断 ${seconds} 秒${reentered ? '（已重进房）' : ''}`)
+  /* 只有断得够久才提示恢复；短抖动只记账不打扰 */
+  if (ms >= NET_RESTORE_TOAST_MS) {
+    netToast({ message: `网络已恢复，中断 ${seconds} 秒`, tone: 'success' })
+  }
+  /* 重进房的场景在 forceReenter 里已经记过，这里只补 SDK 自愈的记录 */
+  if (!reentered && ms >= NET_NOTICE_MS) {
+    reportEvent('reconnect', { detail: `网络中断 ${seconds} 秒后恢复` })
+  }
+}
+
+function giveUpReconnect() {
+  if (reconnectTimer) clearTimeout(reconnectTimer)
+  reconnectTimer = null
+  reconnectStartedAt = 0
+  reconnectAttempt = 0
+  connectionState.value = '连接已断开'
+  const id = meeting.value && meeting.value.id
+  finishRecording().catch(() => {})
+  teardown()
+  armedMeeting.clear()
+  showToast({ message: '网络中断超过 60 秒，已退出会议', tone: 'warning' })
+  if (id) {
+    activeMeeting.set(id)
+    router.push(`/meetings/${id}`)
+  } else {
+    router.push('/')
+  }
+}
+
+async function forceReenter() {
+  reconnectTimer = null
+  if (!meeting.value || !reconnectStartedAt) return
+  if (Date.now() - reconnectStartedAt > RECONNECT_GIVEUP_MS) {
+    giveUpReconnect()
+    return
+  }
+
+  const attempt = reconnectAttempt + 1
+  reconnectAttempt = attempt
+  connectionState.value = `重连中…（第 ${attempt} 次）`
+  try {
+    /* 丢掉旧实例，避免同一页面挂着两个 SDK 连接 */
+    const old = trtc
+    trtc = null
+    roomReady.value = false
+    micReady.value = false
+    if (old) {
+      await Promise.resolve().then(() => old.exitRoom()).catch(() => {})
+      await Promise.resolve().then(() => old.destroy()).catch(() => {})
+    }
+    /* 重进房后参会者列表以 SDK 事件为准，先清掉可能已经离开的人 */
+    participants.value = participants.value.filter((item) => item.id === localUserId)
+    volumes.value = {}
+    await enterRoom(meeting.value, { rejoin: true })
+    await openMic({ rejoin: true })
+    reportEvent('reconnect', { detail: `第 ${attempt} 次重进房成功` })
+  } catch (e) {
+    /* 失败按退避序列等下一轮，60 秒还没成就退出；这里只记账，不再弹提示 */
+    reportEvent('reconnect', { detail: `第 ${attempt} 次重进房失败：${e.message}` })
+  }
+
+  if (!reconnectStartedAt) return
+  const delay = RECONNECT_STEPS[Math.min(reconnectAttempt, RECONNECT_STEPS.length - 1)]
+  reconnectTimer = setTimeout(forceReenter, delay)
+}
+
 async function load() {
   loading.value = true
   error.value = ''
+  joinStage.value = '正在获取会议信息…'
   try {
     const target = route.params.id
     if (!target) {
@@ -335,7 +670,7 @@ async function load() {
     meeting.value = current
     activeMeeting.set(current.id)
     elapsed.value = current.durationSec || 0
-    inviteLink.value = current.invite || `https://voxnote.app/j/${current.inviteCode || current.id}`
+    inviteLink.value = inviteUrl(current.inviteCode || current.id)
 
     /* 会前预览勾选的录音 / 字幕优先于会议默认值 */
     const arm = armedMeeting.options() || {}
@@ -345,13 +680,22 @@ async function load() {
       ? (typeof arm.recording === 'boolean' ? arm.recording : Boolean(current.recording))
       : Boolean(current.recording)
 
+    joinStage.value = '正在接入会议…'
     await enterRoom(current)
+    /* 进房成功就把界面放出来，麦克风在后台继续开，不再让用户对着“正在接入会议”干等 */
+    loading.value = false
+    const micTask = openMic().catch(() => null)
 
+    /* 录音与字幕都要用同一支麦克风，等采集就绪再启动，避免抢设备 */
+    await micTask
     if (isHost.value) {
       if (recording.value) await startRecording()
       /* 主持人是否录音以本地开关为准，顺手把状态同步给成员端 */
       else await API.setRecording(current.id, false).catch(() => {})
+      /* 设置里开了 OBS 联动就接上；连不上不影响会中任何功能 */
+      startObsSync()
     }
+    scheduleMemberRefresh()
     if (captions.value) await startCaptionFeed()
 
     const feed = await API.fetchSubtitles(current.id, 0).catch(() => ({ items: [], cursor: 0 }))
@@ -361,8 +705,14 @@ async function load() {
 
     /* 实时字幕走事件流；连不上再降级成 5 秒轮询 */
     startEvents()
+    startHeartbeat()
+    reportEvent('join')
   } catch (e) {
-    error.value = e.message
+    /* 进房、开麦、签发凭证这些失败多半是到语音服务的网络不通，给出可操作的提示 */
+    const raw = String((e && e.message) || '进入会议失败')
+    error.value = /进房|麦克风|凭证|网络|账号服务/.test(raw)
+      ? `${raw}，请检查网络或代理后重试`
+      : raw
     meeting.value = null
     teardown()
   } finally {
@@ -401,6 +751,53 @@ function startEvents() {
       if (isHost.value || !meeting.value) return
       meeting.value = { ...meeting.value, recording: Boolean(payload.recording) }
     },
+    onMember(payload) {
+      if (!payload) return
+      const mine = payload.userId === localUserId
+      if (mine) {
+        if (payload.action === 'mute') {
+          /* v5 没有 muteLocalAudio，静音统一走 updateLocalAudio({ mute }) */
+          if (trtc) trtc.updateLocalAudio({ mute: true }).catch(() => {})
+          selfMuted.value = true
+          participants.value = participants.value.map((item) =>
+            item.id === localUserId ? { ...item, muted: true } : item
+          )
+          showToast({ message: '主持人已将你静音', tone: 'warning' })
+        } else if (payload.action === 'kick') {
+          showToast({ message: '你已被主持人移出会议', tone: 'warning' })
+          leaveMeeting()
+        }
+        return
+      }
+      if (payload.action === 'mute') {
+        participants.value = participants.value.map((item) =>
+          item.id === payload.userId ? { ...item, muted: true } : item
+        )
+      } else if (payload.action === 'kick') {
+        participants.value = participants.value.filter((item) => item.id !== payload.userId)
+        if (tracks.has(payload.userId)) stopTrack(payload.userId).catch(() => {})
+      }
+    },
+    onMeeting(payload) {
+      if (!payload || payload.status !== 'ended_unexpected') return
+      const id = meeting.value && meeting.value.id
+      finishRecording().catch(() => {})
+      teardown()
+      armedMeeting.clear()
+      showToast({
+        message:
+          payload.reason === 'host_offline'
+            ? '主持人掉线超过 60 秒，会议已结束'
+            : '会议达到 4 小时上限，已自动结束',
+        tone: 'warning'
+      })
+      if (id) {
+        activeMeeting.set(id)
+        router.push(`/meetings/${id}`)
+      } else {
+        router.push('/')
+      }
+    },
     onOpen() {
       opened = true
       stopPollingFallback()
@@ -432,15 +829,17 @@ function stopPollingFallback() {
 }
 
 async function toggleMute() {
-  if (!trtc || !roomReady.value) return
+  if (!trtc || !micReady.value) return
   const next = !selfMuted.value
   try {
-    if (next) await trtc.muteLocalAudio()
-    else await trtc.unmuteLocalAudio()
+    /* v5 的静音 / 取消静音都走 updateLocalAudio({ mute })，不再有 muteLocalAudio */
+    await trtc.updateLocalAudio({ mute: next })
     selfMuted.value = next
     participants.value = participants.value.map((item) =>
       item.id === localUserId ? { ...item, muted: next } : item
     )
+    playTone(next ? 'mute' : 'join')
+    reportEvent(next ? 'mute' : 'unmute')
     showToast({
       message: next ? '已静音，其他人听不到你' : '已取消静音',
       tone: next ? 'warning' : 'success'
@@ -452,7 +851,7 @@ async function toggleMute() {
 
 /* 降噪：切 WebRTC 3A 里的噪声抑制，作用在本地上行音轨上，不额外产生费用 */
 async function toggleDenoise() {
-  if (!trtc || !roomReady.value) return
+  if (!trtc || !micReady.value) return
   const next = !denoiseOn.value
   try {
     await trtc.updateLocalAudio({ option: { noiseSuppression: next } })
@@ -465,31 +864,35 @@ async function toggleDenoise() {
 }
 
 /* 设备：会中换麦克风 / 扬声器，都落在真实设备上 */
+async function loadDeviceLists() {
+  const [mics, speakers] = await Promise.all([
+    TRTC.getMicrophoneList(true),
+    TRTC.getSpeakerList(true)
+  ])
+  micList.value = mics.map((item, index) => ({
+    label: item.label || `麦克风 ${index + 1}`,
+    value: item.deviceId
+  }))
+  speakerList.value = speakers.map((item, index) => ({
+    label: item.label || `扬声器 ${index + 1}`,
+    value: item.deviceId
+  }))
+  const savedMic = loadSettings().mic
+  if (!currentMic.value) {
+    currentMic.value = micList.value.some((item) => item.value === savedMic)
+      ? savedMic
+      : (micList.value[0] && micList.value[0].value) || ''
+  }
+  if (!currentSpeaker.value) {
+    currentSpeaker.value = (speakerList.value[0] && speakerList.value[0].value) || ''
+  }
+}
+
 async function openDevices() {
   deviceOpen.value = true
   deviceLoading.value = true
   try {
-    const [mics, speakers] = await Promise.all([
-      TRTC.getMicrophoneList(true),
-      TRTC.getSpeakerList(true)
-    ])
-    micList.value = mics.map((item, index) => ({
-      label: item.label || `麦克风 ${index + 1}`,
-      value: item.deviceId
-    }))
-    speakerList.value = speakers.map((item, index) => ({
-      label: item.label || `扬声器 ${index + 1}`,
-      value: item.deviceId
-    }))
-    const savedMic = loadSettings().mic
-    if (!currentMic.value) {
-      currentMic.value = micList.value.some((item) => item.value === savedMic)
-        ? savedMic
-        : (micList.value[0] && micList.value[0].value) || ''
-    }
-    if (!currentSpeaker.value) {
-      currentSpeaker.value = (speakerList.value[0] && speakerList.value[0].value) || ''
-    }
+    await loadDeviceLists()
   } catch (e) {
     showToast({ message: `读取设备失败：${e.message}`, tone: 'error' })
   } finally {
@@ -497,12 +900,69 @@ async function openDevices() {
   }
 }
 
+/* 热插拔：插拔耳机 / 拔掉 USB 麦克风后自动重选，避免会中突然没有声音 */
+let deviceTimer = null
+
+function scheduleDeviceRefresh() {
+  if (deviceTimer) return
+  deviceTimer = setTimeout(() => {
+    deviceTimer = null
+    recordDiagnostic('device', '检测到设备热插拔，重新枚举输入输出')
+    refreshDeviceLists()
+  }, 600)
+}
+
+async function refreshDeviceLists() {
+  if (!roomReady.value) return
+  try {
+    await loadDeviceLists()
+  } catch (e) {
+    return
+  }
+  const micGone = currentMic.value && !micList.value.some((item) => item.value === currentMic.value)
+  const speakerGone =
+    currentSpeaker.value && !speakerList.value.some((item) => item.value === currentSpeaker.value)
+
+  if (micGone) {
+    const fallback = (micList.value[0] && micList.value[0].value) || ''
+    currentMic.value = fallback
+    if (fallback && trtc && micReady.value) {
+      await trtc.updateLocalAudio({ option: { microphoneId: fallback } }).catch(() => {})
+      reportEvent('device', { detail: '麦克风被拔掉，已自动切换到可用设备' })
+      showToast({ message: '麦克风已断开，已自动切换到可用设备', tone: 'warning' })
+    }
+  }
+  if (speakerGone) {
+    const fallback = (speakerList.value[0] && speakerList.value[0].value) || ''
+    currentSpeaker.value = fallback
+    if (fallback) {
+      await TRTC.setCurrentSpeaker(fallback).catch(() => {})
+      reportEvent('device', { detail: '扬声器被拔掉，已自动切换到默认设备' })
+      showToast({ message: '扬声器已断开，已自动切换到默认设备', tone: 'warning' })
+    }
+  }
+}
+
+/* 扬声器测试：把测试音真正送到选中的输出设备上 */
+async function testSpeaker() {
+  const mode = await playTestTone(currentSpeaker.value)
+  if (mode === 'none') {
+    showToast({ message: '当前环境不支持播放测试音', tone: 'warning' })
+    return
+  }
+  showToast({
+    message: mode === 'sink' ? '正在播放测试音，能听到就说明输出正常' : '当前环境只能从默认扬声器播放',
+    tone: mode === 'sink' ? 'success' : 'warning'
+  })
+}
+
 async function switchMic(deviceId) {
-  if (!trtc || !roomReady.value || !deviceId) return
+  if (!trtc || !micReady.value || !deviceId) return
   try {
     await trtc.updateLocalAudio({ option: { microphoneId: deviceId } })
     currentMic.value = deviceId
     saveSettings({ mic: deviceId })
+    reportEvent('device', { detail: '切换了输入设备' })
     /* 主持人正在录自己的麦克风：换设备就另起一段，旧的一路当场定格 */
     if (isHost.value && recording.value && tracks.has(localUserId)) {
       await stopTrack(localUserId).catch(() => {})
@@ -541,11 +1001,70 @@ function nextPart(pid) {
 function refreshTrackStats() {
   let uploaded = 0
   let lost = 0
+  let silent = 0
+  let pending = 0
   tracks.forEach((state) => {
     uploaded += state.uploaded
     lost += state.lost
+    silent += state.silent || 0
+    pending += state.pending.length
   })
-  trackStats.value = { live: tracks.size, uploaded, lost }
+  trackStats.value = { live: tracks.size, uploaded, lost, pending, silent }
+}
+
+/* 空场判断：每路音轨挂一个分析器，分片到达时看这 8 秒的峰值
+ * 低于阈值只推进时间轴、不上传音频，首片永远上传（保住 webm 头） */
+const SILENCE_PEAK = 0.012
+
+function createMeter(stream) {
+  const Ctor = window.AudioContext || window.webkitAudioContext
+  if (!Ctor || !stream) return null
+  try {
+    const ctx = new Ctor()
+    const source = ctx.createMediaStreamSource(stream)
+    const analyser = ctx.createAnalyser()
+    analyser.fftSize = 2048
+    source.connect(analyser)
+    return { ctx, analyser, data: new Float32Array(analyser.fftSize), peak: 0 }
+  } catch (e) {
+    return null
+  }
+}
+
+function sampleMeter(state) {
+  const meter = state.meter
+  if (!meter) return
+  meter.analyser.getFloatTimeDomainData(meter.data)
+  let peak = 0
+  for (let i = 0; i < meter.data.length; i += 1) {
+    const value = Math.abs(meter.data[i])
+    if (value > peak) peak = value
+  }
+  if (peak > meter.peak) meter.peak = peak
+}
+
+/* 取走这一片的峰值并清零，顺带判断是否静音 */
+function takeSilence(state, seq) {
+  const meter = state.meter
+  if (!meter || seq === 0) return false
+  const peak = meter.peak
+  meter.peak = 0
+  return peak < SILENCE_PEAK
+}
+
+function disposeMeter(state) {
+  if (state.meterTimer) {
+    clearInterval(state.meterTimer)
+    state.meterTimer = 0
+  }
+  if (state.meter) {
+    try {
+      state.meter.ctx.close()
+    } catch (e) {
+      /* 分析器已关闭时忽略 */
+    }
+    state.meter = null
+  }
 }
 
 /* 开一路录音：每 CHUNK_MS 切一片立刻上传，服务端按 (pid, part, seq) 串成同一个文件 */
@@ -565,11 +1084,22 @@ function startTrack(pid, stream, { remote = false } = {}) {
     meetingId,
     part: nextPart(pid),
     offsetMs: Math.round(elapsed.value * 1000),
+    /* 墙钟起点：与 OBS 录制起点对齐用，会后合成画面时靠它算偏移 */
+    startedAtMs: Date.now(),
     startedAt: Date.now(),
     seq: 0,
     uploaded: 0,
     lost: 0,
-    queue: Promise.resolve(),
+    /* 已上传/跳过的累计时长：服务端据此算音轨时长，静音分片也能保持时间轴连续 */
+    sentMs: 0,
+    silent: 0,
+    meter: null,
+    meterTimer: 0,
+    /* 待传分片：按 seq 有序，失败退避重试，网络恢复后从断点继续 */
+    pending: [],
+    pumping: false,
+    stalled: false,
+    retryTimer: null,
     chunks: [],
     recorder: null
   }
@@ -583,30 +1113,124 @@ function startTrack(pid, stream, { remote = false } = {}) {
   }
   recorder.start(CHUNK_MS)
   state.recorder = recorder
+  /* 分析器每 500 ms 采一次峰值，分片到达时判断这 8 秒有没有人说话 */
+  state.meter = createMeter(stream)
+  if (state.meter) {
+    state.meterTimer = setInterval(() => sampleMeter(state), 500)
+  }
   tracks.set(pid, state)
   refreshTrackStats()
   return state
 }
 
-/* 上传队列串行：一片一片发，断网只丢当前这片，不阻塞后面的分片 */
+/* 分片串行上传且保序：服务端按 (pid, part, seq) 幂等落盘，
+ * 所以重传同一片不会写重，但顺序不能乱——断点没传上去就停在这里等。
+ * 空场分片（这一片几乎没声音）只发元数据，不传音频，节省流量与存储 */
 function enqueueChunk(state, blob) {
   const seq = state.seq
   state.seq += 1
-  state.queue = state.queue.then(async () => {
-    try {
-      await API.uploadAssetChunk(state.meetingId, blob, {
-        pid: state.pid,
-        part: state.part,
-        offsetMs: state.offsetMs,
-        durationMs: CHUNK_MS,
-        seq
-      })
-      state.uploaded += 1
-    } catch (e) {
-      state.lost += 1
+  state.sentMs += CHUNK_MS
+  const silent = takeSilence(state, seq)
+  if (silent) state.silent += 1
+  state.pending.push({ blob: silent ? null : blob, seq, tries: 0, silent })
+  pumpUploads(state)
+}
+
+function pumpUploads(state) {
+  if (state.pumping || state.stalled) return
+  state.pumping = true
+  runQueue(state)
+}
+
+async function runQueue(state) {
+  try {
+    while (state.pending.length) {
+      const item = state.pending[0]
+      try {
+        const meta = {
+          pid: state.pid,
+          part: state.part,
+          offsetMs: state.offsetMs,
+          startedAtMs: state.startedAtMs,
+          durationMs: state.sentMs,
+          seq: item.seq
+        }
+        if (item.silent) {
+          await API.advanceSilentChunk(state.meetingId, meta)
+        } else {
+          await API.uploadAssetChunk(state.meetingId, item.blob, meta)
+        }
+        state.pending.shift()
+        state.uploaded += 1
+        refreshTrackStats()
+      } catch (e) {
+        item.tries += 1
+        if (item.tries > CHUNK_RETRY_STEPS.length) {
+          /* 这一路先停住：分片留在队列里，网络恢复后继续，不按丢失计 */
+          state.stalled = true
+          refreshTrackStats()
+          return
+        }
+        scheduleRetry(state, CHUNK_RETRY_STEPS[item.tries - 1])
+        return
+      }
     }
-    refreshTrackStats()
+  } finally {
+    state.pumping = false
+  }
+}
+
+function scheduleRetry(state, delay) {
+  if (state.retryTimer) return
+  state.retryTimer = setTimeout(() => {
+    state.retryTimer = null
+    state.stalled = false
+    pumpUploads(state)
+  }, delay)
+}
+
+/* 网络恢复 / 重进房成功：重置重试次数，从断点继续传 */
+function resumeUploads() {
+  tracks.forEach((state) => {
+    if (state.retryTimer) {
+      clearTimeout(state.retryTimer)
+      state.retryTimer = null
+    }
+    state.stalled = false
+    state.pending.forEach((item) => {
+      item.tries = 0
+    })
+    pumpUploads(state)
   })
+}
+
+/* 停止录音时的收尾：尽量把队列传完，超过 FLUSH_MAX_MS 才把剩余分片记为丢失 */
+async function flushUploads(state) {
+  state.stalled = false
+  if (state.retryTimer) {
+    clearTimeout(state.retryTimer)
+    state.retryTimer = null
+  }
+  state.pending.forEach((item) => {
+    item.tries = 0
+  })
+  pumpUploads(state)
+  const deadline = Date.now() + FLUSH_MAX_MS
+  while ((state.pumping || state.pending.length) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    if (state.stalled) {
+      state.stalled = false
+      state.pending.forEach((item) => {
+        item.tries = 0
+      })
+      pumpUploads(state)
+    }
+  }
+  if (state.pending.length) {
+    state.lost += state.pending.length
+    state.pending = []
+    refreshTrackStats()
+  }
 }
 
 async function stopTrack(pid) {
@@ -623,7 +1247,9 @@ async function stopTrack(pid) {
   }
   /* 远端音轨归 TRTC 管，停掉会把别人的声音一起掐了 */
   if (!state.remote) state.stream.getTracks().forEach((track) => track.stop())
-  await state.queue
+  disposeMeter(state)
+  /* 收尾时把待传分片尽量补齐，实在传不完才计丢失 */
+  await flushUploads(state)
   refreshTrackStats()
 
   if (state.chunks.length && window.voxnote && window.voxnote.recording) {
@@ -670,6 +1296,96 @@ function scheduleRemoteAttach(pid) {
   })
 }
 
+/* ---------- OBS 联动（单向：OBS → 声笺）----------
+ * OBS 只录画面，音频仍由声笺按人分轨负责，这样不受 OBS 六条音轨的限制。
+ * OBS 开始 → 声笺开始；暂停/恢复 → 各路 MediaRecorder 跟着暂停/恢复；
+ * 停止 → 收尾上传。OBS 没开或密码错时静默降级为手动录音。 */
+function pauseAllTracks() {
+  tracks.forEach((state) => {
+    const recorder = state.recorder
+    if (recorder && recorder.state === 'recording') recorder.pause()
+  })
+  recordingPaused.value = true
+}
+
+function resumeAllTracks() {
+  tracks.forEach((state) => {
+    const recorder = state.recorder
+    if (recorder && recorder.state === 'paused') recorder.resume()
+  })
+  recordingPaused.value = false
+}
+
+async function handleObsState(payload) {
+  const action = payload && payload.action
+  if (!action) return
+
+  if (action === 'started') {
+    obsRecording.value = true
+    /* 只是连上后补查到的“正在录制”，录音已经在跑就不重复开 */
+    if (payload.snapshot && tracks.size) return
+    reportEvent('obs_record', {
+      detail: payload.path ? `OBS 开始录制：${payload.path}` : 'OBS 开始录制，声笺同步开录'
+    })
+    if (!tracks.size) await startRecording({ fromObs: true })
+    return
+  }
+
+  if (action === 'paused') {
+    if (!tracks.size) return
+    pauseAllTracks()
+    reportEvent('obs_record', { detail: 'OBS 暂停录制，声笺同步暂停' })
+    return
+  }
+
+  if (action === 'resumed') {
+    if (!tracks.size) return
+    resumeAllTracks()
+    reportEvent('obs_record', { detail: 'OBS 恢复录制，声笺同步恢复' })
+    return
+  }
+
+  if (action === 'stopped') {
+    obsRecording.value = false
+    recordingPaused.value = false
+    if (!tracks.size) return
+    reportEvent('obs_record', { detail: 'OBS 停止录制，声笺同步收尾' })
+    await stopRecording({ silent: true })
+    showToast({ message: 'OBS 已停止录制，音轨已完成上传', tone: 'success' })
+  }
+}
+
+function startObsSync() {
+  const cfg = loadSettings()
+  if (!cfg.obsSync || !isHost.value || obsBridge) return
+  obsBridge = createObsBridge({
+    port: Number(cfg.obsPort) || 4455,
+    password: cfg.obsPassword || '',
+    onState: (payload) => {
+      handleObsState(payload).catch(() => {})
+    },
+    onStatus: (next, detail) => {
+      obsStatus.value = next
+      if (next === 'connected') {
+        showToast({ message: '已连上 OBS，录制状态将自动同步', tone: 'info' })
+      } else if (next === 'error' && detail) {
+        /* 联动不可用时只提醒一次，录音仍可手动开启 */
+        showToast({ message: `OBS 联动不可用：${detail}`, tone: 'warning' })
+      }
+    }
+  })
+  obsBridge.start()
+}
+
+function stopObsSync() {
+  if (!obsBridge) return
+  obsBridge.stop()
+  obsBridge = null
+  obsStatus.value = 'idle'
+  obsRecording.value = false
+  recordingPaused.value = false
+}
+
 /* 主持人自己这一路：单独采集麦克风，固定单声道，后续做 16 kHz 识别不用再降混 */
 async function startOwnTrack() {
   const stream = await navigator.mediaDevices.getUserMedia({
@@ -681,7 +1397,7 @@ async function startOwnTrack() {
   return startTrack(localUserId, stream)
 }
 
-async function startRecording() {
+async function startRecording({ fromObs = false } = {}) {
   if (!isHost.value || !meeting.value) return
   if (tracks.size) return
   if (typeof MediaRecorder === 'undefined') {
@@ -696,7 +1412,10 @@ async function startRecording() {
       if (item.id !== localUserId) scheduleRemoteAttach(item.id)
     })
     await API.setRecording(meeting.value.id, true).catch(() => {})
-    showToast({ message: '录音已开始，按参会者分轨边录边传', tone: 'success' })
+    showToast({
+      message: fromObs ? 'OBS 开始录制，声笺已同步开始录音' : '录音已开始，按参会者分轨边录边传',
+      tone: 'success'
+    })
   } catch (e) {
     recording.value = false
     showToast({ message: `录音启动失败：${e.message}`, tone: 'error' })
@@ -713,7 +1432,7 @@ async function stopRecording({ silent = false } = {}) {
   const lost = stopped.reduce((sum, item) => sum + (item ? item.lost : 0), 0)
   showToast(
     lost
-      ? { message: `录音已停止，已上传 ${uploaded} 个分片，${lost} 个因网络丢失`, tone: 'warning' }
+      ? { message: `录音已停止，已上传 ${uploaded} 个分片，${lost} 个重试后仍未上传`, tone: 'warning' }
       : { message: `录音已停止，共上传 ${uploaded} 个分片`, tone: 'success' }
   )
 }
@@ -730,7 +1449,9 @@ async function toggleRecording() {
   await startRecording()
 }
 
-/* 实时字幕：桌面端用本机离线识别，逐句落到字幕列表并同步给其他参会者 */
+/* 实时字幕：桌面端用本机离线识别，逐句落到字幕列表并同步给其他参会者
+ * 识别结果先以草稿上屏（本机先看到），DRAFT_SETTLE_MS 内没有变化才落定并写入服务端，
+ * 这样既能让本机逐句即时可见，也不会把中间结果一条条刷到服务端和别人的屏幕上 */
 function appendCaption(data) {
   if (!data || !data.text) return
   const text = String(data.text).trim()
@@ -740,23 +1461,42 @@ function appendCaption(data) {
     pid: localUserId,
     t: Math.round(elapsed.value * 10) / 10,
     text,
-    draft: Number(data.confidence) < 0.6
+    /* 识别器给了低置信度也按草稿样式显示，方便说话人自己留意 */
+    draft: true,
+    confidence: Number(data.confidence)
   }
   subs.value = subs.value.concat([item]).slice(-40)
   scrollSubs()
+  updateLag(item)
 
-  /* 串行写入，避免并发 POST 把字幕顺序写乱；写失败就把指纹放开，事件流补齐时还能再显示 */
-  const key = captionKey(item)
-  rememberCaption(item)
+  const timer = setTimeout(() => settleCaption(item), DRAFT_SETTLE_MS)
+  settleTimers.set(item.id, timer)
+}
+
+/* 落定：草稿样式转正，串行写入服务端；写失败放开指纹，事件流补齐时还能再显示 */
+function settleCaption(item) {
+  settleTimers.delete(item.id)
+  const target = { pid: item.pid, t: item.t, text: item.text }
+  subs.value = subs.value.map((sub) =>
+    sub.id === item.id ? { ...sub, draft: Number(item.confidence) < 0.6 } : sub
+  )
+
+  const key = captionKey(target)
+  rememberCaption(target)
   subPosting = subPosting
     .then(() =>
       API.appendSubtitles(meeting.value.id, [
-        { pid: item.pid, t: item.t, text: item.text, draft: item.draft }
+        { ...target, draft: Number(item.confidence) < 0.6 }
       ])
     )
     .catch(() => {
       seenCaptions.delete(key)
     })
+}
+
+function clearSettleTimers() {
+  settleTimers.forEach((timer) => clearTimeout(timer))
+  settleTimers.clear()
 }
 
 async function startCaptionFeed() {
@@ -773,6 +1513,8 @@ async function startCaptionFeed() {
 }
 
 async function stopCaptionFeed() {
+  /* 关字幕前把还没落定的草稿立刻落定，别让最后一句丢掉 */
+  flushDrafts()
   if (captionUnsubscribe) {
     captionUnsubscribe()
     captionUnsubscribe = null
@@ -780,6 +1522,15 @@ async function stopCaptionFeed() {
   if (window.voxnote && window.voxnote.captions) {
     await window.voxnote.captions.stop().catch(() => {})
   }
+}
+
+function flushDrafts() {
+  settleTimers.forEach((timer, id) => {
+    clearTimeout(timer)
+    const item = subs.value.find((sub) => sub.id === id)
+    if (item) settleCaption(item)
+  })
+  settleTimers.clear()
 }
 
 async function setCaptions(next) {
@@ -831,16 +1582,72 @@ async function toggleLock() {
   }
 }
 
+/* 会中事件上报：录音缺口归因靠这些记录，失败不影响会议本身 */
+function reportEvent(type, body) {
+  const current = meeting.value
+  if (!current || !current.id) return
+  API.reportEvent(current.id, { pid: localUserId, t: elapsed.value, type, body }).catch(() => {})
+}
+
+/* 主持人心跳：服务端 60 秒收不到就判掉线并结束会议 */
+function startHeartbeat() {
+  stopHeartbeat()
+  const id = meeting.value && meeting.value.id
+  if (!id || !isHost.value) return
+  API.heartbeat(id).catch(() => {})
+  heartbeatTimer = setInterval(() => API.heartbeat(id).catch(() => {}), 20000)
+}
+
+function stopHeartbeat() {
+  if (heartbeatTimer) clearInterval(heartbeatTimer)
+  heartbeatTimer = null
+}
+
+/* 主持人管理：静音 / 移出，被操作端通过事件流收到通知 */
+async function manageMember(person, action) {
+  if (!meeting.value || !isHost.value) return
+  try {
+    await API.manageMember(meeting.value.id, { action, userId: person.id })
+  } catch (e) {
+    showToast({ message: e.message, tone: 'error' })
+  }
+}
+
+function handleOffline() {
+  beginReconnect()
+}
+
+/* 网络恢复：先续传录音分片，重连状态交给 SDK 自己回调 */
+function handleOnline() {
+  resumeUploads()
+}
+
 function teardown() {
   stopCaptionFeed()
   stopEvents()
   stopPollingFallback()
+  stopHeartbeat()
+  stopObsSync()
+  if (memberTimer) {
+    clearTimeout(memberTimer)
+    memberTimer = null
+  }
+  /* 离开会议或结束时必须停掉自愈，否则会一直重进房 */
+  if (reconnectTimer) clearTimeout(reconnectTimer)
+  reconnectTimer = null
+  reconnectStartedAt = 0
+  reconnectAttempt = 0
+  clearSettleTimers()
   remoteTimers.forEach((timer) => clearTimeout(timer))
   remoteTimers.clear()
+  reportEvent('leave')
   if (!trtc) return
   const current = trtc
   trtc = null
   roomReady.value = false
+  micReady.value = false
+  micOpening.value = false
+  joinedOnce = false
   Promise.resolve()
     .then(() => current.exitRoom())
     .catch(() => {})
@@ -883,7 +1690,13 @@ async function endMeeting() {
   }
   try {
     await API.endMeeting(current.id, elapsed.value)
-    showToast({ message: '会议已结束，录音与文字稿已保存', tone: 'success' })
+    /* 录音资产都在服务端，结束后直接把会后识别任务排上，由主持人这台设备领任务 */
+    try {
+      await API.rerunAsr(current.id)
+      showToast({ message: '会议已结束，会后识别已排队', tone: 'success' })
+    } catch (e) {
+      showToast({ message: '会议已结束，录音与文字稿已保存', tone: 'success' })
+    }
   } catch (e) {
     showToast({ message: `结束会议失败：${e.message}`, tone: 'error' })
   }
@@ -894,12 +1707,33 @@ async function endMeeting() {
 let timers = []
 onMounted(() => {
   load()
-  timers = [setInterval(() => { if (meeting.value) elapsed.value += 1 }, 1000)]
+  timers = [
+    setInterval(() => {
+      if (!meeting.value) return
+      elapsed.value += 1
+      /* 15 秒没有新字幕就认为没有延迟可报，避免提示常挂 */
+      if (lastCaptionAt && Date.now() - lastCaptionAt > 15000) captionLag.value = 0
+    }, 1000)
+  ]
+  window.addEventListener('offline', handleOffline)
+  window.addEventListener('online', handleOnline)
+  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+    navigator.mediaDevices.addEventListener('devicechange', scheduleDeviceRefresh)
+  }
 })
 
 onBeforeUnmount(() => {
   timers.forEach((timer) => clearInterval(timer))
   timers = []
+  window.removeEventListener('offline', handleOffline)
+  window.removeEventListener('online', handleOnline)
+  if (navigator.mediaDevices && navigator.mediaDevices.removeEventListener) {
+    navigator.mediaDevices.removeEventListener('devicechange', scheduleDeviceRefresh)
+  }
+  if (deviceTimer) {
+    clearTimeout(deviceTimer)
+    deviceTimer = null
+  }
   if (tracks.size) stopRecording({ silent: true }).catch(() => {})
   teardown()
 })
@@ -938,7 +1772,7 @@ onBeforeUnmount(() => {
 
   <div v-if="loading" class="state-panel">
     <span class="spinner" />
-    <span>正在接入会议…</span>
+    <span>{{ joinStage }}</span>
   </div>
 
   <div v-else-if="error" class="state-panel error">
@@ -990,13 +1824,22 @@ onBeforeUnmount(() => {
       <FpCard class="glass-card is-flush subs-panel reveal" :bordered="false" shadow="never">
         <div class="subs-head">
           <FpSegmented v-model="tab" :items="tabItems" size="sm" />
+          <FpTag v-if="lagVisible" type="warning" size="sm">
+            字幕延迟 {{ captionLag.toFixed(1) }} s
+          </FpTag>
           <div class="subs-switch">
             <span class="text-dim">字幕</span>
             <FpSwitch :model-value="captions" size="sm" @update:model-value="setCaptions" />
           </div>
         </div>
 
-        <div v-if="tab === 'subs'" ref="subListRef" class="subs-list" :style="{ fontSize: `${captionSize}px` }">
+        <div
+          v-if="tab === 'subs'"
+          ref="subListRef"
+          class="subs-list"
+          :class="`pos-${captionPos}`"
+          :style="{ fontSize: `${captionSize}px` }"
+        >
           <template v-if="captions">
             <div v-for="item in subs" :key="item.id" class="sub-item">
               <div class="avatar" :style="{ '--c': pById(item.pid).c }">
@@ -1029,6 +1872,10 @@ onBeforeUnmount(() => {
             <span class="ico-slot" :style="{ color: item.muted ? 'var(--color-text-tertiary)' : 'var(--color-accent)' }">
               <Icon :name="item.muted ? 'mic-off' : 'mic'" :size="15" />
             </span>
+            <div v-if="isHost && item.id !== localUserId" class="member-actions">
+              <button type="button" class="link-btn" @click="manageMember(item, 'mute')">静音</button>
+              <button type="button" class="link-btn danger" @click="manageMember(item, 'kick')">移出</button>
+            </div>
           </div>
         </div>
 
@@ -1036,15 +1883,15 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="ctrlbar">
-      <button type="button" class="ctrl" :class="{ active: selfMuted }" :disabled="!roomReady" @click="toggleMute">
+      <button type="button" class="ctrl" :class="{ active: selfMuted }" :disabled="!micReady" @click="toggleMute">
         <span class="ctrl-ico"><Icon :name="selfMuted ? 'mic-off' : 'mic'" :size="20" /></span>
-        <span>{{ selfMuted ? '已静音' : '静音' }}</span>
+        <span>{{ micOpening ? '打开麦克风…' : selfMuted ? '已静音' : '静音' }}</span>
       </button>
-      <button type="button" class="ctrl" :class="{ active: denoiseOn }" :disabled="!roomReady" @click="toggleDenoise">
+      <button type="button" class="ctrl" :class="{ active: denoiseOn }" :disabled="!micReady" @click="toggleDenoise">
         <span class="ctrl-ico"><Icon name="headphones" :size="20" /></span>
         <span>降噪</span>
       </button>
-      <button type="button" class="ctrl" :disabled="!roomReady" @click="openDevices">
+      <button type="button" class="ctrl" :disabled="!micReady" @click="openDevices">
         <span class="ctrl-ico"><Icon name="sliders" :size="20" /></span>
         <span>设备</span>
       </button>
@@ -1080,7 +1927,7 @@ onBeforeUnmount(() => {
           }"
         />
         <span v-if="isHost">
-          {{ recording ? `录音中 · ${trackStats.live} 路音轨` : '录音已停止 · 参会者仍可继续' }}
+          {{ recording ? `录音中 · ${trackStats.live} 路音轨${trackStats.pending ? ` · 待传 ${trackStats.pending}` : ''}${trackStats.silent ? ` · 静音跳过 ${trackStats.silent}` : ''}` : '录音已停止 · 参会者仍可继续' }}
         </span>
         <span v-else>
           {{ recordingOn ? '主持人正在录音 · 你这边无需上传' : '本场未录音' }}
@@ -1108,8 +1955,9 @@ onBeforeUnmount(() => {
     </div>
     <div class="label">邀请链接</div>
     <FpInput v-model="inviteLink" readonly />
+    <div v-if="inviteQr" class="invite-qr" v-html="inviteQr" />
     <p class="modal-note" style="margin: 12px 0 0">
-      {{ locked ? '当前已锁定会议，需先解除锁定对方才能加入。' : '对方把链接粘贴到首页的「加入会议」即可入会。' }}
+      手机扫码直接进入；{{ locked ? '当前已锁定会议，需先解除锁定对方才能加入。' : '也可以用会议号在首页「加入会议」入会。' }}
     </p>
     <template #footer>
       <FpButton variant="ghost" @click="inviteOpen = false">关闭</FpButton>
@@ -1152,6 +2000,11 @@ onBeforeUnmount(() => {
         placeholder="选择扬声器"
         @update:model-value="switchSpeaker"
       />
+      <div class="device-actions">
+        <FpButton size="sm" variant="glass" @click="testSpeaker">
+          <Icon name="volume-2" :size="14" />测试扬声器
+        </FpButton>
+      </div>
     </template>
     <template #footer>
       <FpButton variant="ghost" @click="deviceOpen = false">关闭</FpButton>
@@ -1177,3 +2030,39 @@ onBeforeUnmount(() => {
     </template>
   </FpModal>
 </template>
+
+<style scoped>
+.member-actions {
+  display: flex;
+  gap: 10px;
+  margin-left: 8px;
+}
+.member-actions .link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 12px;
+  color: var(--color-accent);
+  cursor: pointer;
+}
+.member-actions .link-btn.danger { color: var(--color-danger); }
+.device-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+/* 二维码用白色底，深色主题下也能正常扫 */
+.invite-qr {
+  display: flex;
+  justify-content: center;
+  margin: 14px 0 0;
+  padding: 12px;
+  border-radius: 16px;
+  background: #fff;
+}
+.invite-qr :deep(svg) {
+  width: 168px;
+  height: 168px;
+  display: block;
+}
+</style>

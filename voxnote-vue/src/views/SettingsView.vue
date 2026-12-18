@@ -6,6 +6,8 @@ import PageHeader from '../components/PageHeader.vue'
 import { themeModel, themeItems } from '../composables/useAppTheme'
 import { listAudioInputs } from '../utils/audio'
 import { displayName } from '../data/auth'
+import { API, API_BASE } from '../data/api'
+import { exportDiagnostics as exportDiagnosticLog } from '../data/diagnostics'
 import { SETTINGS_DEFAULTS, loadSettings, saveSettings } from '../data/settings'
 
 const router = useRouter()
@@ -23,6 +25,8 @@ watch(
 )
 
 const micOptions = ref([{ label: '系统默认麦克风', value: 'default' }])
+/* 桌面端版本号：检查更新用真实值，网页版没有这个接口 */
+const appInfo = ref(null)
 
 onMounted(async () => {
   try {
@@ -39,7 +43,34 @@ onMounted(async () => {
   if (!micOptions.value.some((item) => item.value === settings.mic)) {
     settings.mic = micOptions.value[0].value
   }
+  if (window.voxnote && window.voxnote.getAppInfo) {
+    try {
+      appInfo.value = await window.voxnote.getAppInfo()
+    } catch (e) {
+      /* 拿不到版本号时按网页版处理 */
+    }
+  }
+  /* 保留策略以服务端为准：巡检清理按账号存的天数执行，本地只是镜像 */
+  try {
+    const remote = await API.fetchMySettings()
+    const days = Number(remote.retentionDays) || 0
+    settings.retention = days === 0 ? 'forever' : String(days)
+  } catch (e) {
+    /* 离线时沿用本地设置 */
+  }
 })
+
+/* 改保留天数即同步服务端；失败时明确提示，避免以为已经生效 */
+watch(
+  () => settings.retention,
+  async (value) => {
+    try {
+      await API.saveMySettings(value === 'forever' ? 0 : Number(value) || 90)
+    } catch (e) {
+      showToast({ message: '保留策略未能同步到服务端，到期清理可能不生效', tone: 'warning' })
+    }
+  }
+)
 
 const retentionOptions = [
   { label: '30 天', value: '30' },
@@ -71,12 +102,57 @@ function clearCache() {
   showToast({ message: '已清理 128 MB 本地缓存', tone: 'success' })
 }
 
-function checkUpdate() {
-  showToast({ message: '当前已是最新版本 0.1.0', tone: 'info' })
+/* 检查更新：桌面端读服务端 update.json，有新版可下载安装；网页版随服务端发布 */
+const updateInfo = ref(null)
+const installing = ref(false)
+
+async function checkUpdate() {
+  if (!settings.autoUpdate) {
+    showToast({ message: '自动更新已关闭，可手动到官网下载新版本', tone: 'info' })
+    return
+  }
+  try {
+    const info = window.voxnote && window.voxnote.getAppInfo
+      ? await window.voxnote.getAppInfo()
+      : null
+    appInfo.value = info
+    if (!window.voxnote || !window.voxnote.update) {
+      showToast({ message: '网页版随服务端更新，刷新页面即为最新', tone: 'info' })
+      return
+    }
+    const result = await window.voxnote.update.check(API_BASE)
+    if (!result || !result.available) {
+      updateInfo.value = null
+      showToast({ message: `当前版本 ${info.version}，已是最新`, tone: 'info' })
+      return
+    }
+    updateInfo.value = result
+    showToast({ message: `发现新版本 ${result.version}，可下载安装`, tone: 'success' })
+  } catch (e) {
+    showToast({ message: `检查更新失败：${e.message}`, tone: 'error' })
+  }
 }
 
-function exportDiagnostics() {
-  showToast({ message: '诊断日志已导出到下载目录', tone: 'success' })
+async function installUpdate() {
+  if (!updateInfo.value || installing.value) return
+  installing.value = true
+  try {
+    await window.voxnote.update.install(updateInfo.value.url)
+    showToast({ message: '安装包已下载，正在启动安装程序…', tone: 'success' })
+  } catch (e) {
+    showToast({ message: `下载安装包失败：${e.message}`, tone: 'error' })
+  } finally {
+    installing.value = false
+  }
+}
+
+async function exportDiagnostics() {
+  try {
+    const fileName = await exportDiagnosticLog()
+    showToast({ message: `诊断日志已导出：${fileName}`, tone: 'success' })
+  } catch (e) {
+    showToast({ message: `诊断日志导出失败：${e.message}`, tone: 'error' })
+  }
 }
 
 function openPolicy(name) {
@@ -197,6 +273,34 @@ function openPolicy(name) {
 
     <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
       <div class="card-head">
+        <h2>OBS 联动</h2>
+      </div>
+      <div class="settings-row">
+        <div class="settings-label">跟随 OBS 录制</div>
+        <div class="settings-control">
+          <FpSwitch v-model="settings.obsSync" size="sm" />
+        </div>
+      </div>
+      <div v-if="settings.obsSync" class="settings-row">
+        <div class="settings-label">WebSocket 端口</div>
+        <div class="settings-control">
+          <FpInput v-model="settings.obsPort" size="sm" placeholder="4455" />
+        </div>
+      </div>
+      <div v-if="settings.obsSync" class="settings-row">
+        <div class="settings-label">WebSocket 密码</div>
+        <div class="settings-control">
+          <FpInput v-model="settings.obsPassword" size="sm" placeholder="OBS 里设置的密码" />
+        </div>
+      </div>
+      <p v-if="settings.obsSync" class="obs-tip">
+        OBS 只负责录画面，音频仍由声笺按人分轨、边录边传。OBS 28 及以上：工具 → WebSocket
+        服务器设置 → 启用，端口默认 4455；点录制/暂停/停止会同步到会中录音。
+      </p>
+    </FpCard>
+
+    <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
+      <div class="card-head">
         <h2>数据与存储</h2>
       </div>
       <div class="settings-row">
@@ -234,6 +338,15 @@ function openPolicy(name) {
         <div class="settings-label">版本与更新</div>
         <div class="settings-control">
           <FpButton size="sm" variant="glass" @click="checkUpdate">检查更新</FpButton>
+          <FpButton
+            v-if="updateInfo"
+            size="sm"
+            variant="primary"
+            :loading="installing"
+            @click="installUpdate"
+          >
+            下载 {{ updateInfo.version }}
+          </FpButton>
         </div>
       </div>
       <div class="settings-row">

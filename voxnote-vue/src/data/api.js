@@ -32,9 +32,17 @@ export const API = {
     return mirror(await serverRequest(`/v1/meetings/${encodeURIComponent(id)}`))
   },
 
-  /* GET /v1/meetings/:id/detail —— 本机资产（录音、事件） */
-  fetchMeetingDetail(id) {
-    return http.get(`/v1/meetings/${encodeURIComponent(id)}/detail`)
+  /* GET /v1/meetings/:id/detail —— 服务端为数据源；桌面端再合并本机录音清单 */
+  async fetchMeetingDetail(id) {
+    const detail = await serverRequest(`/v1/meetings/${encodeURIComponent(id)}/detail`)
+    if (!isDesktop) return detail
+    try {
+      const local = await http.get(`/v1/meetings/${encodeURIComponent(id)}/detail`)
+      return { ...detail, recordings: local.recordings || [] }
+    } catch (e) {
+      /* 本机还没镜像这场会议时没有本地录音，不影响服务端详情 */
+      return { ...detail, recordings: [] }
+    }
   },
 
   /* DELETE /v1/meetings/:id —— 服务端删除，桌面端顺手清掉本机镜像 */
@@ -103,19 +111,69 @@ export const API = {
     return data
   },
 
-  /* GET /v1/meetings/:id/timeline?source=post|realtime */
+  /* GET /v1/meetings/:id/timeline?source=post|realtime —— 识别结果写在服务端 */
   fetchTimeline(id, source = 'post') {
-    return http.get(`/v1/meetings/${encodeURIComponent(id)}/timeline?source=${source}`)
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/timeline?source=${source}`)
   },
 
-  /* PATCH /v1/segments/:id  { finalText, revision } */
-  saveSegment({ id, finalText, revision }) {
-    return http.patch(`/v1/segments/${encodeURIComponent(id)}`, { finalText, revision })
+  /* PATCH /v1/segments/:id  { finalText, start, end, locked, pid, revision }
+   * 定稿会自动锁定；已锁定片段再改正文服务端返回 409 */
+  saveSegment({ id, finalText, start, end, locked, pid, revision }) {
+    const body = {}
+    if (typeof finalText === 'string') body.finalText = finalText
+    if (typeof start === 'number' && typeof end === 'number') {
+      body.start = start
+      body.end = end
+    }
+    if (typeof locked === 'boolean') body.locked = locked
+    if (typeof pid === 'string') body.pid = pid
+    if (typeof revision === 'number') body.revision = revision
+    return serverRequest(`/v1/segments/${encodeURIComponent(id)}`, { method: 'PATCH', body })
   },
 
-  /* POST /v1/meetings/:id/asr/rerun */
+  /* POST /v1/segments/batch —— 批量定稿 / 解锁 / 改说话人，撤销重做复用
+   * 返回 { updated, skipped }，单条失败不影响整批 */
+  saveSegmentsBatch(items) {
+    return serverRequest('/v1/segments/batch', { method: 'POST', body: { items } })
+  },
+
+  /* GET /v1/segments/:id/revisions —— 最近 20 次修订（新的在前） */
+  fetchSegmentRevisions(id) {
+    return serverRequest(`/v1/segments/${encodeURIComponent(id)}/revisions`)
+  },
+
+  /* POST /v1/meetings/:id/asr/rerun —— 服务端建任务，主持人客户端领任务识别 */
   rerunAsr(id) {
-    return http.post(`/v1/meetings/${encodeURIComponent(id)}/asr/rerun`)
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/asr/rerun`, { method: 'POST' })
+  },
+
+  /* POST /v1/meetings/:id/consent —— 录音告知确认，服务端落 consent_at */
+  consentRecording(id) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/consent`, {
+      method: 'POST',
+      body: { consent: true }
+    })
+  },
+
+  /* POST /v1/meetings/:id/heartbeat —— 主持人心跳，掉线 60 秒服务端自动结束 */
+  heartbeat(id) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/heartbeat`, { method: 'POST' })
+  },
+
+  /* POST /v1/meetings/:id/manage —— 主持人静音或移出参会者 { action, userId } */
+  manageMember(id, payload) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/manage`, {
+      method: 'POST',
+      body: payload
+    })
+  },
+
+  /* POST /v1/meetings/:id/events —— 上报会中事件（入会 / 离会 / 重连 / 切设备 / 静音） */
+  reportEvent(id, event) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/events`, {
+      method: 'POST',
+      body: event
+    })
   },
 
   /* GET /v1/meetings/:id/subtitles?after=<cursor> */
@@ -138,6 +196,7 @@ export const API = {
       pid: String(meta.pid || ''),
       part: String(meta.part || 1),
       offsetMs: String(meta.offsetMs || 0),
+      startedAtMs: String(meta.startedAtMs || 0),
       durationMs: String(meta.durationMs || 0),
       seq: String(meta.seq || 0)
     })
@@ -156,7 +215,7 @@ export const API = {
 
   /* GET /v1/meetings/:id/events —— SSE 事件流：字幕 + 录音状态
    * EventSource 不能带 Authorization，令牌走 query；断线重连时用 after 游标补齐 */
-  subscribeEvents(id, { after = 0, onCaption, onRecording, onError, onOpen } = {}) {
+  subscribeEvents(id, { after = 0, onCaption, onRecording, onMember, onMeeting, onError, onOpen } = {}) {
     const source = new EventSource(
       `${API_BASE}/v1/meetings/${encodeURIComponent(id)}/events?after=${after}&token=${encodeURIComponent(authToken())}`
     )
@@ -174,6 +233,14 @@ export const API = {
     source.addEventListener('recording', (event) => {
       const item = parse(event)
       if (item && onRecording) onRecording(item)
+    })
+    source.addEventListener('member', (event) => {
+      const item = parse(event)
+      if (item && onMember) onMember(item)
+    })
+    source.addEventListener('meeting', (event) => {
+      const item = parse(event)
+      if (item && onMeeting) onMeeting(item)
     })
     source.onopen = () => {
       if (onOpen) onOpen()
@@ -206,14 +273,49 @@ export const API = {
     return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/assets`)
   },
 
-  /* GET /v1/meetings/:id/exports */
-  listExports(id) {
-    return http.get(`/v1/meetings/${encodeURIComponent(id)}/exports`)
+  /* GET /v1/meetings/:id/assets/:assetId/file —— 回放地址
+   * <audio> 带不了请求头，令牌走 query（与事件流同一口径），浏览器直连流式读取 */
+  assetStreamUrl(id, assetId) {
+    return `${API_BASE}/v1/meetings/${encodeURIComponent(id)}/assets/${encodeURIComponent(assetId)}/file?token=${encodeURIComponent(authToken())}`
   },
 
-  /* POST /v1/meetings/:id/exports */
+  /* GET /v1/me/settings —— 账号级保留策略（服务端按此巡检清理） */
+  fetchMySettings() {
+    return serverRequest('/v1/me/settings')
+  },
+
+  /* PATCH /v1/me/settings { retentionDays }，0 表示永久 */
+  saveMySettings(retentionDays) {
+    return serverRequest('/v1/me/settings', { method: 'PATCH', body: { retentionDays } })
+  },
+
+  /* POST /v1/meetings/:id/assets?silent=1 —— 空场分片只推进时间轴，不上传音频 */
+  advanceSilentChunk(id, meta) {
+    const params = new URLSearchParams({
+      pid: String(meta.pid || ''),
+      part: String(meta.part || 1),
+      offsetMs: String(meta.offsetMs || 0),
+      durationMs: String(meta.durationMs || 0),
+      seq: String(meta.seq || 0),
+      silent: '1'
+    })
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/assets?${params}`, {
+      method: 'POST',
+      body: {}
+    })
+  },
+
+  /* GET /v1/meetings/:id/exports —— 导出记录与过期状态都在服务端 */
+  listExports(id) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/exports`)
+  },
+
+  /* POST /v1/meetings/:id/exports —— 逐人轨会返回多个文件（files） */
   createExport(id, payload) {
-    return http.post(`/v1/meetings/${encodeURIComponent(id)}/exports`, payload)
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/exports`, {
+      method: 'POST',
+      body: payload
+    })
   },
 
   /* GET /v1/exports/:id/download */

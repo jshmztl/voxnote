@@ -30,6 +30,22 @@ const playing = ref(false)
 const saving = ref(false)
 const rerunning = ref(false)
 
+/* ---------- 校对增强（P1-6）：多选、撤销重做、说话人、词表、修订历史 ---------- */
+const GLOSSARY_KEY = 'voxnote-glossary'
+const multi = ref(false)
+const checked = ref([])
+const historyStack = ref([])
+const redoStack = ref([])
+const batchBusy = ref(false)
+const speakerPid = ref('')
+const glossaryOpen = ref(false)
+const glossary = ref(loadGlossary())
+const glossaryDraft = ref({ from: '', to: '' })
+const revisionOpen = ref(false)
+const revisionLoading = ref(false)
+const revisions = ref([])
+const helpOpen = ref(false)
+
 const finalText = ref('')
 const correctedText = ref('')
 const timeStart = ref('00:00')
@@ -44,12 +60,24 @@ const duration = computed(() => durationSec.value || 1)
 const scale = computed(() => CANVAS_W / duration.value)
 
 const selected = computed(() => segments.value.find((item) => item.id === selectedId.value) || null)
-const pending = computed(() => segments.value.filter((item) => item.conf < 0.85 && !item.final).length)
-const confPct = computed(() => (selected.value ? Math.round(selected.value.conf * 100) : 0))
+const pending = computed(() => segments.value.filter((item) => isLow(item) && !item.final).length)
+const confPct = computed(() =>
+  selected.value && typeof selected.value.conf === 'number'
+    ? Math.round(selected.value.conf * 100)
+    : null
+)
+const confText = computed(() => (confPct.value === null ? '未知' : `${confPct.value}%`))
+/* 定稿后的片段在服务端是 locked 状态，界面必须同步只读，避免白改一趟 */
+const lockedSeg = computed(() => Boolean(selected.value && selected.value.locked))
 const rawText = computed(() => {
   if (!selected.value) return ''
   return source.value === 'post' ? selected.value.post : selected.value.realtime
 })
+
+/* 置信度可能缺失（识别器没给），缺失时不算低置信度，也不显示百分比 */
+function isLow(seg) {
+  return typeof seg.conf === 'number' && seg.conf < 0.85
+}
 
 const ticks = computed(() => {
   const list = []
@@ -61,6 +89,15 @@ const speakerChips = computed(() => [
   { id: 'all', name: '全部', color: 'var(--color-accent)' },
   ...participants.value.map((item) => ({ id: item.id, name: item.name, color: item.c }))
 ])
+
+const speakerOptions = computed(() =>
+  participants.value.map((item) => ({ label: `${item.name} · ${item.role}`, value: item.id }))
+)
+const visibleSegments = computed(() => segments.value.filter((seg) => visible(seg)))
+const checkedSegments = computed(() => segments.value.filter((seg) => checked.value.includes(seg.id)))
+const checkedCount = computed(() => checked.value.length)
+const canUndo = computed(() => historyStack.value.length > 0)
+const canRedo = computed(() => redoStack.value.length > 0)
 
 function fmtTime(seconds) {
   const total = Math.max(0, Math.round(seconds))
@@ -78,7 +115,7 @@ function pById(id) {
 
 function visible(seg) {
   if (speaker.value !== 'all' && seg.pid !== speaker.value) return false
-  if (lowOnly.value && seg.conf >= 0.85) return false
+  if (lowOnly.value && !isLow(seg)) return false
   const keyword = query.value.trim()
   if (keyword && !`${seg.post}${seg.realtime}${seg.final || ''}`.includes(keyword)) return false
   return true
@@ -119,42 +156,562 @@ function applyTime() {
     showToast({ message: '时间格式应为 mm:ss，且结束晚于开始', tone: 'warning' })
     return
   }
-  selected.value.start = start
-  selected.value.end = end
-  playT.value = start
-  showToast({ message: '时间已更新（当前仅本地预览）', tone: 'success' })
+  persistTime(start, end)
+}
+
+/* 时间微调直接落库：时间轴、导出都按服务端的 start/end 计算 */
+async function persistTime(start, end) {
+  const seg = selected.value
+  if (!seg) return
+  if (seg.locked) {
+    showToast({ message: '这段已定稿锁定，需先解锁再改时间', tone: 'warning' })
+    return
+  }
+  saving.value = true
+  const result = await commitChanges('调整时间', [
+    {
+      id: seg.id,
+      revision: seg.revision,
+      fields: ['start', 'end'],
+      before: stateOf(seg, ['start', 'end']),
+      after: { start, end }
+    }
+  ])
+  saving.value = false
+  if (result && result.updated.length) {
+    playT.value = start
+    showToast({ message: '时间已更新', tone: 'success' })
+  }
+}
+
+/* 把服务端回传的字段写回本地片段，保持 revision / locked / pid 一致 */
+function applySaved(seg, data) {
+  if (!seg || !data) return
+  if (typeof data.final === 'string') seg.final = data.final
+  if (typeof data.revision === 'number') seg.revision = data.revision
+  if (typeof data.start === 'number') seg.start = data.start
+  if (typeof data.end === 'number') seg.end = data.end
+  if (typeof data.locked === 'boolean') seg.locked = data.locked
+  if (typeof data.pid === 'string') seg.pid = data.pid
 }
 
 async function saveSegment() {
   if (!selected.value) return
+  if (lockedSeg.value) {
+    showToast({ message: '这段已定稿锁定，需先解锁再修改', tone: 'warning' })
+    return
+  }
   const text = finalText.value.trim()
   if (!text) {
     showToast({ message: '定稿内容不能为空，可直接使用自动校正结果', tone: 'warning' })
     return
   }
+  const seg = selected.value
   saving.value = true
-  try {
-    const data = await API.saveSegment({
-      id: selected.value.id,
-      finalText: text,
-      revision: selected.value.revision || 1
-    })
-    selected.value.final = data.final || text
-    selected.value.revision = data.revision
-    showToast({ message: '已定稿并锁定当前片段', tone: 'success' })
-    goNext()
-  } catch (e) {
-    showToast({ message: e.message, tone: 'error' })
-  } finally {
-    saving.value = false
+  const result = await commitChanges('定稿当前片段', [
+    {
+      id: seg.id,
+      revision: seg.revision,
+      fields: ['final', 'locked'],
+      before: stateOf(seg, ['final', 'locked']),
+      after: { final: text, locked: true }
+    }
+  ])
+  saving.value = false
+  if (result && result.updated.length) goNext()
+}
+
+/* 解锁：保留定稿内容，重新开放正文与时间编辑 */
+async function unlockSegment() {
+  const seg = selected.value
+  if (!seg) return
+  saving.value = true
+  const result = await commitChanges('解锁当前片段', [
+    {
+      id: seg.id,
+      revision: seg.revision,
+      fields: ['locked'],
+      before: stateOf(seg, ['locked']),
+      after: { locked: false }
+    }
+  ])
+  saving.value = false
+  if (result && result.updated.length) {
+    showToast({ message: '已解锁，可继续修改', tone: 'success' })
   }
 }
 
+/* ---------- 校对增强：批量提交、撤销重做 ---------- */
+
+/* 片段里参与撤销/修订的字段快照 */
+function stateOf(seg, fields) {
+  const state = {}
+  fields.forEach((key) => {
+    if (key === 'final') {
+      state.final = seg.final || ''
+      state.post = seg.post || ''
+    } else if (key === 'locked') state.locked = Boolean(seg.locked)
+    else if (key === 'pid') state.pid = seg.pid || ''
+    else if (key === 'start') state.start = seg.start
+    else if (key === 'end') state.end = seg.end
+  })
+  return state
+}
+
+/* 快照 → 接口条目；撤销定稿时没有旧正文就退回识别原文，避免提交空文本 */
+function itemFromState(id, fields, state, revision) {
+  const item = { id }
+  if (typeof revision === 'number') item.revision = revision
+  if (fields.includes('final')) {
+    const text = (state.final || state.post || '').trim()
+    if (text) item.finalText = text
+  }
+  if (fields.includes('locked')) {
+    if (state.locked === false) item.locked = false
+    else if (!item.finalText) item.locked = true
+  }
+  if (fields.includes('pid') && state.pid) item.pid = state.pid
+  if (fields.includes('start') && typeof state.start === 'number') {
+    item.start = state.start
+    item.end = state.end
+  }
+  return item
+}
+
+/* 统一提交：一次批量请求 + 一条撤销记录；失败条目只提示不中断 */
+async function commitChanges(label, changes) {
+  if (!changes.length) {
+    showToast({ message: '没有需要更新的片段', tone: 'info' })
+    return null
+  }
+  const items = changes.map((row) => itemFromState(row.id, row.fields, row.after, row.revision))
+  const entries = changes.map((row) => ({
+    id: row.id,
+    fields: row.fields,
+    before: row.before,
+    after: row.after
+  }))
+  batchBusy.value = true
+  try {
+    const data = await API.saveSegmentsBatch(items)
+    const updated = data.updated || []
+    updated.forEach((row) => {
+      const seg = segments.value.find((item) => item.id === row.id)
+      if (seg) applySaved(seg, row)
+    })
+    if (updated.length) {
+      historyStack.value.push({ label, entries })
+      redoStack.value = []
+    }
+    const skipped = data.skipped || []
+    if (skipped.length) {
+      showToast({
+        message: `${label}：成功 ${updated.length} 段，失败 ${skipped.length} 段（${skipped[0].message}）`,
+        tone: 'warning'
+      })
+      /* 冲突或已锁定：拉一次服务端最新数据，避免界面继续基于旧版本改 */
+      if (skipped.some((item) => item.code === 40901 || item.code === 40902)) load()
+    } else {
+      showToast({ message: `${label}：共 ${updated.length} 段`, tone: 'success' })
+    }
+    return { updated, skipped }
+  } catch (e) {
+    showToast({ message: e.message, tone: 'error' })
+    return null
+  } finally {
+    batchBusy.value = false
+  }
+}
+
+/* 撤销：把记录里的「改前」快照回写；redo 反向再做一遍 */
+async function undo() {
+  const entry = historyStack.value.pop()
+  if (!entry) {
+    showToast({ message: '没有可撤销的操作', tone: 'info' })
+    return
+  }
+  const items = entry.entries.map((row) => {
+    const seg = segments.value.find((item) => item.id === row.id)
+    return itemFromState(row.id, row.fields, row.before, seg ? seg.revision : undefined)
+  })
+  batchBusy.value = true
+  try {
+    const data = await API.saveSegmentsBatch(items)
+    const updated = data.updated || []
+    updated.forEach((row) => {
+      const seg = segments.value.find((item) => item.id === row.id)
+      if (seg) applySaved(seg, row)
+    })
+    if (updated.length) redoStack.value.push(entry)
+    const skipped = data.skipped || []
+    if (skipped.length) {
+      showToast({ message: `撤销失败 ${skipped.length} 段：${skipped[0].message}`, tone: 'warning' })
+      load()
+    } else {
+      showToast({ message: `已撤销：${entry.label}`, tone: 'success' })
+    }
+  } catch (e) {
+    historyStack.value.push(entry)
+    showToast({ message: e.message, tone: 'error' })
+  } finally {
+    batchBusy.value = false
+  }
+}
+
+async function redo() {
+  const entry = redoStack.value.pop()
+  if (!entry) {
+    showToast({ message: '没有可重做的操作', tone: 'info' })
+    return
+  }
+  const items = entry.entries.map((row) => {
+    const seg = segments.value.find((item) => item.id === row.id)
+    return itemFromState(row.id, row.fields, row.after, seg ? seg.revision : undefined)
+  })
+  batchBusy.value = true
+  try {
+    const data = await API.saveSegmentsBatch(items)
+    const updated = data.updated || []
+    updated.forEach((row) => {
+      const seg = segments.value.find((item) => item.id === row.id)
+      if (seg) applySaved(seg, row)
+    })
+    if (updated.length) historyStack.value.push(entry)
+    const skipped = data.skipped || []
+    if (skipped.length) {
+      showToast({ message: `重做失败 ${skipped.length} 段：${skipped[0].message}`, tone: 'warning' })
+      load()
+    } else {
+      showToast({ message: `已重做：${entry.label}`, tone: 'success' })
+    }
+  } catch (e) {
+    redoStack.value.push(entry)
+    showToast({ message: e.message, tone: 'error' })
+  } finally {
+    batchBusy.value = false
+  }
+}
+
+/* ---------- 多选与批量操作 ---------- */
+
+function toggleMulti() {
+  multi.value = !multi.value
+  if (!multi.value) checked.value = []
+}
+
+function toggleChecked(id) {
+  if (checked.value.includes(id)) checked.value = checked.value.filter((item) => item !== id)
+  else checked.value = [...checked.value, id]
+}
+
+/* 全选当前筛选范围（说话人 / 低置信度 / 搜索词都算） */
+function checkAllVisible() {
+  const ids = visibleSegments.value.map((seg) => seg.id)
+  const all = ids.every((id) => checked.value.includes(id))
+  checked.value = all ? checked.value.filter((id) => !ids.includes(id)) : Array.from(new Set([...checked.value, ...ids]))
+}
+
+async function batchFinalize() {
+  const changes = checkedSegments.value
+    .filter((seg) => !seg.locked)
+    .map((seg) => {
+      const text = (seg.final || seg.post || '').trim()
+      if (!text) return null
+      return {
+        id: seg.id,
+        revision: seg.revision,
+        fields: ['final', 'locked'],
+        before: stateOf(seg, ['final', 'locked']),
+        after: { final: text, locked: true }
+      }
+    })
+    .filter(Boolean)
+  if (!changes.length) {
+    showToast({ message: '选中的片段都已定稿，或没有可定稿的正文', tone: 'info' })
+    return
+  }
+  const result = await commitChanges(`批量定稿 ${changes.length} 段`, changes)
+  if (result && result.updated.length) {
+    checked.value = []
+    multi.value = false
+  }
+}
+
+async function batchUnlock() {
+  const changes = checkedSegments.value
+    .filter((seg) => seg.locked)
+    .map((seg) => ({
+      id: seg.id,
+      revision: seg.revision,
+      fields: ['locked'],
+      before: stateOf(seg, ['locked']),
+      after: { locked: false }
+    }))
+  if (!changes.length) {
+    showToast({ message: '选中的片段都不是锁定状态', tone: 'info' })
+    return
+  }
+  const result = await commitChanges(`批量解锁 ${changes.length} 段`, changes)
+  if (result && result.updated.length) checked.value = []
+}
+
+/* ---------- 说话人纠错：改 pid，等于把整段挪到另一个人的音轨 ---------- */
+
+async function changeSpeaker(pid) {
+  const seg = selected.value
+  const next = String(pid || '')
+  if (!seg || !next || next === seg.pid) return
+  if (seg.locked) {
+    speakerPid.value = seg.pid
+    showToast({ message: '这段已定稿锁定，需先解锁再改说话人', tone: 'warning' })
+    return
+  }
+  await commitChanges('纠正说话人', [
+    {
+      id: seg.id,
+      revision: seg.revision,
+      fields: ['pid'],
+      before: stateOf(seg, ['pid']),
+      after: { pid: next }
+    }
+  ])
+}
+
+/* ---------- 专有词表：本地保存规则，批量替换当前筛选范围 ---------- */
+
+function loadGlossary() {
+  try {
+    const raw = localStorage.getItem(GLOSSARY_KEY)
+    const list = raw ? JSON.parse(raw) : []
+    return Array.isArray(list)
+      ? list.filter((item) => item && typeof item.from === 'string' && item.from)
+      : []
+  } catch (e) {
+    return []
+  }
+}
+
+function persistGlossary() {
+  try {
+    localStorage.setItem(GLOSSARY_KEY, JSON.stringify(glossary.value))
+  } catch (e) {
+    /* 隐私模式下写不进去，词表只在本次会话生效 */
+  }
+}
+
+function addGlossaryRule() {
+  const from = glossaryDraft.value.from.trim()
+  const to = glossaryDraft.value.to.trim()
+  if (!from || !to) {
+    showToast({ message: '错误词和正确词都要填', tone: 'warning' })
+    return
+  }
+  if (glossary.value.some((item) => item.from === from)) {
+    showToast({ message: '这条规则已存在', tone: 'warning' })
+    return
+  }
+  glossary.value = [...glossary.value, { from, to }]
+  glossaryDraft.value = { from: '', to: '' }
+  persistGlossary()
+}
+
+function removeGlossaryRule(index) {
+  glossary.value = glossary.value.filter((_, item) => item !== index)
+  persistGlossary()
+}
+
+function replaceByGlossary(text) {
+  let out = String(text || '')
+  glossary.value.forEach((rule) => {
+    out = out.split(rule.from).join(rule.to)
+  })
+  return out
+}
+
+async function applyGlossary() {
+  if (!glossary.value.length) {
+    showToast({ message: '词表还是空的，先加一条规则', tone: 'warning' })
+    return
+  }
+  const changes = []
+  let lockedCount = 0
+  visibleSegments.value.forEach((seg) => {
+    if (seg.locked) {
+      lockedCount += 1
+      return
+    }
+    const base = seg.final || seg.post || ''
+    const next = replaceByGlossary(base)
+    if (next && next !== base) {
+      changes.push({
+        id: seg.id,
+        revision: seg.revision,
+        fields: ['final', 'locked'],
+        before: stateOf(seg, ['final', 'locked']),
+        after: { final: next, locked: false }
+      })
+    }
+  })
+  if (!changes.length) {
+    showToast({
+      message: lockedCount
+        ? `当前范围没有可替换的未锁定片段（${lockedCount} 段已锁定）`
+        : '当前范围没有命中词表的片段',
+      tone: 'info'
+    })
+    return
+  }
+  const result = await commitChanges(`应用词表 ${changes.length} 段`, changes)
+  if (result) {
+    glossaryOpen.value = false
+    if (lockedCount) {
+      showToast({ message: `${lockedCount} 段已锁定，未自动替换`, tone: 'info' })
+    }
+  }
+}
+
+/* ---------- 修订历史 ---------- */
+
+async function openRevisions() {
+  if (!selected.value) return
+  revisionOpen.value = true
+  revisionLoading.value = true
+  revisions.value = []
+  try {
+    const list = await API.fetchSegmentRevisions(selected.value.id)
+    revisions.value = Array.isArray(list) ? list : []
+  } catch (e) {
+    showToast({ message: e.message, tone: 'error' })
+  } finally {
+    revisionLoading.value = false
+  }
+}
+
+function fmtWhen(ts) {
+  const date = new Date(Number(ts) || 0)
+  if (!Number.isFinite(date.getTime())) return ''
+  return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')} ${String(
+    date.getHours()
+  ).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+}
+
+function revLabel(key) {
+  return { final: '定稿正文', start: '开始时间', end: '结束时间', locked: '锁定', pid: '说话人' }[key] || key
+}
+
+function revValue(rev, key) {
+  const value = rev.after ? rev.after[key] : null
+  if (key === 'locked') return value ? '已锁定' : '未锁定'
+  if (key === 'pid') return value ? pById(String(value)).name : '—'
+  if (key === 'start' || key === 'end') return fmtTime(Number(value) || 0)
+  if (key === 'final') return String(value || '') || '—'
+  return String(value === null || value === undefined ? '' : value) || '—'
+}
+
+function revFields(rev) {
+  return Object.keys(rev.after || {})
+}
+
+/* 恢复某次修订：先把锁定解开，再整体回写该版本的字段，同样进撤销栈 */
+async function restoreRevision(rev) {
+  const seg = selected.value
+  if (!seg || !rev) return
+  const target = rev.after || {}
+  if (seg.locked && typeof target.final === 'string' && target.final !== (seg.final || '')) {
+    await commitChanges('解锁以恢复修订', [
+      {
+        id: seg.id,
+        revision: seg.revision,
+        fields: ['locked'],
+        before: stateOf(seg, ['locked']),
+        after: { locked: false }
+      }
+    ])
+  }
+  const current = segments.value.find((item) => item.id === seg.id) || seg
+  const fields = ['final', 'locked', 'pid', 'start', 'end']
+  const before = stateOf(current, fields)
+  const after = { ...before, ...target }
+  const result = await commitChanges(`恢复 r${rev.revision}`, [
+    { id: current.id, revision: current.revision, fields, before, after }
+  ])
+  if (result && result.updated.length) revisionOpen.value = false
+}
+
+/* ---------- 快捷键 ---------- */
+
+function isTyping(target) {
+  if (!target) return false
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target.isContentEditable)
+}
+
+function onKeydown(e) {
+  /* 弹窗打开时交给弹窗自己处理，避免快捷键误改数据 */
+  if (revisionOpen.value || glossaryOpen.value || helpOpen.value) return
+  const typing = isTyping(e.target)
+  const interactive =
+    typing || Boolean(e.target && e.target.closest && e.target.closest('button, a, .fp-select, .fp-segmented'))
+  const mod = e.ctrlKey || e.metaKey
+
+  /* 保存不受输入框限制：正在改写正文时也能直接定稿 */
+  if (mod && e.key.toLowerCase() === 's') {
+    e.preventDefault()
+    if (selected.value && !multi.value) saveSegment()
+    return
+  }
+  if (mod && !typing && e.key.toLowerCase() === 'z') {
+    e.preventDefault()
+    if (e.shiftKey) redo()
+    else undo()
+    return
+  }
+  if (interactive) return
+  if (e.key === 'j' || e.key === 'J' || e.key === 'ArrowDown') {
+    e.preventDefault()
+    goNext()
+    return
+  }
+  if (e.key === 'k' || e.key === 'K' || e.key === 'ArrowUp') {
+    e.preventDefault()
+    goPrev()
+    return
+  }
+  if (e.key === 'Enter') {
+    if (selected.value && !lockedSeg.value && !multi.value) {
+      e.preventDefault()
+      saveSegment()
+    }
+    return
+  }
+  if (e.key === 'Escape') {
+    if (multi.value) {
+      multi.value = false
+      checked.value = []
+    }
+    return
+  }
+  if (e.key === '?') {
+    e.preventDefault()
+    helpOpen.value = true
+  }
+}
+
+
+/* 切到下一段 / 上一段：键盘 J、K 与方向键也走这两个函数 */
 function goNext() {
   const index = segments.value.findIndex((item) => item.id === selectedId.value)
   const next = segments.value[index + 1]
   if (next) selectSeg(next.id)
   else showToast({ message: '已经是最后一段', tone: 'info' })
+}
+
+/* 带着选中片段去导出页，「仅当前段」才有确定的对象 */
+function toExport() {
+  router.push({
+    path: `/meetings/${route.params.id}/export`,
+    query: selectedId.value ? { segment: selectedId.value } : {}
+  })
 }
 
 function goPrev() {
@@ -213,9 +770,18 @@ async function load() {
     const data = await API.fetchTimeline(meetingId.value, 'post')
     meeting.value = data.meeting
     participants.value = data.participants || []
-    segments.value = (data.segments || []).map((item) => ({ ...item }))
+    /* 服务端字段是 confidence/realtime/post，界面用 conf/realtime/post，这里统一口径 */
+    segments.value = (data.segments || []).map((item) => ({
+      ...item,
+      conf: typeof item.confidence === 'number' ? item.confidence : null,
+      realtime: item.realtime || '',
+      post: item.post || item.final || '',
+      final: item.final || '',
+      locked: Boolean(item.locked),
+      revision: item.revision || 1
+    }))
     durationSec.value = data.durationSec || (data.meeting && data.meeting.durationSec) || 0
-    const first = segments.value.find((item) => item.conf < 0.85) || segments.value[0]
+    const first = segments.value.find((item) => isLow(item)) || segments.value[0]
     selectedId.value = first ? first.id : ''
   } catch (e) {
     error.value = e.message
@@ -235,16 +801,24 @@ watch(
     correctedText.value = selected.value.post
     timeStart.value = fmtTime(selected.value.start)
     timeEnd.value = fmtTime(selected.value.end)
+    speakerPid.value = selected.value.pid || ''
   },
   { immediate: true }
 )
 
-watch(() => route.params.id, load)
+watch(
+  () => route.params.id,
+  load
+)
 
-onMounted(load)
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown)
+  load()
+})
 
 onBeforeUnmount(() => {
   playing.value = false
+  window.removeEventListener('keydown', onKeydown)
 })
 </script>
 
@@ -265,7 +839,7 @@ onBeforeUnmount(() => {
       <FpButton
         variant="primary"
         :disabled="!meetingId"
-        @click="router.push(`/meetings/${route.params.id}/export`)"
+        @click="toExport"
       >
         导出<Icon name="chevron-right" :size="16" />
       </FpButton>
@@ -317,10 +891,46 @@ onBeforeUnmount(() => {
         只看低置信度
         <FpSwitch v-model="lowOnly" size="sm" />
       </div>
+      <FpButton size="sm" variant="glass" @click="toggleMulti">
+        <Icon name="check-square" :size="14" />{{ multi ? '退出多选' : '多选' }}
+      </FpButton>
+      <FpButton size="sm" variant="ghost" :disabled="!canUndo || batchBusy" @click="undo">
+        <Icon name="rotate-ccw" :size="14" />撤销
+      </FpButton>
+      <FpButton size="sm" variant="ghost" :disabled="!canRedo || batchBusy" @click="redo">
+        <Icon name="rotate-cw" :size="14" />重做
+      </FpButton>
+      <FpButton size="sm" variant="glass" @click="glossaryOpen = true">词表</FpButton>
+      <FpButton size="sm" variant="ghost" title="快捷键说明" @click="helpOpen = true">?</FpButton>
       <FpButton size="sm" variant="glass" @click="togglePlay">
         <Icon :name="playing ? 'pause' : 'play'" :size="14" />{{ playing ? '暂停' : '试听' }}
       </FpButton>
       <span class="mono play-clock">{{ fmtTime(playT) }}</span>
+    </div>
+
+    <div v-if="multi" class="batch-bar reveal">
+      <span class="batch-count">已选 {{ checkedCount }} 段</span>
+      <FpButton size="sm" variant="ghost" @click="checkAllVisible">全选 / 反选当前筛选</FpButton>
+      <FpButton size="sm" variant="ghost" :disabled="!checkedCount" @click="checked = []">清空选择</FpButton>
+      <div class="spacer" />
+      <FpButton
+        size="sm"
+        variant="primary"
+        :loading="batchBusy"
+        :disabled="!checkedCount"
+        @click="batchFinalize"
+      >
+        批量定稿
+      </FpButton>
+      <FpButton
+        size="sm"
+        variant="glass"
+        :loading="batchBusy"
+        :disabled="!checkedCount"
+        @click="batchUnlock"
+      >
+        批量解锁
+      </FpButton>
     </div>
 
     <div class="tl-wrap">
@@ -365,10 +975,15 @@ onBeforeUnmount(() => {
                 :key="seg.id"
                 type="button"
                 class="seg"
-                :class="{ low: seg.conf < 0.82, done: !!seg.final, sel: seg.id === selectedId }"
+                :class="{
+                  low: isLow(seg),
+                  done: !!seg.final,
+                  sel: seg.id === selectedId,
+                  chk: checked.includes(seg.id)
+                }"
                 :style="segStyle(seg)"
                 :title="`${fmtTime(seg.start)} · ${seg.post}`"
-                @click="selectSeg(seg.id)"
+                @click="multi ? toggleChecked(seg.id) : selectSeg(seg.id)"
               >
                 {{ seg.post }}
               </button>
@@ -389,19 +1004,39 @@ onBeforeUnmount(() => {
               <strong>
                 {{ pById(selected.pid).name }} · {{ fmtTime(selected.start) }} – {{ fmtTime(selected.end) }}
               </strong>
-              <span>{{ selected.final ? '已定稿 · 修订中' : '待确认' }} · 置信度 {{ confPct }}%</span>
+              <span>
+                {{ selected.locked ? '已定稿 · 已锁定' : selected.final ? '已定稿 · 修订中' : '待确认' }} ·
+                置信度 {{ confText }}
+              </span>
             </div>
           </div>
           <div v-else class="editor-who">
             <div class="avatar sm" style="--c: var(--color-accent)">未</div>
             <div><strong>未选择片段</strong><span>从左侧时间轴点选一段</span></div>
           </div>
-          <FpTag v-if="selected" :type="selected.conf < 0.85 ? 'warning' : 'success'" size="sm">
-            {{ selected.conf < 0.85 ? '低置信度' : '高置信度' }}
+          <FpTag v-if="selected && selected.locked" type="info" size="sm">已锁定</FpTag>
+          <FpTag v-else-if="selected" :type="isLow(selected) ? 'warning' : 'success'" size="sm">
+            {{ isLow(selected) ? '低置信度' : '高置信度' }}
           </FpTag>
+          <FpButton v-if="selected" size="sm" variant="ghost" @click="openRevisions">修订历史</FpButton>
         </div>
 
         <div v-if="selected" class="editor-body">
+          <div>
+            <div class="field-row">
+              <span class="label">说话人</span>
+              <span class="tiny">{{ lockedSeg ? '已锁定' : '识别错了直接改，整段会换到对应音轨' }}</span>
+            </div>
+            <FpSelect
+              :model-value="speakerPid"
+              :options="speakerOptions"
+              size="sm"
+              :disabled="lockedSeg"
+              placeholder="选择说话人"
+              @change="changeSpeaker"
+            />
+          </div>
+
           <div>
             <div class="field-row">
               <span class="label">识别原文</span>
@@ -413,33 +1048,38 @@ onBeforeUnmount(() => {
           <div>
             <div class="field-row">
               <span class="label">自动校正</span>
-              <span class="tiny">专有词表 v3 · 未被人工覆盖</span>
+              <span class="tiny">{{ lockedSeg ? '片段已锁定' : '专有词表 v3 · 未被人工覆盖' }}</span>
             </div>
-            <FpTextarea v-model="correctedText" :rows="3" />
+            <FpTextarea v-model="correctedText" :rows="3" :disabled="lockedSeg" />
           </div>
 
           <div>
             <div class="field-row">
               <span class="label">人工定稿</span>
-              <span class="tiny">定稿后自动锁定</span>
+              <span class="tiny">定稿后自动锁定，需解锁才能再改</span>
             </div>
-            <FpTextarea v-model="finalText" :rows="3" placeholder="确认无误可直接定稿，或在此改写" />
+            <FpTextarea
+              v-model="finalText"
+              :rows="3"
+              :disabled="lockedSeg"
+              placeholder="确认无误可直接定稿，或在此改写"
+            />
           </div>
 
           <div class="conf">
             <span>置信度</span>
             <div class="conf-bar">
-              <i :class="{ warn: selected.conf < 0.85 }" :style="{ width: `${confPct}%` }" />
+              <i :class="{ warn: isLow(selected) }" :style="{ width: `${confPct || 0}%` }" />
             </div>
-            <span class="mono">{{ confPct }}%</span>
+            <span class="mono">{{ confText }}</span>
           </div>
 
           <div class="time-tune">
             <span class="label">时间</span>
-            <FpInput v-model="timeStart" size="sm" />
+            <FpInput v-model="timeStart" size="sm" :disabled="lockedSeg" />
             <span class="text-dim">—</span>
-            <FpInput v-model="timeEnd" size="sm" />
-            <FpButton size="sm" variant="glass" @click="applyTime">应用</FpButton>
+            <FpInput v-model="timeEnd" size="sm" :disabled="lockedSeg" />
+            <FpButton size="sm" variant="glass" :disabled="lockedSeg" @click="applyTime">应用</FpButton>
           </div>
         </div>
 
@@ -452,7 +1092,16 @@ onBeforeUnmount(() => {
           <FpButton size="sm" variant="ghost" @click="goPrev">
             <Icon name="skip-back" :size="14" />上一段
           </FpButton>
-          <FpButton size="sm" variant="primary" :loading="saving" @click="saveSegment">
+          <FpButton v-if="lockedSeg" size="sm" variant="glass" :loading="saving" @click="unlockSegment">
+            <Icon name="unlock" :size="14" />解锁
+          </FpButton>
+          <FpButton
+            v-else
+            size="sm"
+            variant="primary"
+            :loading="saving"
+            @click="saveSegment"
+          >
             <Icon name="check" :size="14" />定稿
           </FpButton>
           <FpButton size="sm" variant="ghost" @click="goNext">
@@ -462,4 +1111,91 @@ onBeforeUnmount(() => {
       </FpCard>
     </div>
   </template>
+
+  <FpModal v-model:visible="glossaryOpen" title="专有词表">
+    <template #header>
+      <h3 class="modal-title">专有词表</h3>
+    </template>
+    <p class="modal-note">把常错的词换成正确写法；应用时只替换当前筛选范围内的未锁定片段。</p>
+    <div class="glossary-add">
+      <FpInput v-model="glossaryDraft.from" size="sm" placeholder="错误词" />
+      <span class="text-dim">→</span>
+      <FpInput v-model="glossaryDraft.to" size="sm" placeholder="正确词" />
+      <FpButton size="sm" variant="glass" @click="addGlossaryRule">
+        <Icon name="plus" :size="14" />添加
+      </FpButton>
+    </div>
+    <div class="glossary-list">
+      <div v-for="(rule, index) in glossary" :key="rule.from" class="glossary-row">
+        <span class="glossary-from">{{ rule.from }}</span>
+        <span class="text-dim">→</span>
+        <span class="glossary-to">{{ rule.to }}</span>
+        <FpButton size="sm" variant="ghost" @click="removeGlossaryRule(index)">
+          <Icon name="trash" :size="14" />
+        </FpButton>
+      </div>
+      <p v-if="!glossary.length" class="text-dim glossary-empty">还没有规则，先加一条试试。</p>
+    </div>
+    <template #footer>
+      <FpButton variant="ghost" @click="glossaryOpen = false">关闭</FpButton>
+      <FpButton
+        variant="primary"
+        :loading="batchBusy"
+        :disabled="!glossary.length"
+        @click="applyGlossary"
+      >
+        应用到当前筛选
+      </FpButton>
+    </template>
+  </FpModal>
+
+  <FpModal v-model:visible="revisionOpen" title="修订历史">
+    <template #header>
+      <h3 class="modal-title">修订历史</h3>
+    </template>
+    <p class="modal-note">最近 20 次改动，可一键恢复到任意一版。</p>
+    <div v-if="revisionLoading" class="state-panel">
+      <span class="spinner" />
+      <span>正在加载修订记录…</span>
+    </div>
+    <p v-else-if="!revisions.length" class="text-dim glossary-empty">这段还没有修订记录。</p>
+    <div v-else class="rev-list">
+      <div v-for="rev in revisions" :key="rev.seq" class="rev-row">
+        <div class="rev-head">
+          <strong>r{{ rev.revision }}</strong>
+          <span>{{ rev.editorName || '未知编辑者' }} · {{ fmtWhen(rev.createdAt) }}</span>
+          <FpButton size="sm" variant="ghost" :loading="batchBusy" @click="restoreRevision(rev)">
+            恢复
+          </FpButton>
+        </div>
+        <div class="rev-body">
+          <span v-for="key in revFields(rev)" :key="key" class="rev-field">
+            <em>{{ revLabel(key) }}</em>{{ revValue(rev, key) }}
+          </span>
+        </div>
+      </div>
+    </div>
+    <template #footer>
+      <FpButton variant="ghost" @click="revisionOpen = false">关闭</FpButton>
+    </template>
+  </FpModal>
+
+  <FpModal v-model:visible="helpOpen" title="校对快捷键">
+    <template #header>
+      <h3 class="modal-title">校对快捷键</h3>
+    </template>
+    <div class="shortcut-list">
+      <div><kbd>J</kbd><span>下一段（也可用 ↓）</span></div>
+      <div><kbd>K</kbd><span>上一段（也可用 ↑）</span></div>
+      <div><kbd>Enter</kbd><span>定稿当前片段</span></div>
+      <div><kbd>Ctrl</kbd><kbd>S</kbd><span>定稿当前片段</span></div>
+      <div><kbd>Ctrl</kbd><kbd>Z</kbd><span>撤销上一次改动</span></div>
+      <div><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Z</kbd><span>重做</span></div>
+      <div><kbd>Esc</kbd><span>退出多选 / 清空选择</span></div>
+      <div><kbd>?</kbd><span>打开这个帮助</span></div>
+    </div>
+    <template #footer>
+      <FpButton variant="ghost" @click="helpOpen = false">知道了</FpButton>
+    </template>
+  </FpModal>
 </template>

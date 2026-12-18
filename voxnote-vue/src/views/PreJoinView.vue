@@ -8,7 +8,7 @@ import { activeMeeting, armedMeeting } from '../data/session'
 import { displayName } from '../data/auth'
 import { loadSettings, saveSettings } from '../data/settings'
 import { listAudioInputs, stopStream } from '../utils/audio'
-import { fmtMeetingNo } from '../utils/meeting'
+import { fmtMeetingNo, inviteUrl } from '../utils/meeting'
 import { copyText } from '../utils/clipboard'
 
 const route = useRoute()
@@ -25,6 +25,10 @@ const mic = ref(prefs.mic || 'default')
 const muteOnJoin = ref(Boolean(prefs.autoMute))
 const recordOnJoin = ref(true)
 const captionOnJoin = ref(true)
+/* 录音告知：会议开了录音就必须先确认，才能进房 */
+const consent = ref(false)
+const needConsent = computed(() => Boolean(meeting.value && meeting.value.recording !== false))
+const canJoin = computed(() => !needConsent.value || consent.value)
 
 const deviceOptions = ref([{ label: '系统默认麦克风', value: 'default' }])
 
@@ -217,8 +221,14 @@ async function load() {
 
 async function join() {
   if (!meeting.value) return
+  if (!canJoin.value) {
+    showToast({ message: '请先确认录音告知', tone: 'warning' })
+    return
+  }
   joining.value = true
   try {
+    /* 录音会议必须先把告知确认落到服务端，再进房 */
+    if (needConsent.value) await API.consentRecording(meeting.value.id)
     /* 主持人进来即开始会议；参会者只进房等待，开始权限在服务端 */
     if (meeting.value.status === 'scheduled' && meeting.value.role === 'host') {
       await API.startMeeting(meeting.value.id)
@@ -244,7 +254,7 @@ function cancel() {
 
 async function copyInvite() {
   if (!meeting.value) return
-  const link = meeting.value.invite || `https://voxnote.app/j/${meeting.value.inviteCode || meeting.value.id}`
+  const link = inviteUrl(meeting.value.inviteCode || meeting.value.id)
   const ok = await copyText(link)
   showToast(
     ok
@@ -347,8 +357,23 @@ onBeforeUnmount(() => {
         <FpSwitch v-model="captionOnJoin" size="sm" />
       </div>
 
+      <div v-if="needConsent" class="consent-row">
+        <label class="consent-label">
+          <input v-model="consent" type="checkbox" />
+          <span>本次会议会录音。录音文件只保存在主持人这一侧，用于生成会后文字稿，参会者设备不会留录音。</span>
+        </label>
+        <p v-if="!consent" class="consent-hint">勾选后才能加入</p>
+      </div>
+
       <div class="prejoin-join">
-        <FpButton class="prejoin-primary" variant="primary" size="lg" :loading="joining" @click="join">
+        <FpButton
+          class="prejoin-primary"
+          variant="primary"
+          size="lg"
+          :loading="joining"
+          :disabled="!canJoin"
+          @click="join"
+        >
           {{ meeting.status === 'live' ? '回到会议' : '加入会议' }}
         </FpButton>
       </div>
@@ -395,3 +420,22 @@ onBeforeUnmount(() => {
     </FpCard>
   </div>
 </template>
+
+<style scoped>
+.consent-row { margin-top: 14px; }
+.consent-label {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+.consent-label input { margin-top: 3px; }
+.consent-hint {
+  margin: 6px 0 0 22px;
+  font-size: 12px;
+  color: var(--color-warning);
+}
+</style>

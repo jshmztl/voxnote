@@ -1,7 +1,11 @@
+import { API_BASE } from '../data/http'
+
 export const STATUS_META = {
   live: { label: '进行中', type: 'danger' },
   scheduled: { label: '待开始', type: null },
   processing: { label: '处理中', type: 'warning' },
+  partial_ready: { label: '部分完成', type: 'warning' },
+  ended_unexpected: { label: '异常结束', type: 'warning' },
   ready: { label: '已完成', type: 'success' },
   expired: { label: '已过期', type: null }
 }
@@ -40,4 +44,13 @@ export function fmtMeetingNo(no) {
   if (!digits) return ''
   if (digits.length !== 9) return digits
   return `${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 9)}`
+}
+
+/* 邀请链接指向服务端的产品落地页：网页版已下线，页面会显示会议号并引导装桌面端
+ * 链接形如 http://IP:8787/?join=<code> */
+export function inviteUrl(code) {
+  const value = String(code || '').trim()
+  if (!value) return ''
+  const origin = API_BASE || (typeof window !== 'undefined' ? window.location.origin : '')
+  return `${String(origin).replace(/\/$/, '')}/?join=${encodeURIComponent(value)}`
 }

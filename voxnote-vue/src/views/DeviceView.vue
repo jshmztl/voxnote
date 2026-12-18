@@ -4,7 +4,7 @@ import { useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
-import { listAudioInputs, stopStream } from '../utils/audio'
+import { listAudioInputs, listAudioOutputs, playTestTone, stopStream } from '../utils/audio'
 
 const router = useRouter()
 
@@ -25,6 +25,11 @@ const checks = ref([
   { key: 'network', label: '网络质量', value: '检测中…', ok: false, icon: 'wifi' },
   { key: 'env', label: '环境噪声', value: '等待采样', ok: false, icon: 'volume-2' }
 ])
+
+/* 扬声器：自检页也做一次真实试听，输出设备切换后才能确认声音到底从哪出来 */
+const speaker = ref('')
+const speakerOptions = ref([])
+const speakerTesting = ref(false)
 
 /* ---- 真实麦克风：电平与底噪都来自 WebAudio 采样 ---- */
 const level = ref(0)
@@ -109,6 +114,39 @@ function loop() {
   }
 }
 
+async function refreshSpeakers() {
+  const outputs = await listAudioOutputs()
+  speakerOptions.value = outputs.map((device) => ({
+    label: `${device.name} · ${device.kind}`,
+    value: device.id
+  }))
+  if (!speakerOptions.value.length) {
+    speakerOptions.value = [{ label: '系统默认扬声器', value: 'default' }]
+  }
+  if (!speakerOptions.value.some((item) => item.value === speaker.value)) {
+    speaker.value = speakerOptions.value[0].value
+  }
+}
+
+async function testSpeaker() {
+  if (speakerTesting.value) return
+  speakerTesting.value = true
+  try {
+    const mode = await playTestTone(speaker.value)
+    showToast({
+      message:
+        mode === 'none'
+          ? '当前环境不支持播放测试音'
+          : mode === 'sink'
+            ? '测试音已送到所选扬声器'
+            : '当前环境只能从默认扬声器播放',
+      tone: mode === 'sink' ? 'success' : 'warning'
+    })
+  } finally {
+    speakerTesting.value = false
+  }
+}
+
 async function openMic(deviceId) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     deviceError.value = '当前环境不支持麦克风采集，请用 localhost 或 HTTPS 打开'
@@ -140,6 +178,7 @@ async function openMic(deviceId) {
     })
     startAnalyser()
     await refreshDevices()
+    await refreshSpeakers()
   } catch (err) {
     const denied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError')
     deviceError.value = denied
@@ -186,9 +225,11 @@ const permissionLabel = computed(() => {
   return item.ok ? '已授权' : '待授权'
 })
 
+/* 降噪两档：都用浏览器 3A 的噪声抑制，零延迟、零额外费用。
+ * 第三档「强降噪」需要 TRTC AI 降噪插件（按分钟计费），已按零成本原则搁置 */
 const denoiseOptions = [
   { value: 'off', label: '关闭', desc: '保持原始声音，适合录音棚或独立安静房间。' },
-  { value: 'basic', label: '基础降噪', desc: '浏览器噪声抑制，几乎无额外延迟，覆盖键盘、风扇、空调。' }
+  { value: 'basic', label: '标准降噪', desc: '浏览器噪声抑制，几乎无额外延迟，覆盖键盘、风扇、空调。' }
 ]
 
 async function applyConstraint(patch) {
@@ -209,7 +250,7 @@ function setDenoise(value) {
   if (value === 'off') {
     showToast({ message: '降噪已关闭，将保留完整环境声', tone: 'warning' })
   } else {
-    showToast({ message: '降噪档位：基础降噪', tone: 'success' })
+    showToast({ message: '降噪档位：标准降噪', tone: 'success' })
   }
 }
 
@@ -256,14 +297,26 @@ async function recheck() {
   })
 }
 
+/* 热插拔：设备变化后重新枚举，拔掉的设备不会一直留在下拉框里 */
+function handleDeviceChange() {
+  refreshDevices().catch(() => {})
+  refreshSpeakers().catch(() => {})
+}
+
 onMounted(async () => {
   await openMic('')
   await probeNetwork()
+  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+    navigator.mediaDevices.addEventListener('devicechange', handleDeviceChange)
+  }
 })
 
 onBeforeUnmount(() => {
   if (rafId) cancelAnimationFrame(rafId)
   rafId = null
+  if (navigator.mediaDevices && navigator.mediaDevices.removeEventListener) {
+    navigator.mediaDevices.removeEventListener('devicechange', handleDeviceChange)
+  }
   closeMic()
   if (audioCtx) {
     audioCtx.close()
@@ -347,6 +400,14 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="divider" />
+
+      <div class="label">扬声器</div>
+      <div class="speaker-row">
+        <FpSelect v-model="speaker" :options="speakerOptions" placeholder="选择扬声器" />
+        <FpButton variant="glass" :loading="speakerTesting" @click="testSpeaker">
+          <Icon name="volume-2" :size="16" />试听
+        </FpButton>
+      </div>
     </FpCard>
 
     <FpCard class="glass-card reveal" :bordered="false" shadow="never">
@@ -384,7 +445,7 @@ onBeforeUnmount(() => {
         <div>
           <h2>降噪档位</h2>
         </div>
-        <FpTag type="warning" size="sm">增强降噪需插件支持</FpTag>
+        <FpTag type="success" size="sm">基础 3A · 无需插件</FpTag>
       </div>
 
       <div class="denoise-options">
@@ -406,3 +467,14 @@ onBeforeUnmount(() => {
     </FpCard>
   </div>
 </template>
+
+<style scoped>
+.speaker-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.speaker-row :deep(.fp-select) {
+  flex: 1;
+}
+</style>

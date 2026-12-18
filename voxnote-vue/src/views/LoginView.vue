@@ -2,6 +2,7 @@
 import { computed, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
+import { API } from '../data/api'
 import { login, register } from '../data/auth'
 import { API_BASE } from '../data/http'
 import logoUrl from '../assets/logo.png'
@@ -49,6 +50,21 @@ async function submit() {
     } else {
       await register({ username, password: form.password, displayName: form.displayName.trim() })
       showToast({ message: '账号已创建', tone: 'success' })
+    }
+    /* 从邀请链接进来时，登录后直接入会，不用再让用户手动输邀请码 */
+    const pending = sessionStorage.getItem('voxnote-invite-code')
+    if (pending) {
+      sessionStorage.removeItem('voxnote-invite-code')
+      try {
+        const data = await API.joinMeeting(pending)
+        const id = data && data.meeting ? data.meeting.id : ''
+        if (id) {
+          router.replace(`/prejoin/${id}`)
+          return
+        }
+      } catch (e) {
+        showToast({ message: '邀请码已失效，可在列表重新输入', tone: 'warning' })
+      }
     }
     router.replace('/')
   } catch (e) {
