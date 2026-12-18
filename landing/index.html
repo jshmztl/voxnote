@@ -1,0 +1,756 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>声笺 VoxNote · 把会议的声音，写成能改的文稿</title>
+<meta name="description" content="声笺 VoxNote 是桌面端语音会议工具：逐人分轨录音、本机实时字幕、会后合流回放与时间轴校对，完事直接导出 SRT / ASS / PNG。识别全部在主持人电脑上完成。" />
+<meta name="theme-color" content="#070a10" />
+<meta property="og:title" content="声笺 VoxNote · 会议录音与字幕工作台" />
+<meta property="og:description" content="逐人分轨录音、本机实时字幕、合流回放、时间轴校对，导出 SRT / ASS / PNG。" />
+<meta property="og:type" content="website" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23070a10'/%3E%3Cg fill='%232e8bff'%3E%3Crect x='15' y='26' width='5' height='12' rx='2.5'/%3E%3Crect x='25' y='18' width='5' height='28' rx='2.5'/%3E%3Crect x='35' y='22' width='5' height='20' rx='2.5'/%3E%3Crect x='45' y='28' width='5' height='8' rx='2.5' fill='%2335d6b0'/%3E%3C/g%3E%3C/svg%3E" />
+<style>
+  /* ============ 基础与设计变量 ============ */
+  :root {
+    --ink: #070a10;
+    --ink-2: #0b1018;
+    --panel: rgba(255, 255, 255, 0.035);
+    --panel-strong: rgba(255, 255, 255, 0.06);
+    --line: rgba(255, 255, 255, 0.09);
+    --line-soft: rgba(255, 255, 255, 0.055);
+    --text: #eef3fa;
+    --text-2: #a7b3c4;
+    --text-3: #6d7a8c;
+    --blue: #2e8bff;
+    --blue-soft: rgba(46, 139, 255, 0.14);
+    --teal: #35d6b0;
+    --warm: #ffb35c;
+    --radius: 18px;
+    --radius-sm: 12px;
+    --max: 1180px;
+    --font: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, "Liberation Mono", monospace;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--ink);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 16px;
+    line-height: 1.7;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    overflow-x: hidden;
+  }
+  body::before {
+    /* 极细网格 + 两处克制光晕，撑起深色空间感 */
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    background:
+      radial-gradient(900px 520px at 82% -8%, rgba(46, 139, 255, 0.18), transparent 68%),
+      radial-gradient(720px 420px at 6% 12%, rgba(53, 214, 176, 0.07), transparent 70%),
+      linear-gradient(180deg, #070a10 0%, #070a10 42%, #060910 100%);
+  }
+  body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    opacity: 0.5;
+    background-image:
+      linear-gradient(rgba(255, 255, 255, 0.028) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, 0.028) 1px, transparent 1px);
+    background-size: 72px 72px;
+    mask-image: radial-gradient(1200px 700px at 50% 0%, #000 20%, transparent 85%);
+  }
+  a { color: inherit; text-decoration: none; }
+  img { max-width: 100%; display: block; }
+  ::selection { background: rgba(46, 139, 255, 0.35); }
+  :focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; border-radius: 6px; }
+
+  .wrap { width: min(var(--max), calc(100% - 48px)); margin-inline: auto; }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .skip {
+    position: absolute; left: -999px; top: 8px; z-index: 100;
+    background: var(--blue); color: #fff; padding: 8px 14px; border-radius: 8px;
+  }
+  .skip:focus { left: 16px; }
+
+  /* ============ 顶栏 ============ */
+  header.site {
+    position: sticky; top: 0; z-index: 50;
+    backdrop-filter: blur(18px) saturate(140%);
+    background: rgba(7, 10, 16, 0.72);
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .nav {
+    height: 66px;
+    display: flex; align-items: center; gap: 28px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.01em; }
+  .brand svg { width: 30px; height: 30px; flex: none; }
+  .brand small {
+    font-family: var(--mono); font-size: 11px; font-weight: 500;
+    color: var(--text-3); letter-spacing: 0.14em; text-transform: uppercase;
+  }
+  .nav-links { display: flex; gap: 24px; margin-left: auto; }
+  .nav-links a { font-size: 14px; color: var(--text-2); transition: color 0.2s var(--ease); }
+  .nav-links a:hover { color: var(--text); }
+  .nav-cta {
+    font-size: 14px; font-weight: 600; padding: 9px 16px; border-radius: 999px;
+    background: var(--blue); color: #fff; box-shadow: 0 6px 22px rgba(46, 139, 255, 0.28);
+    transition: transform 0.2s var(--ease), box-shadow 0.2s var(--ease);
+  }
+  .nav-cta:hover { transform: translateY(-1px); box-shadow: 0 10px 26px rgba(46, 139, 255, 0.36); }
+
+  /* ============ Hero ============ */
+  .hero { padding: 76px 0 40px; }
+  .hero-grid {
+    display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+    gap: 56px; align-items: center;
+  }
+  .eyebrow {
+    display: inline-flex; align-items: center; gap: 10px;
+    font-family: var(--mono); font-size: 11.5px; letter-spacing: 0.18em;
+    text-transform: uppercase; color: var(--text-3);
+    padding: 6px 12px; border: 1px solid var(--line); border-radius: 999px;
+    background: rgba(255, 255, 255, 0.02);
+  }
+  .eyebrow i {
+    width: 6px; height: 6px; border-radius: 50%; background: var(--teal);
+    box-shadow: 0 0 12px var(--teal);
+  }
+  h1 {
+    margin: 22px 0 18px;
+    font-size: clamp(38px, 5.2vw, 62px);
+    line-height: 1.14; letter-spacing: -0.02em; font-weight: 700;
+  }
+  h1 em { font-style: normal; color: var(--blue); }
+  .hero p.lead {
+    margin: 0; max-width: 34em; color: var(--text-2); font-size: 17px;
+  }
+  .hero-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 30px; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 9px;
+    height: 48px; padding: 0 22px; border-radius: 12px; font-size: 15px; font-weight: 600;
+    border: 1px solid transparent; cursor: pointer; transition: all 0.2s var(--ease);
+  }
+  .btn svg { width: 17px; height: 17px; }
+  .btn-primary { background: var(--blue); color: #fff; box-shadow: 0 10px 30px rgba(46, 139, 255, 0.3); }
+  .btn-primary:hover { transform: translateY(-2px); box-shadow: 0 16px 36px rgba(46, 139, 255, 0.38); }
+  .btn-ghost { background: rgba(255, 255, 255, 0.03); border-color: var(--line); color: var(--text); }
+  .btn-ghost:hover { background: rgba(255, 255, 255, 0.07); border-color: rgba(255, 255, 255, 0.18); }
+  .hero-facts {
+    display: flex; flex-wrap: wrap; gap: 8px 22px; margin-top: 22px;
+    font-size: 13px; color: var(--text-3);
+  }
+  .hero-facts span { display: inline-flex; align-items: center; gap: 7px; }
+  .hero-facts span::before {
+    content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--teal);
+  }
+
+  /* 分轨演示卡：Hero 右侧的主视觉，用产品自己的语言（波形 + 分轨）而不是通用插画 */
+  .mix-demo {
+    position: relative;
+    border: 1px solid var(--line);
+    border-radius: 22px;
+    background: linear-gradient(165deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.015) 55%);
+    padding: 20px 20px 18px;
+    box-shadow: 0 30px 80px rgba(0, 0, 0, 0.45);
+  }
+  .mix-demo::before {
+    content: "";
+    position: absolute; inset: -1px; border-radius: 22px; pointer-events: none;
+    background: linear-gradient(140deg, rgba(46, 139, 255, 0.5), transparent 42%, transparent 62%, rgba(53, 214, 176, 0.35));
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor; mask-composite: exclude;
+    padding: 1px;
+  }
+  .mix-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+  .mix-head strong { font-size: 13.5px; font-weight: 600; letter-spacing: 0.01em; }
+  .mix-head span { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+  .mix-row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .mix-who {
+    width: 62px; flex: none; display: flex; align-items: center; gap: 7px;
+    font-size: 12px; color: var(--text-2);
+  }
+  .mix-who b {
+    width: 20px; height: 20px; border-radius: 50%; flex: none;
+    display: grid; place-items: center; font-size: 10px; font-weight: 600; color: #04121f;
+    background: var(--c, var(--blue));
+  }
+  .mix-track {
+    position: relative; flex: 1; height: 26px; border-radius: 7px;
+    background: rgba(255, 255, 255, 0.035); overflow: hidden;
+  }
+  .mix-track svg { position: absolute; inset: 6px 8px; width: calc(100% - 16px); height: calc(100% - 12px); }
+  .mix-track svg path { fill: none; stroke: var(--c, var(--blue)); stroke-width: 1.6; opacity: 0.85; }
+  .mix-playhead {
+    position: absolute; top: 0; bottom: 0; left: 46%; width: 2px;
+    background: linear-gradient(180deg, var(--teal), rgba(53, 214, 176, 0.2));
+    box-shadow: 0 0 14px rgba(53, 214, 176, 0.7);
+  }
+  .mix-foot {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line-soft);
+    font-family: var(--mono); font-size: 11px; color: var(--text-3);
+  }
+  .mix-foot b { color: var(--text-2); font-weight: 500; }
+  .mix-note { margin-top: 12px; font-size: 11.5px; color: var(--text-3); line-height: 1.6; }
+
+  /* ============ 加入会议条 ============ */
+  .join-strip {
+    margin: 26px 0 0; padding: 18px 20px; border-radius: var(--radius);
+    border: 1px solid var(--line); background: var(--panel);
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px 20px; align-items: center;
+  }
+  .join-strip h2 { margin: 0 0 3px; font-size: 15px; }
+  .join-strip p { margin: 0; font-size: 13px; color: var(--text-3); }
+  .join-form { display: flex; gap: 8px; }
+  .join-form input {
+    width: 208px; height: 42px; padding: 0 14px; border-radius: 10px;
+    background: rgba(255, 255, 255, 0.04); border: 1px solid var(--line);
+    color: var(--text); font-family: var(--mono); font-size: 14px; letter-spacing: 0.02em;
+  }
+  .join-form input::placeholder { color: var(--text-3); font-family: var(--font); letter-spacing: 0; }
+  .join-form input:focus { border-color: rgba(46, 139, 255, 0.55); outline: none; box-shadow: 0 0 0 3px rgba(46, 139, 255, 0.14); }
+  .join-form button { height: 42px; padding: 0 18px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel-strong); color: var(--text); font-size: 14px; cursor: pointer; transition: background 0.2s var(--ease); }
+  .join-form button:hover { background: rgba(255, 255, 255, 0.1); }
+  .join-hint { grid-column: 1 / -1; font-size: 12.5px; color: var(--warm); min-height: 0; }
+  .join-hint:empty { display: none; }
+
+  /* ============ 通用区块 ============ */
+  section { padding: 78px 0; }
+  .section-head { max-width: 640px; margin-bottom: 38px; }
+  .section-kicker {
+    display: block; font-family: var(--mono); font-size: 11px; letter-spacing: 0.2em;
+    text-transform: uppercase; color: var(--blue); margin-bottom: 12px;
+  }
+  h2.title { margin: 0 0 12px; font-size: clamp(26px, 3.4vw, 36px); line-height: 1.24; letter-spacing: -0.015em; }
+  .section-head p { margin: 0; color: var(--text-2); font-size: 15.5px; }
+
+  /* 功能：编号条目，两列但不做等宽卡片墙 */
+  .features { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 56px; }
+  .feature { padding: 26px 0; border-top: 1px solid var(--line-soft); }
+  .feature:nth-child(1), .feature:nth-child(2) { border-top-color: rgba(255, 255, 255, 0.14); }
+  .feature-top { display: flex; align-items: baseline; gap: 14px; margin-bottom: 8px; }
+  .feature-idx { font-family: var(--mono); font-size: 12px; color: var(--text-3); letter-spacing: 0.06em; }
+  .feature h3 { margin: 0; font-size: 17.5px; letter-spacing: -0.01em; }
+  .feature p { margin: 0; color: var(--text-2); font-size: 14.5px; }
+  .feature .tag {
+    display: inline-block; margin-top: 10px; font-family: var(--mono); font-size: 10.5px;
+    letter-spacing: 0.08em; text-transform: uppercase; color: var(--teal);
+    border: 1px solid rgba(53, 214, 176, 0.28); border-radius: 999px; padding: 2px 9px;
+  }
+
+  /* ============ 截图 ============ */
+  .shots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 26px; }
+  .shot {
+    margin: 0; border: 1px solid var(--line); border-radius: var(--radius);
+    background: rgba(255, 255, 255, 0.02); overflow: hidden;
+    transition: transform 0.35s var(--ease), border-color 0.35s var(--ease);
+  }
+  .shot:hover { transform: translateY(-3px); border-color: rgba(255, 255, 255, 0.16); }
+  .shot.wide { grid-column: 1 / -1; }
+  .shot img { width: 100%; height: auto; }
+  .shot figcaption {
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    padding: 12px 16px; border-top: 1px solid var(--line-soft);
+    font-size: 13px; color: var(--text-2);
+  }
+  .shot figcaption span { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+
+  /* ============ 流程 ============ */
+  .flow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 18px; counter-reset: step; }
+  .flow-step { position: relative; padding: 20px 18px 18px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--panel); }
+  .flow-step::before {
+    counter-increment: step; content: "0" counter(step);
+    font-family: var(--mono); font-size: 11px; color: var(--blue); letter-spacing: 0.12em;
+  }
+  .flow-step h3 { margin: 8px 0 6px; font-size: 15px; }
+  .flow-step p { margin: 0; font-size: 13px; color: var(--text-2); }
+
+  /* ============ 下载 ============ */
+  .download {
+    display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.75fr);
+    gap: 40px; align-items: center;
+    padding: 34px; border: 1px solid var(--line); border-radius: 24px;
+    background:
+      radial-gradient(600px 220px at 12% 0%, rgba(46, 139, 255, 0.16), transparent 70%),
+      linear-gradient(150deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.012));
+  }
+  .download h2 { margin: 0 0 10px; font-size: clamp(24px, 3vw, 32px); letter-spacing: -0.015em; }
+  .download p { margin: 0 0 22px; color: var(--text-2); font-size: 15px; max-width: 34em; }
+  .download .btn { width: 100%; max-width: 320px; }
+  .download-meta { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 6px 18px; font-family: var(--mono); font-size: 11.5px; color: var(--text-3); }
+  .download-side { border-left: 1px solid var(--line-soft); padding-left: 32px; }
+  .download-side div + div { margin-top: 14px; }
+  .download-side dt { font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--text-3); font-family: var(--mono); }
+  .download-side dd { margin: 3px 0 0; font-size: 13.5px; color: var(--text-2); }
+
+  /* ============ FAQ ============ */
+  .faq { max-width: 820px; }
+  .faq details { border-bottom: 1px solid var(--line-soft); }
+  .faq summary {
+    list-style: none; cursor: pointer; padding: 18px 30px 18px 0; position: relative;
+    font-size: 15.5px; font-weight: 500;
+  }
+  .faq summary::-webkit-details-marker { display: none; }
+  .faq summary::after {
+    content: "+"; position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+    font-family: var(--mono); font-size: 18px; color: var(--text-3); transition: transform 0.2s var(--ease);
+  }
+  .faq details[open] summary::after { transform: translateY(-50%) rotate(45deg); color: var(--blue); }
+  .faq p { margin: 0 0 18px; color: var(--text-2); font-size: 14.5px; max-width: 62ch; }
+
+  /* ============ 页脚 ============ */
+  footer.site { border-top: 1px solid var(--line-soft); padding: 34px 0 44px; }
+  .foot { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 26px; font-size: 12.5px; color: var(--text-3); }
+  .foot .brand { font-size: 14px; color: var(--text-2); }
+  .foot .sep { margin-left: auto; }
+
+  /* ============ 会议号提示横幅 ============ */
+  .join-banner {
+    display: none; position: sticky; top: 66px; z-index: 40;
+    border-bottom: 1px solid rgba(255, 179, 92, 0.35);
+    background: linear-gradient(90deg, rgba(255, 179, 92, 0.16), rgba(255, 179, 92, 0.06));
+    backdrop-filter: blur(14px);
+  }
+  .join-banner.on { display: block; }
+  .join-banner .wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 11px 0; }
+  .join-banner strong { font-size: 13.5px; color: var(--warm); }
+  .join-banner b { font-family: var(--mono); font-size: 15px; letter-spacing: 0.08em; color: #fff; }
+  .join-banner small { font-size: 12.5px; color: var(--text-2); }
+  .join-banner button {
+    margin-left: auto; height: 32px; padding: 0 14px; border-radius: 8px; cursor: pointer;
+    border: 1px solid rgba(255, 179, 92, 0.4); background: rgba(255, 179, 92, 0.14);
+    color: #ffd8a8; font-size: 12.5px;
+  }
+  .join-banner button:hover { background: rgba(255, 179, 92, 0.22); }
+
+  /* ============ 动效 ============ */
+  .reveal { opacity: 0; transform: translateY(18px); transition: opacity 0.7s var(--ease), transform 0.7s var(--ease); }
+  .reveal.in { opacity: 1; transform: none; }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    .reveal { opacity: 1; transform: none; transition: none; }
+    .shot, .btn, .nav-cta { transition: none; }
+  }
+
+  /* ============ 响应式 ============ */
+  @media (max-width: 980px) {
+    .hero { padding: 54px 0 20px; }
+    .hero-grid { grid-template-columns: 1fr; gap: 38px; }
+    .features { grid-template-columns: 1fr; gap: 0; }
+    .feature:nth-child(2) { border-top-color: var(--line-soft); }
+    .shots { grid-template-columns: 1fr; }
+    .flow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .download { grid-template-columns: 1fr; gap: 26px; padding: 26px; }
+    .download-side { border-left: 0; border-top: 1px solid var(--line-soft); padding: 20px 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 18px; }
+    .download-side dt { margin-top: 0; }
+    .join-strip { grid-template-columns: 1fr; }
+    .join-form input { width: 100%; }
+    .join-form { flex-wrap: wrap; }
+    .join-banner { top: 0; position: static; }
+  }
+  @media (max-width: 720px) {
+    .wrap { width: calc(100% - 32px); }
+    .nav { height: 60px; gap: 14px; }
+    .nav-links { display: none; }
+    .nav-cta { margin-left: auto; font-size: 13px; padding: 8px 13px; }
+    .brand small { display: none; }
+    h1 { font-size: clamp(32px, 9vw, 42px); }
+    section { padding: 56px 0; }
+    .hero-facts { gap: 6px 16px; }
+    .flow { grid-template-columns: 1fr; }
+    .download .btn { max-width: none; }
+    .download-side { grid-template-columns: 1fr 1fr; }
+    .shot figcaption { flex-direction: column; align-items: flex-start; gap: 4px; }
+  }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">跳到主要内容</a>
+
+<header class="site">
+  <div class="wrap nav">
+    <a class="brand" href="#top" aria-label="声笺 VoxNote 首页">
+      <svg viewBox="0 0 64 64" aria-hidden="true">
+        <rect width="64" height="64" rx="16" fill="#0d1420" stroke="rgba(255,255,255,.12)" />
+        <g fill="#2e8bff">
+          <rect x="15" y="26" width="5" height="12" rx="2.5" />
+          <rect x="25" y="17" width="5" height="30" rx="2.5" />
+          <rect x="35" y="22" width="5" height="20" rx="2.5" />
+        </g>
+        <rect x="45" y="28" width="5" height="8" rx="2.5" fill="#35d6b0" />
+      </svg>
+      声笺 <small>VoxNote</small>
+    </a>
+    <nav class="nav-links" aria-label="页面导航">
+      <a href="#features">功能</a>
+      <a href="#shots">界面</a>
+      <a href="#download">下载</a>
+      <a href="#faq">常见问题</a>
+    </nav>
+    <a class="nav-cta" href="#download">下载 Windows 版</a>
+  </div>
+</header>
+
+<section class="join-banner" id="joinBanner" role="status" aria-live="polite">
+  <div class="wrap">
+    <strong>会议邀请</strong>
+    <b id="joinCodeText">—</b>
+    <small>复制会议号，打开声笺桌面端后选择「加入会议」粘贴即可。</small>
+    <button type="button" id="joinCopy">复制会议号</button>
+  </div>
+</section>
+
+<main id="main">
+  <div class="wrap" id="top">
+    <section class="hero">
+      <div class="hero-grid">
+        <div>
+          <span class="eyebrow"><i></i>DESKTOP · 语音会议 + 逐人分轨录音</span>
+          <h1>把会议的声音，<br />写成<em>能改</em>的文稿。</h1>
+          <p class="lead">
+            主持人一开录，声笺就按人各开一路音轨；字幕在本机识别，会后自动对齐成一条时间轴。
+            校对完直接导出 SRT、ASS 或 PNG——整条链路不经过云端，也没有按分钟计费。
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="/update/VoxNote-0.1.0-x64-setup.exe" download>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 19h16" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              下载 Windows 版
+            </a>
+            <a class="btn btn-ghost" href="#shots">先看界面</a>
+          </div>
+          <div class="hero-facts">
+            <span>Windows 10 / 11 x64</span>
+            <span>免费，无云端算力</span>
+            <span>识别只在你的电脑上跑</span>
+          </div>
+        </div>
+
+        <div class="mix-demo" aria-hidden="true">
+          <div class="mix-head">
+            <strong>合流回放 · 产品周会</strong>
+            <span>00:24 / 01:12</span>
+          </div>
+          <div class="mix-row" style="--c:#2e8bff">
+            <div class="mix-who"><b style="--c:#2e8bff">林</b>林岸</div>
+            <div class="mix-track" style="--c:#2e8bff">
+              <svg viewBox="0 0 300 14" preserveAspectRatio="none"><path d="M0 7h8l4-5 4 10 4-8 4 6 4-9 4 12 4-7 4 4 4-8 4 10 4-6 4 5 4-9 4 11 4-7 4 5 4-8 4 9 4-4 4 7 4-9 4 6 4-10 4 8 4-5 4 6 4-8 4 9 4-4 4 12 4-8 4 4 4-9 4 10 4-6 4 3 4-7 4 8 4-3 4 5 4-6 4 4 4-8 4 9 4-5 4 6 4-7 4 3 4 8 4-6 4 4 4-9 4 10 4-6 4 5 4-7 4 3 4 8 4-4 4 6 4-9 4 10 4-5 4 4 4-8 4 7 4-3 4 6 4-5 4 8"/></svg>
+              <span class="mix-playhead"></span>
+            </div>
+          </div>
+          <div class="mix-row" style="--c:#35d6b0">
+            <div class="mix-who"><b style="--c:#35d6b0">周</b>周予</div>
+            <div class="mix-track" style="--c:#35d6b0">
+              <svg viewBox="0 0 300 14" preserveAspectRatio="none"><path d="M0 7h26l4-3 4 6 4-4 4 2 4-5 4 7 4-4 4 3 4-6 4 8 4-5 4 4 4-7 4 9 4-6 4 4 4-8 4 10 4-5 4 3 4-6 4 8 4-4 4 5 4-7 4 9 4-5 4 4 4-6 4 8 4-4 4 3 4-7 4 9 4-5 4 4 4-8 4 10 4-5 4 3 4-6 4 8 4-4 4 5 4-7 4 9 4-5 4 4 4-6 4 8 4-4 4 32h300"/></svg>
+              <span class="mix-playhead"></span>
+            </div>
+          </div>
+          <div class="mix-row" style="--c:#ffb35c">
+            <div class="mix-who"><b style="--c:#ffb35c">陈</b>陈述</div>
+            <div class="mix-track" style="--c:#ffb35c">
+              <svg viewBox="0 0 300 14" preserveAspectRatio="none"><path d="M0 7h96l4-4 4 7 4-5 4 3 4-6 4 8 4-4 4 4 4-7 4 9 4-5 4 4 4-8 4 10 4-5 4 4 4-6 4 8 4-4 4 5 4-7 4 9 4-5 4 4 4-6 4 8 4-4 4 3 4-7 4 9 4-5 4 4 4-8 4 10 4-5 4 4 4-6 4 8 4-4 4 5 4-7 4 9 4-5 4 4 4-6 4 8 4-4 4 3 4-7 4 9 4-5 4 4 4-8 4 10 4-5 4 4 4-6 4 8 4-4 4 32h300"/></svg>
+              <span class="mix-playhead"></span>
+            </div>
+          </div>
+          <div class="mix-foot">
+            <span>3 路音轨 · 按录制偏移对齐</span>
+            <span><b>缺口 0 处</b> · 逐人静音</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="join-strip reveal">
+        <div>
+          <h2>收到会议邀请？</h2>
+          <p>输入 9 位会议号，先装好桌面端，再在「加入会议」里粘贴。</p>
+        </div>
+        <form class="join-form" id="joinForm" autocomplete="off">
+          <label for="joinInput" class="skip">会议号</label>
+          <input id="joinInput" inputmode="numeric" maxlength="11" placeholder="例如 252 574 410" aria-describedby="joinHint" />
+          <button type="submit">查找会议</button>
+        </form>
+        <p class="join-hint" id="joinHint"></p>
+      </div>
+    </section>
+  </div>
+
+  <div class="wrap">
+    <section id="features">
+      <div class="section-head reveal">
+        <span class="section-kicker">CAPABILITIES</span>
+        <h2 class="title">不是把会议录下来，而是把内容留下来。</h2>
+        <p>录音、字幕、校对、导出是一条链。声笺把每一环都做成能追溯的真实数据，而不是一段无法编辑的音频。</p>
+      </div>
+      <div class="features">
+        <article class="feature reveal">
+          <div class="feature-top"><span class="feature-idx">01</span><h3>逐人分轨录音</h3></div>
+          <p>主持人按参会者各开一路音轨，每 8 秒一片边录边传；断网只丢当前片，恢复后从断点续传。无人说话的片段只推进时间轴，不占存储。</p>
+          <span class="tag">分片直传 · 断点续传</span>
+        </article>
+        <article class="feature reveal">
+          <div class="feature-top"><span class="feature-idx">02</span><h3>本机实时字幕</h3></div>
+          <p>每个人只识别自己并上传文本，先上屏草稿、稳定后落定，房间内实时同步。识别在你的电脑上完成，语音不出本机。</p>
+          <span class="tag">本地识别 · SSE 推送</span>
+        </article>
+        <article class="feature reveal">
+          <div class="feature-top"><span class="feature-idx">03</span><h3>合流回放</h3></div>
+          <p>会后把所有分轨按录制偏移对齐到同一条时间轴，像听一场正常会议：单轨静音、调音量、拖进度，定位到哪句就校对哪句。</p>
+          <span class="tag">多轨对齐 · 拖动定位</span>
+        </article>
+        <article class="feature reveal">
+          <div class="feature-top"><span class="feature-idx">04</span><h3>时间轴校对</h3></div>
+          <p>定稿即锁定，时间可微调；批量定稿、撤销重做、J/K 切段、Enter 定稿，说话人错了整段换轨，专有词表一键替换，每次改动都有修订历史。</p>
+          <span class="tag">改到能用为止</span>
+        </article>
+        <article class="feature reveal">
+          <div class="feature-top"><span class="feature-idx">05</span><h3>多格式导出</h3></div>
+          <p>SRT、ASS、PNG 三种成品，支持逐人拆分、仅导出当前段；样式（字号、颜色、位置、说话人、描边）所见即所得，文件按保留天数自动清理。</p>
+          <span class="tag">SRT · ASS · PNG</span>
+        </article>
+        <article class="feature reveal">
+          <div class="feature-top"><span class="feature-idx">06</span><h3>会中可靠性与联动</h3></div>
+          <p>网络劣化提前告警、断线自动重连、设备热插拔自动切换；可跟随 OBS 开始/暂停/停止录制，画面与音轨用同一时间基准对齐。</p>
+          <span class="tag">自愈 · OBS 联动</span>
+        </article>
+      </div>
+    </section>
+
+    <section id="shots">
+      <div class="section-head reveal">
+        <span class="section-kicker">INTERFACE</span>
+        <h2 class="title">界面就是工作台。</h2>
+        <p>没有多余的仪表盘。左边选会议，右边是录音资产、时间轴和导出，所有数字都来自真实入库的数据。</p>
+      </div>
+      <div class="shots">
+        <figure class="shot wide reveal">
+          <img src="assets/meetings.png" width="1024" height="640" loading="lazy" alt="声笺会议列表：加入会议、发起会议与最近会议卡片" />
+          <figcaption>会议列表 <span>NOTES / 最近会议</span></figcaption>
+        </figure>
+        <figure class="shot reveal">
+          <img src="assets/timeline.png" width="1024" height="640" loading="lazy" alt="时间轴校对界面：按段编辑正文、定稿与说话人" />
+          <figcaption>时间轴校对 <span>EDIT / 逐段定稿</span></figcaption>
+        </figure>
+        <figure class="shot reveal">
+          <img src="assets/replay.png" width="1024" height="640" loading="lazy" alt="合流回放界面：多路音轨、播放头与逐人音量" />
+          <figcaption>合流回放 <span>MIX / 多轨对齐</span></figcaption>
+        </figure>
+        <figure class="shot reveal">
+          <img src="assets/export.png" width="1024" height="640" loading="lazy" alt="导出界面：格式、预览、样式与历史导出" />
+          <figcaption>导出与样式 <span>EXPORT / SRT · ASS · PNG</span></figcaption>
+        </figure>
+        <figure class="shot reveal">
+          <img src="assets/detail.png" width="1024" height="640" loading="lazy" alt="会议详情：时长、参会者、音轨资产、字幕段与缺口" />
+          <figcaption>会议详情 <span>MEETING / 真实入库数据</span></figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="flow">
+      <div class="section-head reveal">
+        <span class="section-kicker">WORKFLOW</span>
+        <h2 class="title">从发起到交付，四步。</h2>
+      </div>
+      <div class="flow">
+        <article class="flow-step reveal"><h3>发起或加入</h3><p>创建会议拿到 9 位会议号，或输入别人的会议号加入房间。</p></article>
+        <article class="flow-step reveal"><h3>开会</h3><p>主持人开录后按人分轨、边录边传；字幕实时上屏，网络与设备状态可见。</p></article>
+        <article class="flow-step reveal"><h3>会后识别</h3><p>结束会议自动排队，在主持人电脑上补齐识别，进度与失败原因都能看到。</p></article>
+        <article class="flow-step reveal"><h3>校对与导出</h3><p>对着音频逐段改稿，定稿后导出 SRT、ASS 或字幕图片。</p></article>
+      </div>
+    </section>
+
+    <section id="download">
+      <div class="download reveal">
+        <div>
+          <span class="section-kicker">DOWNLOAD</span>
+          <h2>装好就能开会。</h2>
+          <p>桌面端负责录音、识别与校对，服务器只保存数据与编排任务。安装包来自同一台服务器，检查更新可直接下载新版本。</p>
+          <a class="btn btn-primary" href="/update/VoxNote-0.1.0-x64-setup.exe" download>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 19h16" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            下载 Windows 安装包
+          </a>
+          <div class="download-meta">
+            <span id="versionText">版本 0.1.0</span>
+            <span id="sizeText">约 118 MB</span>
+            <span>NSIS · x64</span>
+          </div>
+        </div>
+        <dl class="download-side">
+          <div><dt>系统</dt><dd>Windows 10 / 11（x64）</dd></div>
+          <div><dt>麦克风</dt><dd>任意输入设备，支持热插拔</dd></div>
+          <div><dt>联网</dt><dd>开会与同步需要，识别在本机</dd></div>
+          <div><dt>签名</dt><dd>未签名，安装时如遇提示选择「仍要运行」</dd></div>
+          <div><dt>费用</dt><dd>免费，无云端算力账单</dd></div>
+          <div><dt>数据</dt><dd>按保留策略自动清理，可手动删除</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <section id="faq">
+      <div class="section-head reveal">
+        <span class="section-kicker">FAQ</span>
+        <h2 class="title">常见问题。</h2>
+      </div>
+      <div class="faq reveal">
+        <details>
+          <summary>录音和文稿存在哪里？</summary>
+          <p>存在你自己的声笺服务器上（默认同一台机器），按账号设置的保留天数自动清理；也可以在会议详情里手动删除，录音文件会一并删除。</p>
+        </details>
+        <details>
+          <summary>识别会把语音上传到云端吗？</summary>
+          <p>不会。实时字幕与会后识别都在主持人的电脑上运行本地模型，服务器只接收文字结果；录音文件仅用于回放与重识别。</p>
+        </details>
+        <details>
+          <summary>需要 GPU 吗？</summary>
+          <p>不需要。桌面端用 CPU 跑本地识别，普通轻薄本可用；会议越长，会后识别排队时间越长，进度会显示在详情页。</p>
+        </details>
+        <details>
+          <summary>网页版还能开会吗？</summary>
+          <p>网页版已下线，改为纯桌面端。旧的邀请链接现在会打开这个介绍页，并在顶部显示会议号，复制后到桌面端加入即可。</p>
+        </details>
+        <details>
+          <summary>为什么安装时提示「未知发布者」？</summary>
+          <p>安装包没有购买代码签名证书。确认来源是这台服务器后，选择「更多信息 → 仍要运行」即可。</p>
+        </details>
+        <details>
+          <summary>更新怎么装？</summary>
+          <p>在桌面端「设置 → 版本与更新」点检查更新，有新版本会下载并拉起安装程序；也可以直接在本页重新下载覆盖安装。</p>
+        </details>
+      </div>
+    </section>
+  </div>
+</main>
+
+<footer class="site">
+  <div class="wrap foot">
+    <span class="brand">声笺 VoxNote</span>
+    <span>桌面端语音会议 · 逐人分轨录音 · 本机字幕</span>
+    <span class="sep"></span>
+    <span>© <span id="year">2026</span> 声笺</span>
+  </div>
+</footer>
+
+<script>
+  (function () {
+    var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    document.getElementById('year').textContent = String(new Date().getFullYear());
+
+    /* 滚动进入：只做一次性淡入，减少动效偏好下直接显示 */
+    if (!reduceMotion && 'IntersectionObserver' in window) {
+      var io = new IntersectionObserver(function (entries) {
+        entries.forEach(function (entry) {
+          if (entry.isIntersecting) {
+            entry.target.classList.add('in');
+            io.unobserve(entry.target);
+          }
+        });
+      }, { rootMargin: '0px 0px -8% 0px', threshold: 0.08 });
+      document.querySelectorAll('.reveal').forEach(function (el) { io.observe(el); });
+    } else {
+      document.querySelectorAll('.reveal').forEach(function (el) { el.classList.add('in'); });
+    }
+
+    /* 会议号：支持 ?join=123456789 与旧邀请链接 #/j/123456789 */
+    function readJoinCode() {
+      var code = '';
+      try {
+        var params = new URLSearchParams(window.location.search);
+        code = params.get('join') || params.get('code') || '';
+      } catch (e) { }
+      if (!code && window.location.hash) {
+        var match = /^#\/j\/([0-9A-Za-z_-]+)/.exec(window.location.hash);
+        if (match) code = decodeURIComponent(match[1]);
+      }
+      return String(code || '').replace(/\D/g, '').slice(0, 9);
+    }
+
+    function fmt(code) {
+      if (!code) return '';
+      if (code.length !== 9) return code;
+      return code.slice(0, 3) + ' ' + code.slice(3, 6) + ' ' + code.slice(6, 9);
+    }
+
+    var joinCode = readJoinCode();
+    var banner = document.getElementById('joinBanner');
+    var bannerText = document.getElementById('joinCodeText');
+    var bannerCopy = document.getElementById('joinCopy');
+    var hint = document.getElementById('joinHint');
+    var input = document.getElementById('joinInput');
+
+    if (joinCode) {
+      bannerText.textContent = fmt(joinCode) || joinCode;
+      banner.classList.add('on');
+      hint.textContent = '会议号 ' + (fmt(joinCode) || joinCode) + ' 已识别：先下载安装，再在「加入会议」里粘贴。';
+    }
+
+    bannerCopy.addEventListener('click', function () {
+      var text = fmt(joinCode) || joinCode;
+      if (!text) return;
+      var done = function () {
+        bannerCopy.textContent = '已复制';
+        setTimeout(function () { bannerCopy.textContent = '复制会议号'; }, 1800);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, function () { });
+      } else {
+        var area = document.createElement('textarea');
+        area.value = text;
+        document.body.appendChild(area);
+        area.select();
+        try { document.execCommand('copy'); done(); } catch (e) { }
+        area.remove();
+      }
+    });
+
+    document.getElementById('joinForm').addEventListener('submit', function (event) {
+      event.preventDefault();
+      var code = String(input.value || '').replace(/\D/g, '').slice(0, 9);
+      if (code.length !== 9) {
+        hint.textContent = '会议号是 9 位数字，请检查后再试。';
+        input.focus();
+        return;
+      }
+      joinCode = code;
+      bannerText.textContent = fmt(code);
+      banner.classList.add('on');
+      hint.textContent = '会议号 ' + fmt(code) + '：桌面端安装后，在首页粘贴即可加入。';
+      document.getElementById('download').scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
+    });
+
+    input.addEventListener('input', function () {
+      var digits = String(input.value || '').replace(/\D/g, '').slice(0, 9);
+      input.value = digits.length > 6 ? digits.slice(0, 3) + ' ' + digits.slice(3, 6) + ' ' + digits.slice(6)
+        : digits.length > 3 ? digits.slice(0, 3) + ' ' + digits.slice(3)
+        : digits;
+    });
+
+    /* 版本与体积从 update.json / 安装包头读取，取不到就用兜底文案 */
+    fetch('/update.json?t=' + Date.now(), { cache: 'no-store' })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(function (info) {
+        if (info && info.version) document.getElementById('versionText').textContent = '版本 ' + info.version;
+      })
+      .catch(function () { });
+
+    fetch('/update/VoxNote-0.1.0-x64-setup.exe', { method: 'HEAD' })
+      .then(function (res) {
+        var size = Number(res.headers.get('content-length')) || 0;
+        /* 只有拿到真实安装包体积（大于 1 MB）才覆盖兜底文案 */
+        if (size > 1024 * 1024) document.getElementById('sizeText').textContent = '约 ' + Math.round(size / 1024 / 1024) + ' MB';
+      })
+      .catch(function () { });
+  })();
+</script>
+</body>
+</html>
