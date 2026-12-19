@@ -9,6 +9,7 @@ import { activeMeeting, armedMeeting } from '../data/session'
 import { displayName, fetchRtcCredential } from '../data/auth'
 import { loadSettings, saveSettings } from '../data/settings'
 import { createObsBridge } from '../data/obsBridge'
+import { createEnhancedMic, normalizeDenoiseMode, DENOISE_LABELS, DENOISE_MODES } from '../data/denoise'
 import { recordDiagnostic } from '../data/diagnostics'
 import { avatarColor, fmtMeetingNo, inviteUrl } from '../utils/meeting'
 import { copyText } from '../utils/clipboard'
@@ -26,7 +27,10 @@ const error = ref('')
 const elapsed = ref(0)
 const tab = ref('subs')
 const captions = ref(true)
-const denoiseOn = ref(Boolean(loadSettings().enhanceDenoise))
+/* 降噪三档：off / standard / enhanced（本地 WASM）。会中点击控制条按钮循环切换 */
+const denoiseMode = ref(normalizeDenoiseMode(loadSettings()))
+const denoiseOn = computed(() => denoiseMode.value !== 'off')
+const denoiseEngine = ref('')
 const recording = ref(true)
 const inviteOpen = ref(false)
 const leaveOpen = ref(false)
@@ -202,6 +206,9 @@ const meta = computed(() => {
     } else if (obsStatus.value === 'connecting') {
       items.push({ text: 'OBS 连接中…' })
     }
+  }
+  if (isHost.value && recording.value && recordingPaused.value && !obsRecording.value) {
+    items.push({ text: '录音已暂停' })
   }
   return items
 })
@@ -471,30 +478,86 @@ async function enterRoom(target, { rejoin = false } = {}) {
   ]
 }
 
+/* 增强降噪链路：一路 clone 给 TRTC 发布，原始流给主持人分轨录音，
+ * 这样通话、录音、字幕识别听到的是同一份处理后的声音 */
+let enhancedMic = null
+
+async function disposeEnhancedMic() {
+  if (!enhancedMic) return
+  const mic = enhancedMic
+  enhancedMic = null
+  denoiseEngine.value = ''
+  try {
+    await mic.destroy()
+  } catch (e) {
+    /* 释放失败按已释放处理，避免卡住后续重开 */
+  }
+}
+
+async function ensureEnhancedMic() {
+  if (denoiseMode.value !== 'enhanced') {
+    await disposeEnhancedMic()
+    return
+  }
+  if (enhancedMic) return
+  const mic = await createEnhancedMic({ deviceId: micId.value })
+  enhancedMic = mic
+  denoiseEngine.value = mic.engine
+}
+
+/* 起本地音频：增强档用本地 WASM 处理后的自定义音轨，
+ * off / standard 仍交给 SDK 自带 3A（自定义音轨不会经过 TRTC 的音频处理） */
+async function startLocalAudioOnce({ mute }) {
+  await ensureEnhancedMic()
+  const processed = enhancedMic ? enhancedMic.stream.getAudioTracks()[0] : null
+  const option = {
+    profile: 'standard',
+    echoCancellation: true,
+    autoGainControl: true,
+    noiseSuppression: denoiseMode.value === 'standard'
+  }
+  if (processed) {
+    option.audioTrack = processed.clone()
+  } else if (micId.value) {
+    option.microphoneId = micId.value
+  }
+  await withTimeout(
+    trtc.startLocalAudio({ publish: true, mute, option }),
+    25000,
+    '打开麦克风'
+  )
+}
+
 /* 打开麦克风：进房之后再采集，静音入会直接在 startLocalAudio 里带 mute，
- * 避免先开麦再说一句的瞬间漏音；重连回来保持当前静音状态 */
+ * 避免先开麦再说一句的瞬间漏音；重连回来保持当前静音状态。
+ * 增强降噪失败时自动降级为标准降噪重试一次，不阻塞入会。 */
 async function openMic({ rejoin = false } = {}) {
   if (!trtc) return
   const startMuted = rejoin ? selfMuted.value : Boolean(loadSettings().autoMute)
   const startedAt = Date.now()
   micOpening.value = true
   try {
-    await withTimeout(
-      trtc.startLocalAudio({
-        publish: true,
-        mute: startMuted,
-        option: {
-          profile: 'standard',
-          echoCancellation: true,
-          autoGainControl: true,
-          noiseSuppression: denoiseOn.value,
-          ...(micId.value ? { microphoneId: micId.value } : {})
-        }
-      }),
-      25000,
-      '打开麦克风'
+    let failure = null
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await startLocalAudioOnce({ mute: startMuted })
+        failure = null
+        break
+      } catch (e) {
+        failure = e
+        if (denoiseMode.value !== 'enhanced') break
+        await trtc.stopLocalAudio().catch(() => {})
+        await disposeEnhancedMic()
+        denoiseMode.value = 'standard'
+        saveSettings({ denoiseMode: 'standard', enhanceDenoise: false })
+        showToast({ message: '增强降噪不可用，已回退标准降噪', tone: 'warning' })
+      }
+    }
+    if (failure) throw failure
+    console.info(
+      `[room] 打开麦克风耗时 ${Date.now() - startedAt} ms` +
+        (denoiseEngine.value ? ` · 增强降噪 ${denoiseEngine.value}` : '')
     )
-    console.info(`[room] 打开麦克风耗时 ${Date.now() - startedAt} ms`)
     if (startMuted) selfMuted.value = true
     micReady.value = true
   } catch (e) {
@@ -849,16 +912,73 @@ async function toggleMute() {
   }
 }
 
-/* 降噪：切 WebRTC 3A 里的噪声抑制，作用在本地上行音轨上，不额外产生费用 */
+/* 降噪三档循环：关闭 → 标准 → 增强 → 关闭。
+ * 增强档在本地用 WASM（GTCRN，失败回退 RNNoise）处理后，把自定义音轨交给 TRTC，
+ * 不启用 TRTC 的付费 AI 降噪；切换档位会重建本地上行链路，主持人录音另起一段。 */
 async function toggleDenoise() {
-  if (!trtc || !micReady.value) return
-  const next = !denoiseOn.value
+  if (!micReady.value) return
+  const index = DENOISE_MODES.indexOf(denoiseMode.value)
+  const next = DENOISE_MODES[(index + 1) % DENOISE_MODES.length]
+  await applyDenoiseMode(next)
+}
+
+async function applyDenoiseMode(next) {
+  if (!DENOISE_MODES.includes(next) || next === denoiseMode.value) return
+  const prev = denoiseMode.value
+
+  /* 麦克风还没打开：只记偏好，下次打开时生效 */
+  if (!trtc || !micReady.value) {
+    denoiseMode.value = next
+    saveSettings({ denoiseMode: next, enhanceDenoise: next === 'enhanced' })
+    showToast({ message: `降噪档位：${DENOISE_LABELS[next]}（下次入会生效）`, tone: 'info' })
+    return
+  }
+
+  const wasMuted = selfMuted.value
   try {
-    await trtc.updateLocalAudio({ option: { noiseSuppression: next } })
-    denoiseOn.value = next
-    saveSettings({ enhanceDenoise: next })
-    showToast({ message: next ? '已开启降噪' : '已关闭降噪', tone: next ? 'success' : 'info' })
+    if (next === 'enhanced') {
+      await trtc.stopLocalAudio().catch(() => {})
+      await disposeEnhancedMic()
+      denoiseMode.value = next
+      await startLocalAudioOnce({ mute: wasMuted })
+    } else if (prev === 'enhanced') {
+      /* 自定义音轨没法原地换回默认麦克风，只能重开一次本地音频 */
+      await trtc.stopLocalAudio().catch(() => {})
+      await disposeEnhancedMic()
+      denoiseMode.value = next
+      await startLocalAudioOnce({ mute: wasMuted })
+    } else {
+      await trtc.updateLocalAudio({ option: { noiseSuppression: next === 'standard' } })
+      denoiseMode.value = next
+    }
+
+    micReady.value = true
+    saveSettings({ denoiseMode: next, enhanceDenoise: next === 'enhanced' })
+
+    /* 主持人正在录自己这一路：链路重建过，另起一段继续录 */
+    if (isHost.value && recording.value && tracks.has(localUserId)) {
+      await stopTrack(localUserId).catch(() => {})
+      await startOwnTrack().catch(() => {})
+    }
+
+    const suffix =
+      next === 'enhanced' && denoiseEngine.value ? ` · 本地 ${denoiseEngine.value.toUpperCase()}` : ''
+    showToast({
+      message: `降噪档位：${DENOISE_LABELS[next]}${suffix}`,
+      tone: next === 'off' ? 'info' : 'success'
+    })
+    reportEvent('device', { detail: `切换降噪档位为${DENOISE_LABELS[next]}` })
   } catch (e) {
+    denoiseMode.value = prev
+    /* 尽量恢复到切换前的链路，避免切档失败后没有声音 */
+    try {
+      await trtc.stopLocalAudio().catch(() => {})
+      await disposeEnhancedMic()
+      await startLocalAudioOnce({ mute: wasMuted })
+      micReady.value = true
+    } catch (restoreError) {
+      micReady.value = false
+    }
     showToast({ message: `切换降噪失败：${e.message}`, tone: 'error' })
   }
 }
@@ -927,7 +1047,7 @@ async function refreshDeviceLists() {
     const fallback = (micList.value[0] && micList.value[0].value) || ''
     currentMic.value = fallback
     if (fallback && trtc && micReady.value) {
-      await trtc.updateLocalAudio({ option: { microphoneId: fallback } }).catch(() => {})
+      await applyMicDevice(fallback).catch(() => {})
       reportEvent('device', { detail: '麦克风被拔掉，已自动切换到可用设备' })
       showToast({ message: '麦克风已断开，已自动切换到可用设备', tone: 'warning' })
     }
@@ -956,10 +1076,34 @@ async function testSpeaker() {
   })
 }
 
+/* 把麦克风切到指定设备：增强档要整条 WASM 链路跟着换。
+ * 自定义音轨不走 updateLocalAudio，统一停掉再按新设备重新起，避免 SDK 状态错乱。 */
+async function applyMicDevice(deviceId) {
+  if (denoiseMode.value === 'enhanced') {
+    const wasMuted = selfMuted.value
+    const mic = await createEnhancedMic({ deviceId })
+    const old = enhancedMic
+    await trtc.stopLocalAudio().catch(() => {})
+    enhancedMic = mic
+    denoiseEngine.value = mic.engine
+    await startLocalAudioOnce({ mute: wasMuted })
+    micReady.value = true
+    if (old) {
+      try {
+        await old.destroy()
+      } catch (e) {
+        /* 旧链路已释放 */
+      }
+    }
+    return
+  }
+  await trtc.updateLocalAudio({ option: { microphoneId: deviceId } })
+}
+
 async function switchMic(deviceId) {
   if (!trtc || !micReady.value || !deviceId) return
   try {
-    await trtc.updateLocalAudio({ option: { microphoneId: deviceId } })
+    await applyMicDevice(deviceId)
     currentMic.value = deviceId
     saveSettings({ mic: deviceId })
     reportEvent('device', { detail: '切换了输入设备' })
@@ -1112,6 +1256,8 @@ function startTrack(pid, stream, { remote = false } = {}) {
     enqueueChunk(state, event.data)
   }
   recorder.start(CHUNK_MS)
+  /* 暂停期间新挂上来的音轨（如刚入会的远端成员）也要保持暂停 */
+  if (recordingPaused.value) recorder.pause()
   state.recorder = recorder
   /* 分析器每 500 ms 采一次峰值，分片到达时判断这 8 秒有没有人说话 */
   state.meter = createMeter(stream)
@@ -1386,8 +1532,15 @@ function stopObsSync() {
   recordingPaused.value = false
 }
 
-/* 主持人自己这一路：单独采集麦克风，固定单声道，后续做 16 kHz 识别不用再降混 */
+/* 主持人自己这一路：增强降噪时直接用处理后的音轨（与上行发布同一份声音），
+ * 否则单独采集麦克风，固定单声道，后续做 16 kHz 识别不用再降混 */
 async function startOwnTrack() {
+  if (denoiseMode.value === 'enhanced') {
+    await ensureEnhancedMic().catch(() => {})
+  }
+  if (enhancedMic) {
+    return startTrack(localUserId, enhancedMic.stream)
+  }
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: {
       channelCount: 1,
@@ -1408,6 +1561,7 @@ async function startRecording({ fromObs = false } = {}) {
   try {
     await startOwnTrack()
     recording.value = true
+    recordingPaused.value = false
     participants.value.forEach((item) => {
       if (item.id !== localUserId) scheduleRemoteAttach(item.id)
     })
@@ -1426,6 +1580,7 @@ async function stopRecording({ silent = false } = {}) {
   const list = Array.from(tracks.keys())
   const stopped = await Promise.all(list.map((pid) => stopTrack(pid).catch(() => null)))
   recording.value = false
+  recordingPaused.value = false
   if (meeting.value) await API.setRecording(meeting.value.id, false).catch(() => {})
   if (silent) return
   const uploaded = stopped.reduce((sum, item) => sum + (item ? item.uploaded : 0), 0)
@@ -1447,6 +1602,28 @@ async function toggleRecording() {
     return
   }
   await startRecording()
+}
+
+/* 手动暂停 / 继续录音：暂停期间各路 MediaRecorder 停发分片，不产生新资产段；
+ * 继续后沿用同一路音轨与偏移接着录，时间轴按已上传时长拼接 */
+function togglePauseRecording() {
+  if (!isHost.value) {
+    showToast({ message: '录音由主持人统一控制', tone: 'info' })
+    return
+  }
+  if (!tracks.size) {
+    showToast({ message: '当前没有进行中的录音', tone: 'info' })
+    return
+  }
+  if (recordingPaused.value) {
+    resumeAllTracks()
+    reportEvent('recording', { detail: '主持人恢复录音' })
+    showToast({ message: '录音已恢复，继续按人分轨上传', tone: 'success' })
+  } else {
+    pauseAllTracks()
+    reportEvent('recording', { detail: '主持人暂停录音，暂停期间不产生新分片' })
+    showToast({ message: '录音已暂停，暂停期间不产生新分片', tone: 'warning' })
+  }
 }
 
 /* 实时字幕：桌面端用本机离线识别，逐句落到字幕列表并同步给其他参会者
@@ -1648,6 +1825,8 @@ function teardown() {
   micReady.value = false
   micOpening.value = false
   joinedOnce = false
+  /* 增强降噪的 AudioContext 与 worklet 一并释放，重进房时按需重建 */
+  disposeEnhancedMic().catch(() => {})
   Promise.resolve()
     .then(() => current.exitRoom())
     .catch(() => {})
@@ -1735,6 +1914,7 @@ onBeforeUnmount(() => {
     deviceTimer = null
   }
   if (tracks.size) stopRecording({ silent: true }).catch(() => {})
+  disposeEnhancedMic().catch(() => {})
   teardown()
 })
 </script>
@@ -1746,8 +1926,12 @@ onBeforeUnmount(() => {
     :meta="meta"
   >
     <template #actions>
-      <FpTag v-if="meeting && recordingOn" type="danger" size="md">
-        <span class="rec-dot-sm" />{{ isHost ? '录音中' : '主持人录音中' }}
+      <FpTag
+        v-if="meeting && recordingOn"
+        :type="isHost && recordingPaused ? 'warning' : 'danger'"
+        size="md"
+      >
+        <span class="rec-dot-sm" />{{ isHost ? (recordingPaused ? '录音已暂停' : '录音中') : '主持人录音中' }}
       </FpTag>
       <FpButton v-if="meeting" variant="ghost" size="sm" @click="copyMeetingNo">
         <Icon name="copy" :size="15" />{{ meetingNoText }}
@@ -1889,7 +2073,7 @@ onBeforeUnmount(() => {
       </button>
       <button type="button" class="ctrl" :class="{ active: denoiseOn }" :disabled="!micReady" @click="toggleDenoise">
         <span class="ctrl-ico"><Icon name="headphones" :size="20" /></span>
-        <span>降噪</span>
+        <span>{{ denoiseMode === 'enhanced' ? '增强降噪' : denoiseMode === 'off' ? '降噪关' : '降噪' }}</span>
       </button>
       <button type="button" class="ctrl" :disabled="!micReady" @click="openDevices">
         <span class="ctrl-ico"><Icon name="sliders" :size="20" /></span>
@@ -1905,7 +2089,17 @@ onBeforeUnmount(() => {
         <span class="ctrl-ico"><Icon name="radio" :size="20" /></span>
         <span>{{ recording ? '录音中' : '录音' }}</span>
       </button>
-      <button v-else type="button" class="ctrl" disabled>
+      <button
+        v-if="isHost && recording"
+        type="button"
+        class="ctrl"
+        :class="{ active: recordingPaused }"
+        @click="togglePauseRecording"
+      >
+        <span class="ctrl-ico"><Icon :name="recordingPaused ? 'play' : 'pause'" :size="20" /></span>
+        <span>{{ recordingPaused ? '继续' : '暂停' }}</span>
+      </button>
+      <button v-else-if="!isHost" type="button" class="ctrl" disabled>
         <span class="ctrl-ico"><Icon name="radio" :size="20" /></span>
         <span>{{ recordingOn ? '主持人录音中' : '未录音' }}</span>
       </button>
@@ -1922,12 +2116,20 @@ onBeforeUnmount(() => {
         <span
           class="rec-dot"
           :style="{
-            background: recordingOn ? 'var(--color-danger)' : 'var(--color-text-tertiary)',
-            animation: recordingOn ? 'blink 2s infinite' : 'none'
+            background: recordingOn
+              ? (isHost && recordingPaused ? 'var(--color-warning)' : 'var(--color-danger)')
+              : 'var(--color-text-tertiary)',
+            animation: recordingOn && !(isHost && recordingPaused) ? 'blink 2s infinite' : 'none'
           }"
         />
         <span v-if="isHost">
-          {{ recording ? `录音中 · ${trackStats.live} 路音轨${trackStats.pending ? ` · 待传 ${trackStats.pending}` : ''}${trackStats.silent ? ` · 静音跳过 ${trackStats.silent}` : ''}` : '录音已停止 · 参会者仍可继续' }}
+          {{
+            recording
+              ? (recordingPaused
+                  ? `录音已暂停 · ${trackStats.live} 路音轨${trackStats.pending ? ` · 待传 ${trackStats.pending}` : ''}`
+                  : `录音中 · ${trackStats.live} 路音轨${trackStats.pending ? ` · 待传 ${trackStats.pending}` : ''}${trackStats.silent ? ` · 静音跳过 ${trackStats.silent}` : ''}`)
+              : '录音已停止 · 参会者仍可继续'
+          }}
         </span>
         <span v-else>
           {{ recordingOn ? '主持人正在录音 · 你这边无需上传' : '本场未录音' }}

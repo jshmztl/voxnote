@@ -1,10 +1,10 @@
 <script setup>
-import { ref, reactive, watch, onMounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { themeModel, themeItems } from '../composables/useAppTheme'
-import { listAudioInputs } from '../utils/audio'
+import { listAudioInputs, deviceLabel } from '../utils/audio'
 import { displayName } from '../data/auth'
 import { API, API_BASE } from '../data/api'
 import { exportDiagnostics as exportDiagnosticLog } from '../data/diagnostics'
@@ -25,6 +25,10 @@ watch(
 )
 
 const micOptions = ref([{ label: '系统默认麦克风', value: 'default' }])
+const micTitle = computed(() => {
+  const item = micOptions.value.find((entry) => entry.value === settings.mic)
+  return item ? item.label : ''
+})
 /* 桌面端版本号：检查更新用真实值，网页版没有这个接口 */
 const appInfo = ref(null)
 
@@ -33,7 +37,7 @@ onMounted(async () => {
     const inputs = await listAudioInputs()
     if (inputs.length) {
       micOptions.value = inputs.map((device) => ({
-        label: `${device.name} · ${device.kind}`,
+        label: deviceLabel(device),
         value: device.id
       }))
     }
@@ -87,6 +91,12 @@ const exportRetentionOptions = [
 const positionItems = [
   { label: '顶部', value: 'top' },
   { label: '底部', value: 'bottom' }
+]
+
+const denoiseItems = [
+  { label: '关闭', value: 'off' },
+  { label: '标准', value: 'standard' },
+  { label: '增强', value: 'enhanced' }
 ]
 
 const sizeTooltip = (value) => `${value} px`
@@ -190,7 +200,7 @@ function openPolicy(name) {
       <div class="settings-row">
         <div class="settings-label">默认麦克风</div>
         <div class="settings-control">
-          <FpSelect v-model="settings.mic" :options="micOptions" size="sm" />
+          <FpSelect v-model="settings.mic" :options="micOptions" :title="micTitle" size="sm" />
         </div>
       </div>
       <div class="settings-row">
@@ -236,9 +246,12 @@ function openPolicy(name) {
         <h2>字幕与音频</h2>
       </div>
       <div class="settings-row">
-        <div class="settings-label">默认开启降噪</div>
+        <div class="settings-label">
+          默认降噪档位
+          <span class="settings-hint">增强档在本地跑 WASM 模型，不产生费用</span>
+        </div>
         <div class="settings-control">
-          <FpSwitch v-model="settings.enhanceDenoise" size="sm" />
+          <FpSegmented v-model="settings.denoiseMode" :items="denoiseItems" size="sm" />
         </div>
       </div>
       <div class="settings-row">

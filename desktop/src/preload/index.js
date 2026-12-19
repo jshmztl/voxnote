@@ -24,6 +24,10 @@ contextBridge.exposeInMainWorld('voxnote', {
     // 走系统剪贴板，窗口未聚焦时也能复制
     write: (text) => ipcRenderer.invoke('clipboard:write', text)
   },
+  notify: {
+    // 系统通知：应用最小化或失焦时提示会后识别结果，点击聚焦主窗口
+    show: (payload) => ipcRenderer.invoke('notify', payload || {})
+  },
   captions: {
     // 会中实时字幕：本地离线识别，结果由主进程按句推送
     start: () => ipcRenderer.invoke('captions:start'),

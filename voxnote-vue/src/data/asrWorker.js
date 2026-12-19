@@ -84,15 +84,30 @@ async function runTrack(track) {
   }
 }
 
+/* 系统通知：桌面端走主进程 Electron Notification，浏览器端只在已授权时用 Web Notification */
+function systemNotify(title, body) {
+  try {
+    if (window.voxnote && window.voxnote.notify) {
+      window.voxnote.notify.show({ title, body })
+      return
+    }
+    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      new Notification(title, { body })
+    }
+  } catch (e) {
+    /* 通知失败不影响识别结果提示 */
+  }
+}
+
 function notifyJob(job) {
   if (!job) return
   if (job.status === 'done') {
     showToast({ message: '会后识别已完成，可以校对与导出', tone: 'success' })
+    systemNotify('会后识别已完成', '可以校对与导出')
   } else if (job.status === 'partial' || job.status === 'failed') {
-    showToast({
-      message: `会后识别有 ${job.tracksFailed || 0} 路失败，可在会议详情里重新识别`,
-      tone: 'warning'
-    })
+    const body = `有 ${job.tracksFailed || 0} 路音轨识别失败，可在会议详情里重新识别`
+    showToast({ message: `会后识别${body}`, tone: 'warning' })
+    systemNotify('会后识别部分失败', body)
   }
 }
 

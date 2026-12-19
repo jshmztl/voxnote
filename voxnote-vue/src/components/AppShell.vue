@@ -33,7 +33,7 @@ const statusText = computed(() => {
   if (route.name === 'prejoin') return '会前预览'
   if (route.name === 'timeline') return '时间轴校对'
   if (route.name === 'export') return '字幕导出'
-  if (route.name === 'device') return '设备自检'
+  if (route.name === 'device') return '设备检测'
   if (route.name === 'meeting-detail') return '会议详情'
   return '未在会议中'
 })

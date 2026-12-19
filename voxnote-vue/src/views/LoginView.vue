@@ -107,7 +107,7 @@ async function submit() {
 
         <p v-if="error" class="auth-error">{{ error }}</p>
 
-        <FpButton variant="primary" block :loading="busy" @click="submit">{{ submitText }}</FpButton>
+        <FpButton variant="primary" class="btn-block" :loading="busy" @click="submit">{{ submitText }}</FpButton>
       </div>
 
       <div class="auth-foot">

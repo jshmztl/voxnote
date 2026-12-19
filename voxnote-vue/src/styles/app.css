@@ -469,6 +469,7 @@ html[data-theme="dark"] .switch { background: rgba(120, 120, 128, 0.32); }
 .meter-db { width: 66px; text-align: right; font-size: 11.5px; color: var(--color-text-tertiary); }
 
 .wave {
+  position: relative;
   display: flex; align-items: center; gap: 3px;
   height: 116px;
   padding: 0 2px;
@@ -478,6 +479,16 @@ html[data-theme="dark"] .switch { background: rgba(120, 120, 128, 0.32); }
     var(--glass-bg-input);
   border: 1px solid var(--color-border);
   overflow: hidden;
+}
+.wave-hint {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11.5px;
+  color: var(--color-text-tertiary);
+  pointer-events: none;
 }
 .wave i {
   flex: 1;
@@ -499,7 +510,7 @@ html[data-theme="dark"] .switch { background: rgba(120, 120, 128, 0.32); }
 .denoise-options { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
 .denoise-opt {
   text-align: left;
-  padding: 16px;
+  padding: 16px 16px 18px;
   border-radius: var(--r-lg);
   color: var(--color-text-primary);
   font: inherit;
@@ -512,7 +523,7 @@ html[data-theme="dark"] .switch { background: rgba(120, 120, 128, 0.32); }
 .denoise-opt.on { border-color: var(--color-accent); box-shadow: 0 0 0 1px var(--color-accent), var(--glass-shadow); }
 .denoise-opt strong { display: block; font-size: 13.5px; margin-bottom: 6px; }
 .denoise-opt span { display: block; font-size: 11.5px; color: var(--color-text-tertiary); line-height: 1.6; }
-.denoise-opt .tag { margin-top: 10px; display: inline-flex; }
+.denoise-opt .tag { margin-top: 12px; display: inline-flex; }
 
 /* ---------- 10. Room page ---------- */
 .room-grid { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; align-items: start; }
@@ -1150,7 +1161,7 @@ html[data-theme="dark"] .modal-mask { background: rgba(0, 0, 0, 0.55); }
 .settings-page { display: flex; flex-direction: column; gap: 14px; max-width: 900px; }
 .settings-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 260px;
+  grid-template-columns: minmax(0, 1fr) 300px;
   align-items: center;
   gap: 24px;
   padding: 12px 0;
@@ -1159,6 +1170,7 @@ html[data-theme="dark"] .modal-mask { background: rgba(0, 0, 0, 0.55); }
 .settings-row:first-of-type { border-top: 0; padding-top: 0; }
 .settings-row:last-of-type { padding-bottom: 0; }
 .settings-label { font-size: 13px; font-weight: 500; }
+.settings-hint { display: block; margin-top: 3px; font-size: 11.5px; font-weight: 400; color: var(--color-text-tertiary); }
 .settings-control { display: flex; align-items: center; justify-content: flex-end; gap: 12px; min-width: 0; }
 .settings-control .fp-select,
 .settings-control .fp-slider-wrap { width: 100%; max-width: none; }
