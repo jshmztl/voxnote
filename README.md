@@ -39,7 +39,7 @@
 
 - 前端：Vue 3 + Vite，hash 路由；桌面壳 Electron（主进程负责更新、本机识别、窗口）
 - 服务端：Node 内置模块 + `node:sqlite`，单进程，无第三方运行时依赖
-- 实时音视频：TRTC（仅用免费额度，不启用云端录制 / 云端 ASR / AI 降噪）
+- 实时音视频：TRTC（仅用免费额度，不启用云端录制 / 云端 ASR / TRTC 付费 AI 降噪；增强降噪走本地 WASM 模型）
 - 识别：本机模型（whisper.cpp / faster-whisper / System.Speech，按平台可用性选择）
 
 ## 目录
