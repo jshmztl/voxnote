@@ -4,7 +4,8 @@ import { useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
-import { listAudioInputs, listAudioOutputs, playTestTone, stopStream } from '../utils/audio'
+import { listAudioInputs, listAudioOutputs, playTestTone, stopStream, describeMicError, deviceLabel } from '../utils/audio'
+import { createEnhancedMic } from '../data/denoise'
 
 const router = useRouter()
 
@@ -12,11 +13,12 @@ const mic = ref('')
 const deviceOptions = ref([])
 const aec = ref(true)
 const agc = ref(true)
-const ans = ref(true)
-const denoise = ref('basic')
+const denoise = ref('standard')
+const enhancedEngine = ref('')
 const checking = ref(false)
 const initializing = ref(true)
 const deviceError = ref('')
+const deviceErrorTitle = ref('')
 
 const checks = ref([
   { key: 'permission', label: '麦克风权限', value: '待授权', ok: false, icon: 'shield-check' },
@@ -35,6 +37,8 @@ const speakerTesting = ref(false)
 const level = ref(0)
 const rmsDb = ref(-100)
 let audioStream = null
+/* 增强降噪链路：analyser 直接分析处理后的流，波形与底噪反映真实降噪效果 */
+let enhancedMic = null
 let audioCtx = null
 let analyser = null
 let rafId = null
@@ -46,6 +50,9 @@ function setCheck(key, patch) {
 }
 
 function micIdOf(stream) {
+  if (enhancedMic && enhancedMic.settings && enhancedMic.settings.deviceId) {
+    return enhancedMic.settings.deviceId
+  }
   if (!stream) return ''
   const track = stream.getAudioTracks()[0]
   const settings = track && track.getSettings ? track.getSettings() : {}
@@ -55,7 +62,7 @@ function micIdOf(stream) {
 async function refreshDevices() {
   const inputs = await listAudioInputs()
   deviceOptions.value = inputs.map((device) => ({
-    label: `${device.name} · ${device.kind}`,
+    label: deviceLabel(device),
     value: device.id
   }))
   if (!deviceOptions.value.length) {
@@ -117,7 +124,7 @@ function loop() {
 async function refreshSpeakers() {
   const outputs = await listAudioOutputs()
   speakerOptions.value = outputs.map((device) => ({
-    label: `${device.name} · ${device.kind}`,
+    label: deviceLabel(device),
     value: device.id
   }))
   if (!speakerOptions.value.length) {
@@ -155,18 +162,31 @@ async function openMic(deviceId) {
   }
   closeMic()
   try {
-    const exact = deviceId && deviceId !== 'default' ? { exact: deviceId } : undefined
-    audioStream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        deviceId: exact,
-        echoCancellation: aec.value,
-        noiseSuppression: denoise.value !== 'off',
-        autoGainControl: agc.value
-      }
-    })
+    let settings = {}
+    if (denoise.value === 'enhanced') {
+      /* 增强档：本地 WASM 处理后的流既是试听源，也是波形与底噪的分析源 */
+      enhancedMic = await createEnhancedMic({
+        deviceId: deviceId && deviceId !== 'default' ? deviceId : ''
+      })
+      audioStream = enhancedMic.stream
+      settings = enhancedMic.settings || {}
+      enhancedEngine.value = enhancedMic.engine
+    } else {
+      const exact = deviceId && deviceId !== 'default' ? { exact: deviceId } : undefined
+      audioStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          deviceId: exact,
+          echoCancellation: aec.value,
+          noiseSuppression: denoise.value !== 'off',
+          autoGainControl: agc.value
+        }
+      })
+      const track = audioStream.getAudioTracks()[0]
+      settings = track && track.getSettings ? track.getSettings() : {}
+      enhancedEngine.value = ''
+    }
     deviceError.value = ''
-    const track = audioStream.getAudioTracks()[0]
-    const settings = track && track.getSettings ? track.getSettings() : {}
+    deviceErrorTitle.value = ''
     setCheck('permission', { value: '已授权', ok: true })
     setCheck('device', {
       value: `${Math.round((settings.sampleRate || 48000) / 1000)} kHz · ${settings.channelCount || 1} 声道`,
@@ -180,17 +200,29 @@ async function openMic(deviceId) {
     await refreshDevices()
     await refreshSpeakers()
   } catch (err) {
-    const denied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError')
-    deviceError.value = denied
-      ? '麦克风权限被拒绝，请在地址栏重新允许后点击「重新检测」'
-      : `无法打开麦克风：${err && err.message ? err.message : '未知错误'}`
-    setCheck('permission', { value: '未授权', ok: false })
+    /* 增强降噪初始化失败：回退标准降噪，而不是判定麦克风不可用 */
+    if (denoise.value === 'enhanced') {
+      denoise.value = 'standard'
+      enhancedEngine.value = ''
+      showToast({ message: '增强降噪不可用，已回退标准降噪', tone: 'warning' })
+      await openMic(deviceId)
+      return
+    }
+    const info = describeMicError(err)
+    deviceErrorTitle.value = info.title
+    deviceError.value = info.message
+    setCheck('permission', { value: info.label, ok: false })
   } finally {
     initializing.value = false
   }
 }
 
 function closeMic() {
+  if (enhancedMic) {
+    enhancedMic.destroy().catch(() => {})
+    enhancedMic = null
+    enhancedEngine.value = ''
+  }
   stopStream(audioStream)
   audioStream = null
   analyser = null
@@ -225,15 +257,36 @@ const permissionLabel = computed(() => {
   return item.ok ? '已授权' : '待授权'
 })
 
-/* 降噪两档：都用浏览器 3A 的噪声抑制，零延迟、零额外费用。
- * 第三档「强降噪」需要 TRTC AI 降噪插件（按分钟计费），已按零成本原则搁置 */
+const micTitle = computed(() => {
+  const item = deviceOptions.value.find((entry) => entry.value === mic.value)
+  return item ? item.label : ''
+})
+const speakerTitle = computed(() => {
+  const item = speakerOptions.value.find((entry) => entry.value === speaker.value)
+  return item ? item.label : ''
+})
+
+/* 降噪三档，全部零成本：
+ * 标准档用浏览器 3A 的噪声抑制；增强档在本地跑 WASM 神经网络（GTCRN，失败回退 RNNoise），
+ * 不启用 TRTC 按分钟计费的 AI 降噪。 */
 const denoiseOptions = [
   { value: 'off', label: '关闭', desc: '保持原始声音，适合录音棚或独立安静房间。' },
-  { value: 'basic', label: '标准降噪', desc: '浏览器噪声抑制，几乎无额外延迟，覆盖键盘、风扇、空调。' }
+  { value: 'standard', label: '标准降噪', desc: '浏览器噪声抑制，几乎无额外延迟，覆盖键盘、风扇、空调。' },
+  {
+    value: 'enhanced',
+    label: '增强降噪',
+    desc: '本地 WASM 神经网络（GTCRN，失败回退 RNNoise），对键盘、翻页等瞬态噪声更彻底，离线可用。',
+    tag: '本地推理 · 零费用'
+  }
 ]
 
 async function applyConstraint(patch) {
   if (!audioStream) return
+  if (enhancedMic) {
+    /* 增强档是自定义音轨，track 约束改不动它，改参数就重建整条链路 */
+    await openMic(mic.value)
+    return
+  }
   const track = audioStream.getAudioTracks()[0]
   if (track && track.applyConstraints) {
     try {
@@ -244,33 +297,34 @@ async function applyConstraint(patch) {
   }
 }
 
-function setDenoise(value) {
+async function setDenoise(value) {
+  if (value === denoise.value) return
   denoise.value = value
-  applyConstraint({ noiseSuppression: value !== 'off' })
+  await openMic(mic.value)
   if (value === 'off') {
     showToast({ message: '降噪已关闭，将保留完整环境声', tone: 'warning' })
+  } else if (value === 'enhanced') {
+    showToast({
+      message: `增强降噪已开启${enhancedEngine.value ? ` · 本地 ${enhancedEngine.value.toUpperCase()}` : ''}`,
+      tone: 'success'
+    })
   } else {
     showToast({ message: '降噪档位：标准降噪', tone: 'success' })
   }
 }
 
-function toggleAec(value) {
+async function toggleAec(value) {
   aec.value = value
-  applyConstraint({ echoCancellation: value })
+  await applyConstraint({ echoCancellation: value })
   setCheck('echo', { value: value ? '已启用' : '未启用', ok: value })
 }
 
-function toggleAgc(value) {
+async function toggleAgc(value) {
   agc.value = value
-  applyConstraint({ autoGainControl: value })
+  await applyConstraint({ autoGainControl: value })
 }
 
-function toggleAns(value) {
-  ans.value = value
-  if (value) denoise.value = 'basic'
-  else denoise.value = 'off'
-  applyConstraint({ noiseSuppression: value })
-}
+
 
 async function onMicChange(value) {
   const device = deviceOptions.value.find((item) => item.value === value)
@@ -327,7 +381,7 @@ onBeforeUnmount(() => {
 
 <template>
   <PageHeader
-    eyebrow="SETTINGS · 设备自检"
+    eyebrow="SETTINGS · 设备检测"
     title="设备检测"
   >
     <template #actions>
@@ -342,7 +396,7 @@ onBeforeUnmount(() => {
 
   <div v-if="deviceError" class="state-panel error">
     <Icon name="alert-triangle" :size="20" />
-    <strong>麦克风不可用</strong>
+    <strong>{{ deviceErrorTitle || '麦克风不可用' }}</strong>
     <span>{{ deviceError }}</span>
     <FpButton size="sm" variant="glass" @click="openMic(mic)">重新授权</FpButton>
   </div>
@@ -362,6 +416,7 @@ onBeforeUnmount(() => {
       <FpSelect
         v-model="mic"
         :options="deviceOptions"
+        :title="micTitle"
         :placeholder="initializing ? '正在检测麦克风…' : '未发现麦克风'"
         @change="onMicChange"
       />
@@ -392,18 +447,12 @@ onBeforeUnmount(() => {
         </div>
         <FpSwitch :model-value="agc" @update:model-value="toggleAgc" />
       </div>
-      <div class="toggle-row">
-        <div>
-          <div class="t-label">基础降噪 ANS</div>
-        </div>
-        <FpSwitch :model-value="ans" @update:model-value="toggleAns" />
-      </div>
 
       <div class="divider" />
 
       <div class="label">扬声器</div>
       <div class="speaker-row">
-        <FpSelect v-model="speaker" :options="speakerOptions" placeholder="选择扬声器" />
+        <FpSelect v-model="speaker" :options="speakerOptions" :title="speakerTitle" placeholder="选择扬声器" />
         <FpButton variant="glass" :loading="speakerTesting" @click="testSpeaker">
           <Icon name="volume-2" :size="16" />试听
         </FpButton>
@@ -424,6 +473,7 @@ onBeforeUnmount(() => {
           :key="index"
           :style="{ height: `${height}px`, opacity: Math.min(0.95, 0.35 + level) }"
         />
+        <span v-if="level < 0.02" class="wave-hint">对着麦克风说句话，波形会实时起伏</span>
       </div>
 
       <div class="checklist">
@@ -445,7 +495,13 @@ onBeforeUnmount(() => {
         <div>
           <h2>降噪档位</h2>
         </div>
-        <FpTag type="success" size="sm">基础 3A · 无需插件</FpTag>
+        <FpTag :tone="denoise === 'enhanced' ? 'green' : denoise === 'standard' ? 'blue' : 'default'" size="sm">
+          {{ denoise === 'enhanced'
+            ? `本地 WASM · ${enhancedEngine ? enhancedEngine.toUpperCase() : '加载中'}`
+            : denoise === 'standard'
+              ? '浏览器 3A · 零延迟'
+              : '已关闭 · 保留原始声音' }}
+        </FpTag>
       </div>
 
       <div class="denoise-options">

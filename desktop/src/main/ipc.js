@@ -2,7 +2,7 @@
  * 桌面壳契约：应用信息 + 窗口控制 + 数据接口（voxnote:api）+ 媒体权限状态 + POC 配置。
  * 数据接口按请求路径复用 server 的 REST 契约，渲染层无需感知 HTTP。
  */
-import { app, BrowserWindow, clipboard, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, clipboard, ipcMain, Notification, shell } from 'electron'
 import { createWriteStream, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { unlink } from 'node:fs/promises'
 import { basename, join } from 'node:path'
@@ -148,6 +148,23 @@ export function registerIpc() {
   /* 剪贴板走主进程：窗口失焦时渲染层的 Clipboard API 会直接拒绝 */
   ipcMain.handle('clipboard:write', (_event, text) => {
     clipboard.writeText(String(text || ''))
+    return true
+  })
+
+  /* 系统通知：会后识别完成等需要应用最小化时也能感知，点击聚焦主窗口 */
+  ipcMain.handle('notify', (_event, payload) => {
+    if (!Notification.isSupported()) return false
+    const title = String((payload && payload.title) || '声笺 VOXNOTE')
+    const body = String((payload && payload.body) || '')
+    const item = new Notification({ title, body })
+    item.on('click', () => {
+      const win = getMainWindow()
+      if (!win) return
+      if (win.isMinimized()) win.restore()
+      win.show()
+      win.focus()
+    })
+    item.show()
     return true
   })
 

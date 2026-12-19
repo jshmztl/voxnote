@@ -7,7 +7,7 @@ import { API } from '../data/api'
 import { activeMeeting, armedMeeting } from '../data/session'
 import { displayName } from '../data/auth'
 import { loadSettings, saveSettings } from '../data/settings'
-import { listAudioInputs, stopStream } from '../utils/audio'
+import { listAudioInputs, stopStream, describeMicError, deviceLabel } from '../utils/audio'
 import { fmtMeetingNo, inviteUrl } from '../utils/meeting'
 import { copyText } from '../utils/clipboard'
 
@@ -85,7 +85,7 @@ async function refreshDevices() {
     const inputs = await listAudioInputs()
     if (inputs.length) {
       deviceOptions.value = inputs.map((device) => ({
-        label: `${device.name} · ${device.kind}`,
+        label: deviceLabel(device),
         value: device.id
       }))
     }
@@ -166,11 +166,9 @@ async function openMic(deviceId) {
     if (!rafId) rafId = requestAnimationFrame(loop)
     await refreshDevices()
   } catch (err) {
-    const denied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError')
-    deviceError.value = denied
-      ? '麦克风权限被拒绝，请在系统设置里允许后重新检测'
-      : `无法打开麦克风：${err && err.message ? err.message : '未知错误'}`
-    setCheck('permission', { value: '未授权', ok: false })
+    const info = describeMicError(err)
+    deviceError.value = info.message
+    setCheck('permission', { value: info.label, ok: false })
   }
 }
 

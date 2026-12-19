@@ -7,6 +7,8 @@ export const SETTINGS_DEFAULTS = {
   autoMute: false,
   prejoinPreview: true,
   mic: 'default',
+  /* 降噪三档：off / standard（浏览器 NS）/ enhanced（本地 WASM，GTCRN 或 RNNoise） */
+  denoiseMode: 'standard',
   enhanceDenoise: false,
   captionSize: 16,
   captionPosition: 'bottom',
@@ -23,7 +25,12 @@ export const SETTINGS_DEFAULTS = {
 export function loadSettings() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
-    return raw ? { ...SETTINGS_DEFAULTS, ...JSON.parse(raw) } : { ...SETTINGS_DEFAULTS }
+    const merged = raw ? { ...SETTINGS_DEFAULTS, ...JSON.parse(raw) } : { ...SETTINGS_DEFAULTS }
+    /* 老版本只存 enhanceDenoise 布尔值，读到没有 denoiseMode 的旧设置时迁移成三档 */
+    if (!['off', 'standard', 'enhanced'].includes(merged.denoiseMode)) {
+      merged.denoiseMode = merged.enhanceDenoise ? 'enhanced' : 'standard'
+    }
+    return merged
   } catch (e) {
     return { ...SETTINGS_DEFAULTS }
   }

@@ -42,7 +42,8 @@ const EVENT_META = {
   device: { tone: 'warn', title: '切换输入设备', detail: (body) => (body && body.detail) || '' },
   mute: { tone: 'idle', title: '静音', detail: (body) => (body && body.detail) || '停止发布本机麦克风' },
   unmute: { tone: 'ok', title: '取消静音', detail: () => '恢复发布本机麦克风' },
-  gap: { tone: 'warn', title: '录音缺口', detail: (body) => (body && body.detail) || '这一路音轨出现中断' }
+  gap: { tone: 'warn', title: '录音缺口', detail: (body) => (body && body.detail) || '这一路音轨出现中断' },
+  recording: { tone: 'warn', title: '录音暂停 / 恢复', detail: (body) => (body && body.detail) || '主持人调整了录音状态' }
 }
 
 export function buildMeetingDetail(meeting, participants = [], extra = {}) {

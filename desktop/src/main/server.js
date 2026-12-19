@@ -6,7 +6,13 @@ import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { app } from 'electron'
 
-const BASE = String(process.env.VOXNOTE_SERVER_URL || 'http://127.0.0.1:8787').replace(/\/$/, '')
+/* 与渲染层一致：优先用 .env 里配置的接口服务地址（生产与本地开发都指向 ECS），
+ * 没配才回落到本机 8787；探测可达就不会再拉起本地 server/index.js */
+const BASE = String(
+  process.env.VOXNOTE_SERVER_URL ||
+    (import.meta.env && import.meta.env.MAIN_VITE_SERVER_URL) ||
+    'http://127.0.0.1:8787'
+).replace(/\/$/, '')
 
 let child = null
 

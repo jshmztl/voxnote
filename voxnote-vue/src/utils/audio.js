@@ -19,9 +19,52 @@ export async function listAudioInputs() {
     }))
 }
 
+/* 下拉框里展示的设备名：去掉系统默认设备的 "Default - " 前缀，避免在窄控件里被截断 */
+export function deviceLabel(device) {
+  if (!device) return ''
+  const name = String(device.name || '').replace(/^Default\s*[-–—]\s*/i, '')
+  return device.kind ? `${name} · ${device.kind}` : name
+}
+
 export function stopStream(stream) {
   if (!stream) return
   stream.getTracks().forEach((track) => track.stop())
+}
+
+/* 把 getUserMedia 的异常翻译成可执行的引导文案：
+ * 权限被拒绝 / 设备被占用 / 没有可用设备 / 其他未知错误 */
+export function describeMicError(err) {
+  const name = (err && err.name) || ''
+  if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'PermissionDeniedError') {
+    return {
+      kind: 'denied',
+      label: '权限被拒绝',
+      title: '麦克风权限被拒绝',
+      message: '请在系统设置或地址栏里允许访问麦克风，然后点击「重新检测」'
+    }
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError' || name === 'AbortError') {
+    return {
+      kind: 'busy',
+      label: '设备被占用',
+      title: '麦克风被其他程序占用',
+      message: '请关闭正在使用麦克风的程序（会议软件、录音工具等）后点击「重新检测」'
+    }
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || name === 'OverconstrainedError') {
+    return {
+      kind: 'missing',
+      label: '未检测到设备',
+      title: '没有检测到可用的麦克风',
+      message: '请接入麦克风或耳机，并检查系统声音设置里的输入设备，然后点击「重新检测」'
+    }
+  }
+  return {
+    kind: 'unknown',
+    label: '打开失败',
+    title: '无法打开麦克风',
+    message: `麦克风打开失败：${(err && err.message) || '未知错误'}`
+  }
 }
 
 export async function listAudioOutputs() {
