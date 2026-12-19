@@ -2,7 +2,7 @@
  * 只做桌面壳该做的事：单主窗口、加载渲染层、拦截外链与新窗口。
  * 后续 RTC / 录音 / 数据库等能力统一在 src/main/ipc.js 扩展，不在此文件扩散。
  */
-import { app, BrowserWindow, shell } from 'electron'
+import { app, BrowserWindow, Notification, shell } from 'electron'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { APP_ORIGIN } from './protocol.js'
@@ -19,6 +19,41 @@ const isDev = isDevRuntime && Boolean(DEV_SERVER_URL)
 const isPocMode = isDevRuntime && process.env.VOXNOTE_POC === '1'
 
 let mainWindow = null
+/* 会中标记：会议进行中关闭主窗口改为最小化到托盘，会议结束后恢复默认关闭行为 */
+let meetingActive = false
+let forceQuit = false
+let trayHintShown = false
+
+export function setMeetingActive(active) {
+  meetingActive = Boolean(active)
+  if (meetingActive) trayHintShown = false
+}
+
+export function setForceQuit(flag) {
+  forceQuit = Boolean(flag)
+}
+
+function showTrayHintOnce() {
+  if (trayHintShown) return
+  trayHintShown = true
+  if (!Notification.isSupported()) return
+  try {
+    const item = new Notification({
+      title: '声笺 VOXNOTE',
+      body: '会议进行中，已最小化到托盘，会议、录音与字幕不会中断'
+    })
+    item.on('click', () => {
+      const win = getMainWindow()
+      if (!win) return
+      if (win.isMinimized()) win.restore()
+      win.show()
+      win.focus()
+    })
+    item.show()
+  } catch (e) {
+    /* 通知不可用时静默 */
+  }
+}
 
 /* 开发态任务栏 / 窗口图标；打包后的图标由 electron-builder 写进 exe */
 const WINDOW_ICON = join(__dirname, '../../build/icon.png')
@@ -75,6 +110,14 @@ export function createMainWindow() {
       console.log(`[poc:renderer] ${text}`)
     })
   }
+
+  /* 会中关闭主窗口：隐藏到托盘而不是退出，会议、录音与字幕继续运行 */
+  mainWindow.on('close', (event) => {
+    if (forceQuit || !meetingActive) return
+    event.preventDefault()
+    mainWindow.hide()
+    showTrayHintOnce()
+  })
 
   mainWindow.on('closed', () => {
     mainWindow = null

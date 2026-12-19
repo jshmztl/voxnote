@@ -20,18 +20,191 @@ const error = ref('')
 const tab = ref('overview')
 const tabItems = [
   { label: '概览', value: 'overview' },
+  { label: '会议纪要', value: 'minutes' },
   { label: '参会者', value: 'participants' },
   { label: '录音资产', value: 'assets' },
   { label: '事件记录', value: 'events' }
 ]
 
-let pollTimer = null
+/* 本地 AI 会议纪要、章节与议程（来自详情接口与 /minutes） */
+const minutes = ref(null)
+const minutesStale = ref(false)
+const minutesHasText = ref(true)
+const aiInfo = ref(null)
+const minutesBusy = ref(false)
+const chapters = ref([])
+const agenda = ref({ items: [], index: -1, startedAtMs: 0 })
 
-/* 会后识别在主持人设备上跑，详情页在 processing 时每 3 秒静默刷新一次进度 */
+let pollTimer = null
+let chapterTimer = null
+let chapterTries = 0
+
+/* 会后识别在主持人设备上跑，详情页在 processing 时每 3 秒静默刷新一次进度；
+ * 纪要在排队 / 生成中时每 2 秒刷新一次，完成后章节可能还在生成，再补拉几次 */
 function schedulePoll() {
   window.clearTimeout(pollTimer)
-  if (meeting.value && meeting.value.status === 'processing') {
+  if (!meeting.value) return
+  if (meeting.value.status === 'processing') {
     pollTimer = window.setTimeout(() => load(true), 3000)
+    return
+  }
+  const status = minutes.value ? minutes.value.status : ''
+  if (status === 'pending' || status === 'running') {
+    pollTimer = window.setTimeout(() => load(true), 2000)
+  }
+}
+
+async function refreshMinutes() {
+  if (!meeting.value) return
+  const id = meeting.value.id
+  try {
+    const data = await API.fetchMinutes(id)
+    if (!meeting.value || meeting.value.id !== id) return
+    minutes.value = data.minutes || null
+    minutesStale.value = Boolean(data.stale)
+    minutesHasText.value = Boolean(data.hasText)
+    aiInfo.value = data.ai || null
+    if (
+      minutes.value &&
+      minutes.value.status === 'ready' &&
+      !chapters.value.length &&
+      chapterTries < 4
+    ) {
+      chapterTries += 1
+      chapterTimer = window.setTimeout(() => loadChapters(id), 2000)
+    }
+  } catch (e) {
+    /* 纪要查询失败不阻塞详情页，保留详情接口里已有的纪要数据 */
+  }
+  schedulePoll()
+}
+
+async function loadChapters(id) {
+  try {
+    const data = await API.fetchChapters(id)
+    if (!meeting.value || meeting.value.id !== id) return
+    chapters.value = (data && data.chapters) || []
+    if (
+      !chapters.value.length &&
+      chapterTries < 4 &&
+      minutes.value &&
+      minutes.value.status === 'ready'
+    ) {
+      chapterTries += 1
+      chapterTimer = window.setTimeout(() => loadChapters(id), 2500)
+    }
+  } catch (e) {
+    /* 章节拉取失败保留已有列表 */
+  }
+}
+
+const isHost = computed(() => Boolean(meeting.value && meeting.value.role === 'host'))
+
+const minutesStatus = computed(() => {
+  const status = minutes.value ? minutes.value.status : ''
+  if (status === 'pending' || status === 'running') return { label: '生成中', type: 'warning' }
+  if (status === 'ready') return { label: '已生成', type: 'success' }
+  if (status === 'failed') return { label: '生成失败', type: 'danger' }
+  return { label: '未生成', type: '' }
+})
+
+const canGenerateMinutes = computed(() => {
+  const m = meeting.value
+  if (!m || !isHost.value) return false
+  return ['ready', 'partial_ready', 'ended_unexpected'].includes(m.status) && minutesHasText.value
+})
+
+/* 纪要纯文本 / Markdown：复制与本地导出共用 */
+function minutesMarkdown() {
+  const m = minutes.value
+  if (!m) return ''
+  const lines = [`# ${meeting.value ? meeting.value.title : '会议'} · 会议纪要`, '']
+  if (m.summary) lines.push('## 摘要', '', m.summary, '')
+  if (m.decisions && m.decisions.length) {
+    lines.push('## 决议', '')
+    m.decisions.forEach((item) => lines.push(`- ${item}`))
+    lines.push('')
+  }
+  if (m.todos && m.todos.length) {
+    lines.push('## 待办', '')
+    m.todos.forEach((todo) => {
+      const who = [todo.owner, todo.due].filter(Boolean).join(' · ')
+      lines.push(`- [${todo.done ? 'x' : ' '}] ${todo.text}${who ? `（${who}）` : ''}`)
+    })
+    lines.push('')
+  }
+  if (m.keywords && m.keywords.length) {
+    lines.push('## 关键词', '', m.keywords.map((word) => `\`${word}\``).join(' '), '')
+  }
+  return `${lines.join('\n').trim()}\n`
+}
+
+async function copyMinutes() {
+  const text = minutesMarkdown()
+  if (!text) return
+  const ok = await copyText(text)
+  showToast(
+    ok
+      ? { message: '纪要已复制为 Markdown', tone: 'success' }
+      : { message: '复制失败，请检查剪贴板权限', tone: 'error' }
+  )
+}
+
+function exportMinutes() {
+  const text = minutesMarkdown()
+  if (!text) return
+  const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = `${meeting.value ? meeting.value.title : '会议'}_纪要.md`
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  URL.revokeObjectURL(url)
+}
+
+async function regenerateMinutes() {
+  if (minutesBusy.value || !meeting.value) return
+  minutesBusy.value = true
+  chapterTries = 0
+  try {
+    const data = await API.generateMinutes(meeting.value.id)
+    minutes.value = data.minutes || minutes.value
+    showToast({
+      message: data.queued ? '已开始重新生成会议纪要' : '纪要任务已在生成中',
+      tone: 'success'
+    })
+    schedulePoll()
+  } catch (e) {
+    showToast({ message: e.message, tone: 'error' })
+  } finally {
+    minutesBusy.value = false
+  }
+}
+
+async function toggleTodo(todo) {
+  if (!meeting.value) return
+  const previous = todo.done
+  todo.done = !previous
+  try {
+    const data = await API.updateMinutesTodo(meeting.value.id, todo.id, todo.done)
+    if (data && data.minutes) minutes.value = data.minutes
+  } catch (e) {
+    todo.done = previous
+    showToast({ message: e.message, tone: 'error' })
+  }
+}
+
+/* 章节跳转：有录音时进合流回放定位，否则进时间轴定位 */
+function openChapter(chapter) {
+  const id = meeting.value.id
+  const t = Math.max(0, Math.floor((Number(chapter.startMs) || 0) / 1000))
+  const hasAudio = detail.value && detail.value.assets && detail.value.assets.length
+  if (hasAudio) {
+    router.push({ path: `/meetings/${id}/replay`, query: t > 0 ? { t } : {} })
+  } else {
+    router.push({ path: `/meetings/${id}/timeline`, query: t > 0 ? { t } : {} })
   }
 }
 
@@ -50,8 +223,17 @@ async function load(silent = false) {
     }
     meeting.value = data.meeting
     detail.value = data
-    if (!silent) tab.value = 'overview'
+    agenda.value = data.agenda || { items: [], index: -1, startedAtMs: 0 }
+    chapters.value = data.chapters || []
+    minutes.value = data.minutes || null
+    if (!silent) {
+      tab.value = 'overview'
+      chapterTries = 0
+    }
     activeMeeting.set(data.meeting.id)
+    if (['ready', 'partial_ready', 'ended_unexpected', 'expired'].includes(data.meeting.status)) {
+      refreshMinutes()
+    }
   } catch (e) {
     if (!silent) {
       meeting.value = null
@@ -64,7 +246,10 @@ async function load(silent = false) {
   }
 }
 
-onUnmounted(() => window.clearTimeout(pollTimer))
+onUnmounted(() => {
+  window.clearTimeout(pollTimer)
+  window.clearTimeout(chapterTimer)
+})
 
 watch(() => route.params.id, () => load(), { immediate: true })
 
@@ -425,7 +610,180 @@ async function confirmDelete() {
           <FpButton size="sm" variant="glass" @click="tab = 'events'">查看事件</FpButton>
         </div>
       </FpCard>
+
+      <FpCard
+        v-if="agenda.items.length"
+        class="glass-card span-2 reveal"
+        :bordered="false"
+        shadow="never"
+      >
+        <div class="card-head">
+          <div>
+            <h2>会议议程</h2>
+            <p>会中按议题计时，结束后保留每项实际用时</p>
+          </div>
+          <span class="meeting-count">{{ agenda.items.length }} 项</span>
+        </div>
+        <div class="agenda-list">
+          <div v-for="(item, index) in agenda.items" :key="item.id || index" class="agenda-item">
+            <span class="agenda-index mono">{{ index + 1 }}</span>
+            <div class="agenda-info">
+              <strong>{{ item.title }}</strong>
+              <span>预计 {{ item.durationMin }} 分钟</span>
+            </div>
+            <span class="agenda-actual mono">
+              {{ item.actualMs ? fmtDuration(item.actualMs / 1000) : '—' }}
+            </span>
+          </div>
+        </div>
+      </FpCard>
     </div>
+
+    <template v-else-if="tab === 'minutes'">
+      <FpCard class="glass-card reveal" :bordered="false" shadow="never">
+        <div class="card-head">
+          <div>
+            <h2>会议纪要</h2>
+            <p v-if="aiInfo">
+              本地模型 {{ aiInfo.model }} · 本机 Ollama 生成，不调用云端服务
+            </p>
+          </div>
+          <FpTag :type="minutesStatus.type || undefined" size="sm">{{ minutesStatus.label }}</FpTag>
+        </div>
+
+        <div v-if="['scheduled', 'live'].includes(meeting.status)" class="minutes-note">
+          {{ meeting.status === 'live'
+            ? '会议进行中，结束后会自动生成本地 AI 纪要'
+            : '会议开始并结束识别后会自动生成纪要' }}
+        </div>
+
+        <div v-else-if="minutes && ['pending', 'running'].includes(minutes.status)" class="minutes-state">
+          <span class="spinner" />
+          <span>本地模型正在生成摘要、决议与待办…</span>
+        </div>
+
+        <template v-else-if="minutes && minutes.status === 'failed'">
+          <div class="minutes-alert">
+            <Icon name="alert-triangle" :size="16" />
+            <div>
+              <strong>纪要生成失败</strong>
+              <span>{{ minutes.error || '本地模型不可用，请确认 Ollama 已启动' }}</span>
+            </div>
+          </div>
+          <p class="minutes-note">不影响录制、字幕与原文导出；模型恢复后可重新生成。</p>
+        </template>
+
+        <template v-else-if="minutes && minutes.status === 'ready'">
+          <div v-if="minutesStale" class="minutes-alert warn">
+            <Icon name="alert-triangle" :size="16" />
+            <div>
+              <strong>定稿内容已变更</strong>
+              <span>当前纪要与最新字幕不一致，建议主持人重新生成。</span>
+            </div>
+          </div>
+
+          <section v-if="minutes.summary" class="minutes-section">
+            <h3>摘要</h3>
+            <p class="minutes-summary">{{ minutes.summary }}</p>
+          </section>
+
+          <section v-if="minutes.decisions && minutes.decisions.length" class="minutes-section">
+            <h3>决议</h3>
+            <ul class="minutes-list">
+              <li v-for="(item, index) in minutes.decisions" :key="index">{{ item }}</li>
+            </ul>
+          </section>
+
+          <section v-if="minutes.todos && minutes.todos.length" class="minutes-section">
+            <h3>待办</h3>
+            <div class="todo-list">
+              <button
+                v-for="todo in minutes.todos"
+                :key="todo.id"
+                type="button"
+                class="todo-item"
+                :class="{ done: todo.done }"
+                @click="toggleTodo(todo)"
+              >
+                <span class="todo-check"><Icon v-if="todo.done" name="check" :size="12" /></span>
+                <span class="todo-text">{{ todo.text }}</span>
+                <span v-if="todo.owner || todo.due" class="todo-meta">
+                  {{ [todo.owner, todo.due].filter(Boolean).join(' · ') }}
+                </span>
+              </button>
+            </div>
+          </section>
+
+          <section v-if="minutes.keywords && minutes.keywords.length" class="minutes-section">
+            <h3>关键词</h3>
+            <div class="keyword-row">
+              <span v-for="word in minutes.keywords" :key="word" class="keyword-chip">{{ word }}</span>
+            </div>
+          </section>
+
+          <p v-if="minutes.model" class="minutes-foot">
+            生成模型：{{ minutes.model }} · 仅依据字幕内容生成，重要结论请人工核对
+          </p>
+        </template>
+
+        <div v-else class="minutes-empty">
+          <FpEmpty
+            :description="minutesHasText ? '这场会议还没有生成纪要' : '这场会议还没有可用的字幕内容'"
+            :image-size="64"
+          />
+        </div>
+
+        <div class="minutes-actions">
+          <template v-if="minutes && minutes.status === 'ready'">
+            <FpButton size="sm" variant="glass" @click="copyMinutes">
+              <Icon name="copy" :size="14" />复制 Markdown
+            </FpButton>
+            <FpButton size="sm" variant="glass" @click="exportMinutes">
+              <Icon name="download" :size="14" />导出 Markdown
+            </FpButton>
+          </template>
+          <FpButton
+            v-if="canGenerateMinutes && (!minutes || minutes.status !== 'running')"
+            size="sm"
+            :variant="minutes && minutes.status === 'ready' ? 'glass' : 'primary'"
+            :loading="minutesBusy || Boolean(minutes && minutes.status === 'pending')"
+            @click="regenerateMinutes"
+          >
+            <Icon name="rotate-cw" :size="14" />{{
+              minutes && minutes.status === 'ready' ? '重新生成' : '生成纪要'
+            }}
+          </FpButton>
+          <span v-if="!isHost && !minutes" class="minutes-hint">仅主持人可发起生成</span>
+        </div>
+      </FpCard>
+
+      <FpCard class="glass-card reveal" :bordered="false" shadow="never" style="margin-top: 16px">
+        <div class="card-head">
+          <div>
+            <h2>会议章节</h2>
+            <p>按话题与停顿切分，点击可定位到回放或时间轴</p>
+          </div>
+          <span class="meeting-count">{{ chapters.length }} 章</span>
+        </div>
+        <div v-if="chapters.length" class="chapter-list">
+          <button
+            v-for="(chapter, index) in chapters"
+            :key="chapter.id || index"
+            type="button"
+            class="chapter-item"
+            @click="openChapter(chapter)"
+          >
+            <span class="chapter-time mono">{{ fmtDuration(chapter.startMs / 1000) }}</span>
+            <span class="chapter-main">
+              <strong>{{ chapter.title }}</strong>
+              <span v-if="chapter.summary">{{ chapter.summary }}</span>
+            </span>
+            <Icon name="chevron-right" :size="14" />
+          </button>
+        </div>
+        <FpEmpty v-else description="还没有章节，识别完成后自动生成" :image-size="56" />
+      </FpCard>
+    </template>
 
     <FpCard
       v-else-if="tab === 'participants'"
@@ -592,4 +950,151 @@ async function confirmDelete() {
 <style scoped>
 .delete-btn { color: var(--color-text-secondary); }
 .delete-btn:hover { color: var(--color-danger); }
+
+/* 议程回看 */
+.agenda-list { display: flex; flex-direction: column; }
+.agenda-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--color-border);
+}
+.agenda-item:last-child { border-bottom: 0; }
+.agenda-index {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgba(10, 132, 255, 0.12);
+  color: var(--color-accent, #0a84ff);
+  font-size: 11px;
+}
+.agenda-info { min-width: 0; flex: 1; }
+.agenda-info strong { display: block; font-size: 13px; font-weight: 600; }
+.agenda-info span { display: block; font-size: 11px; color: var(--color-text-tertiary); margin-top: 2px; }
+.agenda-actual { font-size: 12px; color: var(--color-text-secondary); }
+
+/* 会议纪要 */
+.minutes-state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 18px 0;
+  font-size: 13px;
+  color: var(--color-text-secondary);
+}
+.minutes-note { font-size: 12px; color: var(--color-text-tertiary); line-height: 1.6; padding: 8px 0; }
+.minutes-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: rgba(255, 59, 48, 0.1);
+  color: var(--color-danger, #ff375f);
+  margin: 6px 0 12px;
+}
+.minutes-alert.warn { background: rgba(255, 149, 0, 0.12); color: #c77700; }
+.minutes-alert div { display: flex; flex-direction: column; gap: 2px; }
+.minutes-alert strong { font-size: 12.5px; font-weight: 600; }
+.minutes-alert span { font-size: 12px; color: var(--color-text-secondary); }
+.minutes-section { margin-top: 16px; }
+.minutes-section h3 {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-tertiary);
+  letter-spacing: 0.04em;
+  margin-bottom: 8px;
+}
+.minutes-summary { font-size: 13.5px; line-height: 1.75; color: var(--color-text-primary); }
+.minutes-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }
+.minutes-list li { font-size: 13px; line-height: 1.6; color: var(--color-text-primary); }
+.todo-list { display: flex; flex-direction: column; gap: 6px; }
+.todo-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.todo-item:hover { background: rgba(127, 127, 127, 0.06); }
+.todo-check {
+  flex-shrink: 0;
+  width: 17px;
+  height: 17px;
+  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  border: 1.5px solid var(--color-text-tertiary);
+  color: #fff;
+}
+.todo-item.done .todo-check { background: var(--color-accent, #0a84ff); border-color: var(--color-accent, #0a84ff); }
+.todo-text { flex: 1; min-width: 0; font-size: 13px; line-height: 1.5; }
+.todo-item.done .todo-text { color: var(--color-text-tertiary); text-decoration: line-through; }
+.todo-meta { flex-shrink: 0; font-size: 11px; color: var(--color-text-tertiary); margin-top: 2px; }
+.keyword-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.keyword-chip {
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  background: rgba(10, 132, 255, 0.1);
+  color: var(--color-accent, #0a84ff);
+  font-size: 11.5px;
+}
+.minutes-foot { margin-top: 16px; font-size: 11px; color: var(--color-text-tertiary); }
+.minutes-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--color-border);
+}
+.minutes-hint { font-size: 12px; color: var(--color-text-tertiary); }
+.minutes-empty { padding: 8px 0 4px; }
+
+/* 会议章节 */
+.chapter-list { display: flex; flex-direction: column; }
+.chapter-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  padding: 11px 0;
+  border: 0;
+  border-bottom: 1px solid var(--color-border);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.chapter-item:last-child { border-bottom: 0; }
+.chapter-item:hover .chapter-main strong { color: var(--color-accent, #0a84ff); }
+.chapter-time {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  background: rgba(10, 132, 255, 0.12);
+  color: var(--color-accent, #0a84ff);
+  font-size: 11px;
+  margin-top: 1px;
+}
+.chapter-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
+.chapter-main strong { font-size: 13px; font-weight: 600; transition: color 0.15s ease; }
+.chapter-main span { font-size: 12px; line-height: 1.55; color: var(--color-text-secondary); }
 </style>

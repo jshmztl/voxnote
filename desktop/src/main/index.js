@@ -8,6 +8,7 @@ import { registerAppScheme, serveAppProtocol } from './protocol.js'
 import { configurePermissions } from './permissions.js'
 import { ensureServer, stopServer } from './server.js'
 import { stopSpeechRecognition } from './speech.js'
+import { shutdownShell } from './shell.js'
 
 /* 诊断模式：Windows 下 electron.exe 是 GUI 子系统，重定向后拿不到 stdout，
  * 指定了 VOXNOTE_POC_REPORT 时把主进程日志同步写一份到 <报告路径>.log。 */
@@ -81,6 +82,7 @@ if (!hasLock) {
   })
 
   app.on('will-quit', () => {
+    shutdownShell()
     stopSpeechRecognition()
     stopServer()
     closeDatabase()

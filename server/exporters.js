@@ -80,8 +80,30 @@ function normalizeOptions(options) {
     range: raw.range === 'per' || raw.range === 'one' ? raw.range : 'all',
     content: raw.content === 'finalonly' || raw.content === 'raw' ? raw.content : 'final',
     showWho: Boolean(raw.showWho),
-    segmentId: String(raw.segmentId || '')
+    segmentId: String(raw.segmentId || ''),
+    /* 双语导出：segmentId → 译文；为空表示只导出原文 */
+    translations: raw.translations && typeof raw.translations === 'object' ? raw.translations : null,
+    lang: String(raw.lang || ''),
+    chapters: Array.isArray(raw.chapters) ? raw.chapters : [],
+    summary: String(raw.summary || ''),
+    title: String(raw.title || '会议'),
+    date: String(raw.date || ''),
+    participants: Array.isArray(raw.participants) ? raw.participants : null
   }
+}
+
+function clock(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0))
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = total % 60
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`
+}
+
+function translatedOf(seg, opts) {
+  if (!opts.translations) return ''
+  const value = opts.translations[seg.id]
+  return typeof value === 'string' ? value.trim() : ''
 }
 
 export function buildSrt(segments, participants, options) {
@@ -92,7 +114,9 @@ export function buildSrt(segments, participants, options) {
     const text = textOf(seg, opts.content)
     if (text === null) return
     const who = opts.showWho ? `${nameOf(seg.pid, participants)}：` : ''
-    blocks.push(`${blocks.length + 1}\n${srtTime(seg.start)} --> ${srtTime(seg.end)}\n${who}${text}`)
+    const translated = translatedOf(seg, opts)
+    const body = translated ? `${who}${text}\n${translated}` : `${who}${text}`
+    blocks.push(`${blocks.length + 1}\n${srtTime(seg.start)} --> ${srtTime(seg.end)}\n${body}`)
   })
 
   return blocks.length ? `${blocks.join('\n\n')}\n` : ''
@@ -122,9 +146,92 @@ export function buildAss(segments, participants, options) {
     const text = textOf(seg, opts.content)
     if (text === null) return
     const who = opts.showWho ? `${nameOf(seg.pid, participants)}：` : ''
-    const body = `${who}${text}`.replace(/\r?\n/g, '\\N')
+    const translated = translatedOf(seg, opts)
+    const merged = translated ? `${who}${text}\n${translated}` : `${who}${text}`
+    const body = merged.replace(/\r?\n/g, '\\N')
     lines.push(`Dialogue: 0,${assTime(seg.start)},${assTime(seg.end)},Default,${nameOf(seg.pid, participants)},${body}`)
   })
 
   return `${header}\n${lines.join('\n')}\n`
+}
+
+/* 把连续同一说话人的片段合并成段，用于纯文稿导出 */
+function paragraphsOf(segments, participants, opts) {
+  const paragraphs = []
+  pickSegments(segments, participants, opts.range, opts.segmentId).forEach((seg) => {
+    const text = textOf(seg, opts.content)
+    if (text === null || !text.trim()) return
+    const speaker = nameOf(seg.pid, participants)
+    const translated = translatedOf(seg, opts)
+    const last = paragraphs[paragraphs.length - 1]
+    if (last && last.speaker === speaker) {
+      last.lines.push(text)
+      if (translated) last.translated.push(translated)
+    } else {
+      paragraphs.push({
+        speaker,
+        start: Number(seg.start) || 0,
+        lines: [text],
+        translated: translated ? [translated] : []
+      })
+    }
+  })
+  return paragraphs
+}
+
+/* TXT 纯文稿：按说话人分段，[HH:MM] 姓名：内容，段落间空行分隔 */
+export function buildTxt(segments, participants, options) {
+  const opts = normalizeOptions(options)
+  const paragraphs = paragraphsOf(segments, participants, opts)
+  if (!paragraphs.length) return ''
+  const blocks = paragraphs.map((item) => {
+    const head = `[${clock(item.start)}] ${item.speaker}：`
+    const original = item.lines.join('')
+    const translated = item.translated.length ? `\n${item.translated.join('')}` : ''
+    return `${head}${original}${translated}`
+  })
+  return `${blocks.join('\n\n')}\n`
+}
+
+/* Markdown 纯文稿：标题、时间、参会者、可选摘要与章节，正文按说话人分段 */
+export function buildMarkdown(segments, participants, options) {
+  const opts = normalizeOptions(options)
+  const paragraphs = paragraphsOf(segments, participants, opts)
+  if (!paragraphs.length) return ''
+  const lines = [`# ${opts.title || '会议'}`, '']
+  if (opts.date) lines.push(`- 时间：${opts.date}`)
+  const names = (opts.participants || participants || []).map((item) => item.name).filter(Boolean)
+  if (names.length) lines.push(`- 参会者：${names.join('、')}`)
+  lines.push('')
+
+  if (opts.summary) {
+    lines.push('## 摘要', '', opts.summary, '')
+  }
+
+  const bodyLine = (item) => {
+    const original = item.lines.join('')
+    const translated = item.translated.length ? `\n  ${item.translated.join('')}` : ''
+    return `**[${clock(item.start)}] ${item.speaker}：** ${original}${translated}`
+  }
+
+  if (opts.chapters && opts.chapters.length) {
+    opts.chapters.forEach((chapter) => {
+      lines.push(`## ${chapter.title}`, '')
+      if (chapter.summary) lines.push(`> ${chapter.summary}`, '')
+      paragraphs
+        .filter((item) => {
+          const startMs = item.start * 1000
+          return startMs >= chapter.startMs && startMs < chapter.endMs
+        })
+        .forEach((item) => {
+          lines.push(bodyLine(item), '')
+        })
+    })
+  } else {
+    paragraphs.forEach((item) => {
+      lines.push(bodyLine(item), '')
+    })
+  }
+
+  return `${lines.join('\n').replace(/\n{3,}/g, '\n\n').trim()}\n`
 }

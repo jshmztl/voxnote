@@ -216,3 +216,22 @@ export async function downloadExportFile({ id, name, content }) {
   }
   saveBlob(await res.blob(), name)
 }
+
+/* 下载原始分轨音频：服务端校验角色（主持人全部 / 参会者仅本人）并记一条导出历史 */
+export async function downloadAssetFile(meetingId, assetId, fileName) {
+  const res = await fetch(
+    `${API_BASE}/v1/meetings/${encodeURIComponent(meetingId)}/assets/${encodeURIComponent(assetId)}/download`,
+    { headers: authHeaders() }
+  )
+  if (!res.ok) {
+    let message = '下载失败，录音可能已被清理'
+    try {
+      const payload = await res.json()
+      if (payload && payload.message) message = payload.message
+    } catch (e) {
+      /* 非 JSON 响应按默认提示处理 */
+    }
+    throw new ApiError(message, res.status, res.status)
+  }
+  saveBlob(await res.blob(), fileName)
+}

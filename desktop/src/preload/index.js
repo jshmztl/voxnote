@@ -57,5 +57,45 @@ contextBridge.exposeInMainWorld('voxnote', {
     minimize: () => ipcRenderer.send('window:minimize'),
     toggleMaximize: () => ipcRenderer.send('window:toggle-maximize'),
     close: () => ipcRenderer.send('window:close')
+  },
+  shortcuts: {
+    // 全局快捷键：仅会议中注册，触发后主进程推回渲染层执行动作
+    register: () => ipcRenderer.invoke('shortcuts:register'),
+    unregister: () => ipcRenderer.invoke('shortcuts:unregister'),
+    status: () => ipcRenderer.invoke('shortcuts:status'),
+    on: (handler) => {
+      const listener = (_event, payload) => handler(payload)
+      ipcRenderer.on('room:shortcut', listener)
+      return () => ipcRenderer.removeListener('room:shortcut', listener)
+    }
+  },
+  float: {
+    // 置顶悬浮窗：主窗口推状态，悬浮窗操作经 IPC 回传主窗口
+    open: (state) => ipcRenderer.invoke('float:open', state || {}),
+    close: () => ipcRenderer.invoke('float:close'),
+    update: (state) => ipcRenderer.invoke('float:update', state || {}),
+    getState: () => ipcRenderer.invoke('float:get-state'),
+    action: (action) => ipcRenderer.invoke('float:action', { action }),
+    onState: (handler) => {
+      const listener = (_event, payload) => handler(payload)
+      ipcRenderer.on('float:state', listener)
+      return () => ipcRenderer.removeListener('float:state', listener)
+    },
+    onAction: (handler) => {
+      const listener = (_event, payload) => handler(payload)
+      ipcRenderer.on('room:float-action', listener)
+      return () => ipcRenderer.removeListener('room:float-action', listener)
+    }
+  },
+  tray: {
+    // 托盘常驻：会中启用，菜单动作回传渲染层执行
+    enable: (state) => ipcRenderer.invoke('tray:enable', state || {}),
+    update: (state) => ipcRenderer.invoke('tray:update', state || {}),
+    disable: () => ipcRenderer.invoke('tray:disable'),
+    onAction: (handler) => {
+      const listener = (_event, payload) => handler(payload)
+      ipcRenderer.on('room:tray-action', listener)
+      return () => ipcRenderer.removeListener('room:tray-action', listener)
+    }
   }
 })

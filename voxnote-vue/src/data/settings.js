@@ -19,7 +19,9 @@ export const SETTINGS_DEFAULTS = {
   /* OBS 联动：OBS 点录制 / 暂停 / 停止，会中录音跟着走（单向，只影响主持人这一侧） */
   obsSync: false,
   obsPort: 4455,
-  obsPassword: ''
+  obsPassword: '',
+  /* 桌面端全局快捷键（仅会议中注册）；网页版不显示该设置 */
+  shortcuts: true
 }
 
 export function loadSettings() {

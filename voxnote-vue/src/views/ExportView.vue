@@ -6,6 +6,7 @@ import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
 import { activeMeeting } from '../data/session'
 import { loadSettings } from '../data/settings'
+import { fmtDuration } from '../utils/meeting'
 
 const route = useRoute()
 const router = useRouter()
@@ -27,6 +28,11 @@ const position = ref('bottom')
 const showWho = ref(true)
 const shadow = ref(true)
 const exporting = ref(false)
+/* 双语导出：off = 原文，en = 中译英，zh = 英译中；译文由服务端本地模型生成并缓存 */
+const translateTo = ref('off')
+/* 原始分轨音频：主持人可下载全部，参会者仅可下载本人音轨 */
+const assets = ref([])
+const downloadingAsset = ref('')
 
 /* 导出保留天数跟着设置页走（7 / 30 天），服务端按这个值算过期时间 */
 const retentionDays = Number(loadSettings().exportRetention) || 7
@@ -34,7 +40,15 @@ const retentionDays = Number(loadSettings().exportRetention) || 7
 const formatCards = [
   { value: 'srt', title: 'SRT 字幕', desc: '通用兼容，保留文本与时间', icon: 'file-text' },
   { value: 'ass', title: 'ASS 样式字幕', desc: '字体、颜色、位置可进样式表', icon: 'captions' },
-  { value: 'png', title: 'PNG 图片', desc: '按画布尺寸渲染字幕画面', icon: 'image' }
+  { value: 'png', title: 'PNG 图片', desc: '按画布尺寸渲染字幕画面', icon: 'image' },
+  { value: 'txt', title: '纯文稿 TXT', desc: '只保留文字，便于二次整理', icon: 'file-text' },
+  { value: 'md', title: 'Markdown 文稿', desc: '含标题、章节与纪要摘要', icon: 'file-text' }
+]
+
+const translateOptions = [
+  { label: '原文（不翻译）', value: 'off' },
+  { label: '中文 → English', value: 'en' },
+  { label: 'English → 中文', value: 'zh' }
 ]
 
 const rangeChips = [
@@ -61,10 +75,12 @@ const colorOptions = [
   { value: '#FF9500', label: '橙色' }
 ]
 
-const formatName = { srt: 'SRT', ass: 'ASS', png: 'PNG' }
+const formatName = { srt: 'SRT', ass: 'ASS', png: 'PNG', txt: 'TXT', md: 'MD' }
 const previewTitle = computed(() => `导出预览 · ${formatName[format.value]}`)
 const sizeTooltip = (value) => `${value} px`
 const finalized = computed(() => segments.value.filter((seg) => seg.final).length)
+const isHost = computed(() => Boolean(meeting.value && meeting.value.role === 'host'))
+const translating = computed(() => translateTo.value !== 'off' && format.value !== 'png')
 
 /* 从时间轴进来时带着选中的片段，「仅当前段」导出的就是这一段 */
 const segmentId = computed(() => String(route.query.segment || ''))
@@ -93,6 +109,16 @@ function srtTime(seconds) {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},000`
 }
 
+function clock(seconds) {
+  const total = Math.max(0, Math.round(seconds))
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = total % 60
+  const mm = String(m).padStart(2, '0')
+  const ss = String(s).padStart(2, '0')
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`
+}
+
 function assTime(seconds) {
   const total = Math.max(0, Math.round(seconds))
   const h = Math.floor(total / 3600)
@@ -113,6 +139,23 @@ const codeText = computed(() => {
       .map((seg, index) => `${index + 1}\n${srtTime(seg.start)} --> ${srtTime(seg.end)}\n${textOf(seg)}`)
       .join('\n\n')
     return `${body}${suffix}`
+  }
+
+  if (format.value === 'txt') {
+    const body = preview
+      .map((seg) => `[${clock(seg.start)}] ${pName(seg.pid)}：${textOf(seg)}`)
+      .join('\n\n')
+    return `${body}${suffix}`
+  }
+
+  if (format.value === 'md') {
+    const names = participants.value.map((item) => item.name).filter(Boolean)
+    const head = [`# ${meeting.value ? meeting.value.title : '会议'}`, '']
+    if (names.length) head.push(`- 参会者：${names.join('、')}`, '')
+    const body = preview
+      .map((seg) => `**[${clock(seg.start)}] ${pName(seg.pid)}：** ${textOf(seg)}`)
+      .join('\n\n')
+    return `${head.join('\n')}${body}${suffix}`
   }
 
   const header = [
@@ -284,14 +327,16 @@ async function doExport() {
       return
     }
 
-    const data = await API.createExport(meetingId.value, {
+    const payload = {
       type: format.value,
       range: range.value,
       content: content.value,
       showWho: showWho.value,
       segmentId: range.value === 'one' ? segmentId.value : '',
       retentionDays
-    })
+    }
+    if (translating.value) payload.translateTo = translateTo.value
+    const data = await API.createExport(meetingId.value, payload)
     /* 逐人轨服务端会返回多个文件，逐个落盘并各记一条历史 */
     const files = Array.isArray(data.files) && data.files.length ? data.files : [data]
     files.forEach((file, index) => {
@@ -307,13 +352,20 @@ async function doExport() {
         expired: false
       })
     })
-    showToast({
-      message:
-        files.length > 1
-          ? `已按人拆成 ${files.length} 个文件并开始下载`
-          : `${formatName[format.value]} 已生成并开始下载`,
-      tone: 'success'
-    })
+    if (data.untranslated > 0) {
+      showToast({
+        message: `已生成并下载，其中 ${data.untranslated} 段译文失败已保留原文`,
+        tone: 'warning'
+      })
+    } else {
+      showToast({
+        message:
+          files.length > 1
+            ? `已按人拆成 ${files.length} 个文件并开始下载`
+            : `${formatName[format.value]} 已生成并开始下载`,
+        tone: 'success'
+      })
+    }
   } catch (e) {
     showToast({ message: e.message, tone: 'error' })
   } finally {
@@ -345,7 +397,38 @@ async function download(item) {
 function historyIcon(type) {
   if (type === 'PNG') return 'image'
   if (type === 'ASS') return 'captions'
+  if (type === 'AUDIO') return 'mic'
   return 'file-text'
+}
+
+function assetSize(bytes) {
+  const value = Number(bytes) || 0
+  if (value < 1024 * 1024) return `${Math.max(1, Math.round(value / 1024))} KB`
+  return `${(value / 1024 / 1024).toFixed(1)} MB`
+}
+
+function assetDuration(ms) {
+  return fmtDuration(Math.max(0, Math.round((Number(ms) || 0) / 1000)))
+}
+
+/* 下载原始分轨：主持人可下全部，参会者仅本人；成功后刷新历史记录 */
+async function downloadAsset(asset) {
+  if (downloadingAsset.value) return
+  downloadingAsset.value = asset.id
+  try {
+    const fileName = `${meeting.value ? meeting.value.title : '会议'}_${pName(asset.pid)}_第${asset.part || 1}段.webm`
+    await API.downloadAsset(meetingId.value, asset.id, fileName)
+    showToast({ message: '已开始下载原始音轨', tone: 'success' })
+    API.listExports(meetingId.value)
+      .then((items) => {
+        history.value = items || []
+      })
+      .catch(() => {})
+  } catch (e) {
+    showToast({ message: e.message, tone: 'error' })
+  } finally {
+    downloadingAsset.value = ''
+  }
 }
 
 async function load() {
@@ -360,14 +443,16 @@ async function load() {
   meetingId.value = id
   activeMeeting.set(id)
   try {
-    const [timeline, exports] = await Promise.all([
+    const [timeline, exports, assetData] = await Promise.all([
       API.fetchTimeline(meetingId.value),
-      API.listExports(meetingId.value)
+      API.listExports(meetingId.value),
+      API.listAssets(meetingId.value).catch(() => ({ items: [] }))
     ])
     meeting.value = timeline.meeting
     participants.value = timeline.participants || []
     segments.value = timeline.segments || []
     history.value = exports || []
+    assets.value = (assetData && assetData.items) || []
   } catch (e) {
     error.value = e.message
   } finally {
@@ -412,7 +497,8 @@ onMounted(load)
     <FpButton size="sm" variant="glass" @click="load">重试</FpButton>
   </div>
 
-  <div v-else class="export-grid">
+  <template v-else>
+  <div class="export-grid">
     <FpCard class="glass-card reveal" :bordered="false" shadow="never">
       <div class="card-head">
         <div>
@@ -457,6 +543,15 @@ onMounted(load)
 
       <div class="label">包含内容</div>
       <FpSelect v-model="content" :options="contentOptions" />
+
+      <template v-if="format !== 'png'">
+        <div class="divider" />
+        <div class="label">语言</div>
+        <FpSelect v-model="translateTo" :options="translateOptions" />
+        <p v-if="translating" class="tiny" style="margin-top: 8px">
+          译文由本机 Ollama 生成并缓存；模型不可用时提示退回原文导出
+        </p>
+      </template>
 
       <div class="divider" />
     </FpCard>
@@ -567,7 +662,7 @@ onMounted(load)
           </div>
         </div>
         <div class="history">
-          <div v-for="item in history.slice(0, 3)" :key="item.id" class="history-item">
+          <div v-for="item in history.slice(0, 6)" :key="item.id" class="history-item">
             <span class="hi-ico"><Icon :name="historyIcon(item.type)" :size="15" /></span>
             <div>
               <strong>{{ item.name }}</strong>
@@ -585,4 +680,68 @@ onMounted(load)
       </FpCard>
     </div>
   </div>
+
+  <FpCard class="glass-card reveal audio-card" :bordered="false" shadow="never">
+    <div class="card-head">
+      <div>
+        <h2>原始分轨音频</h2>
+        <p>
+          逐人独立音轨，不混音 · {{ isHost ? '主持人可下载全部音轨' : '参会者仅可下载本人音轨' }}
+        </p>
+      </div>
+      <span class="badge neutral mono">{{ assets.length }} 路</span>
+    </div>
+    <div v-if="assets.length" class="audio-list">
+      <div v-for="asset in assets" :key="asset.id" class="audio-row">
+        <span class="audio-ico"><Icon name="mic" :size="15" /></span>
+        <div class="audio-meta">
+          <strong>{{ pName(asset.pid) }} · 第 {{ asset.part || 1 }} 段</strong>
+          <span>{{ assetDuration(asset.durationMs) }} · {{ assetSize(asset.sizeBytes) }}</span>
+        </div>
+        <FpButton
+          size="sm"
+          variant="glass"
+          :loading="downloadingAsset === asset.id"
+          :disabled="Boolean(downloadingAsset) || meeting.status === 'expired'"
+          @click="downloadAsset(asset)"
+        >
+          <Icon name="download" :size="13" />下载
+        </FpButton>
+      </div>
+    </div>
+    <FpEmpty v-else description="这场会议没有原始分轨音频" :image-size="56" />
+  </FpCard>
+  </template>
 </template>
+
+<style scoped>
+.audio-card { margin-top: 16px; }
+.audio-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 0 24px; }
+.audio-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--color-border);
+}
+.audio-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 10px;
+  background: rgba(10, 132, 255, 0.12);
+  color: var(--color-accent, #0a84ff);
+  flex-shrink: 0;
+}
+.audio-meta { min-width: 0; flex: 1; }
+.audio-meta strong { display: block; font-size: 12px; font-weight: 600; }
+.audio-meta span {
+  display: block;
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: var(--color-text-tertiary);
+  font-family: var(--font-mono);
+}
+</style>

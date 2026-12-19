@@ -1,5 +1,5 @@
 <script setup>
-import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
@@ -23,6 +23,17 @@ const joining = ref(false)
 const joinInput = ref('')
 const liveElapsed = ref(0)
 const form = reactive({ title: '', recording: true, captions: true })
+/* 会议议程：最多 10 条，时长默认 10 分钟（服务端范围 1–120） */
+const agendaDraft = ref([])
+
+function addAgendaItem() {
+  if (agendaDraft.value.length >= 10) return
+  agendaDraft.value.push({ title: '', durationMin: 10 })
+}
+
+function removeAgendaItem(index) {
+  agendaDraft.value.splice(index, 1)
+}
 
 const tabs = [
   { label: '全部', value: 'all' },
@@ -41,6 +52,73 @@ const filtered = computed(() =>
 )
 
 const liveMeeting = computed(() => meetings.value.find((item) => item.status === 'live'))
+
+/* 跨会议字幕搜索：输入即查（300ms 防抖），只返回当前账号可见且未过期的会议 */
+const searchResults = ref([])
+const searchTotal = ref(0)
+const searching = ref(false)
+const searchError = ref('')
+let searchTimer = null
+let searchSeq = 0
+
+watch(query, (value) => {
+  const keyword = String(value || '').trim()
+  window.clearTimeout(searchTimer)
+  if (!keyword) {
+    searchSeq += 1
+    searchResults.value = []
+    searchTotal.value = 0
+    searching.value = false
+    searchError.value = ''
+    return
+  }
+  searching.value = true
+  searchError.value = ''
+  searchTimer = window.setTimeout(async () => {
+    const seq = ++searchSeq
+    try {
+      const data = await API.searchSegments(keyword, 20)
+      if (seq !== searchSeq) return
+      searchResults.value = (data && data.items) || []
+      searchTotal.value = (data && data.total) || 0
+    } catch (e) {
+      if (seq !== searchSeq) return
+      searchResults.value = []
+      searchTotal.value = 0
+      searchError.value = e.message || '搜索失败'
+    } finally {
+      if (seq === searchSeq) searching.value = false
+    }
+  }, 300)
+})
+
+/* 关键词高亮：按命中词切分，模板里用 <mark> 标出 */
+function highlightParts(text, keyword) {
+  const source = String(text || '')
+  const kw = String(keyword || '')
+  if (!kw) return [{ text: source, hit: false }]
+  const parts = []
+  const lower = source.toLowerCase()
+  const target = kw.toLowerCase()
+  let from = 0
+  while (from < source.length) {
+    const at = lower.indexOf(target, from)
+    if (at < 0) break
+    if (at > from) parts.push({ text: source.slice(from, at), hit: false })
+    parts.push({ text: source.slice(at, at + kw.length), hit: true })
+    from = at + kw.length
+  }
+  if (from < source.length) parts.push({ text: source.slice(from), hit: false })
+  return parts.length ? parts : [{ text: source, hit: false }]
+}
+
+/* 点击搜索结果：跳到时间轴并选中该段，同时带上定位时间 */
+function openSearchHit(hit) {
+  router.push({
+    path: `/meetings/${hit.meetingId}/timeline`,
+    query: { segment: hit.segmentId, t: String(Math.floor((hit.startMs || 0) / 1000)) }
+  })
+}
 
 function memberColor(name) {
   return avatarColor(name)
@@ -78,16 +156,24 @@ function openStart() {
   form.title = ''
   form.recording = prefs.defaultRecording !== false
   form.captions = prefs.defaultCaptions !== false
+  agendaDraft.value = []
   startOpen.value = true
 }
 
 async function startMeeting() {
   starting.value = true
   try {
+    const agenda = agendaDraft.value
+      .map((item) => ({
+        title: String(item.title || '').trim().slice(0, 30),
+        durationMin: Math.min(120, Math.max(1, Math.round(Number(item.durationMin) || 10)))
+      }))
+      .filter((item) => item.title)
     const data = await API.createMeeting({
       title: form.title.trim(),
       recording: form.recording,
-      captions: form.captions
+      captions: form.captions,
+      agenda
     })
     startOpen.value = false
     showToast({ message: `会议已创建，会议号 ${fmtMeetingNo(data.meetingNo)}`, tone: 'success' })
@@ -149,6 +235,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   if (timer) clearInterval(timer)
+  window.clearTimeout(searchTimer)
 })
 </script>
 
@@ -203,7 +290,7 @@ onBeforeUnmount(() => {
     <FpSegmented v-model="tab" :items="tabs" size="sm" />
     <div class="search-wrap">
       <span class="ico-slot"><Icon name="search" :size="15" /></span>
-      <FpInput v-model="query" class="search-input" placeholder="搜索标题或会议号" size="sm" />
+      <FpInput v-model="query" class="search-input" placeholder="搜索标题、会议号或字幕内容" size="sm" />
     </div>
     <div class="spacer" />
   </div>
@@ -221,6 +308,45 @@ onBeforeUnmount(() => {
   </div>
 
   <div v-else class="meeting-list">
+    <FpCard
+      v-if="query.trim()"
+      class="glass-card search-results reveal"
+      :bordered="false"
+      shadow="never"
+    >
+      <div class="search-head">
+        <h2>字幕搜索</h2>
+        <span class="section-sub">
+          {{ searching ? '搜索中…' : searchError ? '搜索失败' : `命中 ${searchTotal} 段` }}
+        </span>
+      </div>
+      <p v-if="searchError" class="search-error">{{ searchError }}</p>
+      <div v-else-if="!searching && !searchResults.length" class="search-empty">
+        没有匹配「{{ query.trim() }}」的字幕
+      </div>
+      <div v-else class="search-list">
+        <button
+          v-for="hit in searchResults"
+          :key="hit.segmentId"
+          type="button"
+          class="search-hit"
+          @click="openSearchHit(hit)"
+        >
+          <span class="hit-time mono">{{ fmtDuration(Math.round(hit.startMs / 1000)) }}</span>
+          <span class="hit-main">
+            <strong>{{ hit.meetingTitle }} · {{ hit.speakerName }}</strong>
+            <span class="hit-text">
+              <template v-for="(part, pi) in highlightParts(hit.text, query.trim())" :key="pi">
+                <mark v-if="part.hit">{{ part.text }}</mark>
+                <template v-else>{{ part.text }}</template>
+              </template>
+            </span>
+          </span>
+          <Icon name="chevron-right" :size="14" />
+        </button>
+      </div>
+    </FpCard>
+
     <FpCard
       v-for="(meeting, index) in filtered"
       :key="meeting.id"
@@ -320,7 +446,7 @@ onBeforeUnmount(() => {
       </div>
     </FpCard>
 
-    <FpCard v-if="!filtered.length" class="glass-card" :bordered="false" shadow="never">
+    <FpCard v-if="!filtered.length && !query.trim()" class="glass-card" :bordered="false" shadow="never">
       <FpEmpty description="还没有会议，发起一场或输入会议号加入" :image-size="72" />
       <div style="text-align: center; padding-bottom: 8px">
         <FpButton variant="primary" size="sm" @click="openStart">发起会议</FpButton>
@@ -346,6 +472,34 @@ onBeforeUnmount(() => {
       </div>
       <FpSwitch v-model="form.captions" size="sm" />
     </div>
+
+    <div class="divider" />
+    <div class="agenda-editor-head">
+      <span class="label">会议议程（可选）</span>
+      <button
+        type="button"
+        class="agenda-add"
+        :disabled="agendaDraft.length >= 10"
+        @click="addAgendaItem"
+      >
+        <Icon name="plus" :size="13" />添加议题
+      </button>
+    </div>
+    <div v-if="agendaDraft.length" class="agenda-editor">
+      <div v-for="(item, index) in agendaDraft" :key="index" class="agenda-row">
+        <span class="agenda-no mono">{{ index + 1 }}</span>
+        <FpInput v-model="item.title" placeholder="议题名称（30 字内）" size="sm" />
+        <span class="agenda-min">
+          <FpInput v-model.number="item.durationMin" type="number" size="sm" aria-label="预计时长（分钟）" />
+          <span class="tiny">分钟</span>
+        </span>
+        <button type="button" class="agenda-remove" aria-label="移除议题" @click="removeAgendaItem(index)">
+          <Icon name="x" :size="14" />
+        </button>
+      </div>
+    </div>
+    <p v-else class="tiny agenda-hint">添加后可在会中看到当前议题倒计时，主持人可切换议题</p>
+
     <template #footer>
       <FpButton variant="ghost" @click="startOpen = false">取消</FpButton>
       <FpButton variant="primary" :loading="starting" @click="startMeeting">
@@ -354,3 +508,95 @@ onBeforeUnmount(() => {
     </template>
   </FpModal>
 </template>
+
+<style scoped>
+.search-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.search-head h2 { font-size: 14px; font-weight: 600; }
+.search-empty, .search-error { padding: 10px 0 4px; font-size: 12.5px; color: var(--color-text-tertiary); }
+.search-error { color: var(--color-danger, #ff375f); }
+.search-list { display: flex; flex-direction: column; }
+.search-hit {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  padding: 11px 0;
+  border: 0;
+  border-bottom: 1px solid var(--color-border);
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+.search-hit:last-child { border-bottom: 0; }
+.search-hit:hover .hit-text { color: var(--color-text-primary); }
+.search-hit .hit-time {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  background: rgba(10, 132, 255, 0.12);
+  color: var(--color-accent, #0a84ff);
+  font-size: 11px;
+  margin-top: 1px;
+}
+.hit-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
+.hit-main strong { font-size: 12.5px; font-weight: 600; }
+.hit-text {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--color-text-secondary);
+  word-break: break-word;
+}
+.hit-text mark {
+  background: rgba(255, 204, 0, 0.32);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+.agenda-editor-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.agenda-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--color-accent, #0a84ff);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.agenda-add:disabled { opacity: 0.4; cursor: not-allowed; }
+.agenda-editor { display: flex; flex-direction: column; gap: 8px; max-height: 200px; overflow-y: auto; }
+.agenda-row { display: flex; align-items: center; gap: 8px; }
+.agenda-no {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgba(10, 132, 255, 0.12);
+  color: var(--color-accent, #0a84ff);
+  font-size: 11px;
+}
+.agenda-row > .input, .agenda-row > .fp-input { flex: 1; min-width: 0; }
+.agenda-min { display: inline-flex; align-items: center; gap: 4px; width: 96px; flex-shrink: 0; }
+.agenda-min .input, .agenda-min .fp-input { width: 58px; }
+.agenda-remove {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+}
+.agenda-remove:hover { color: var(--color-danger, #ff375f); }
+.agenda-hint { margin-top: 2px; }
+</style>

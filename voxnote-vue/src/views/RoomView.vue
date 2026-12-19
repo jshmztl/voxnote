@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import TRTC from 'trtc-sdk-v5'
@@ -65,6 +65,12 @@ const joinStage = ref('正在接入会议…')
 const obsStatus = ref('idle')
 const obsRecording = ref(false)
 const recordingPaused = ref(false)
+/* 议程与计时：倒计时以服务端下发的 startedAtMs 为准，本地每秒刷新 */
+const agenda = ref({ items: [], index: -1, startedAtMs: 0 })
+const agendaNow = ref(Date.now())
+const muteAllOpen = ref(false)
+const mutingAll = ref(false)
+let lastRecState = ''
 
 const captionSize = loadSettings().captionSize || 16
 /* 字幕位置与提示音来自设置页 */
@@ -79,18 +85,31 @@ function playTone(kind) {
     if (!Ctx) return
     if (!toneCtx) toneCtx = new Ctx()
     const now = toneCtx.currentTime
-    const freq = kind === 'leave' ? 420 : kind === 'mute' ? 300 : 660
-    const osc = toneCtx.createOscillator()
-    const gain = toneCtx.createGain()
-    osc.type = 'sine'
-    osc.frequency.value = freq
-    gain.gain.setValueAtTime(0.0001, now)
-    gain.gain.exponentialRampToValueAtTime(0.08, now + 0.02)
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18)
-    osc.connect(gain)
-    gain.connect(toneCtx.destination)
-    osc.start(now)
-    osc.stop(now + 0.2)
+    /* 录音四类提示音：开始 / 继续为两声上行，暂停为下行，停止为收尾低音；入会 / 离会 / 静音保持单音 */
+    const notes =
+      {
+        leave: [[420, 0, 0.18]],
+        mute: [[300, 0, 0.18]],
+        join: [[660, 0, 0.18]],
+        'rec-recording': [[660, 0, 0.12], [880, 0.14, 0.16]],
+        'rec-resumed': [[660, 0, 0.12], [880, 0.14, 0.16]],
+        'rec-paused': [[520, 0, 0.14], [380, 0.16, 0.18]],
+        'rec-stopped': [[440, 0, 0.14], [280, 0.16, 0.22]]
+      }[kind] || [[660, 0, 0.18]]
+    notes.forEach(([freq, offset, duration]) => {
+      const osc = toneCtx.createOscillator()
+      const gain = toneCtx.createGain()
+      osc.type = 'sine'
+      osc.frequency.value = freq
+      const start = now + offset
+      gain.gain.setValueAtTime(0.0001, start)
+      gain.gain.exponentialRampToValueAtTime(0.08, start + 0.02)
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + duration)
+      osc.connect(gain)
+      gain.connect(toneCtx.destination)
+      osc.start(start)
+      osc.stop(start + duration + 0.02)
+    })
   } catch (e) {
     /* 音频上下文不可用时静默 */
   }
@@ -162,10 +181,146 @@ const isHost = computed(() => Boolean(meeting.value && meeting.value.role === 'h
 const meetingNoText = computed(() => fmtMeetingNo(meeting.value && meeting.value.meetingNo) || '—')
 const locked = computed(() => Boolean(meeting.value && meeting.value.locked))
 
+/* 当前议题与倒计时：超时显示 +mm:ss 并转为警示色 */
+const currentAgenda = computed(() => {
+  const state = agenda.value
+  if (!state || !state.items || state.index < 0 || state.index >= state.items.length) return null
+  const item = state.items[state.index]
+  const totalMs = Math.max(1, Number(item.durationMin) || 0) * 60000
+  const elapsedMs = Math.max(0, agendaNow.value - (Number(state.startedAtMs) || 0))
+  const remainingMs = totalMs - elapsedMs
+  const over = remainingMs < 0
+  const abs = Math.abs(remainingMs)
+  const mm = Math.floor(abs / 60000)
+  const ss = Math.floor((abs % 60000) / 1000)
+  return {
+    item,
+    index: state.index,
+    total: state.items.length,
+    over,
+    text: `${over ? '+' : ''}${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`
+  }
+})
+
 /* 录音只有主持人这一侧真实存在：成员看到的只是「主持人已开启录音」这个状态 */
 const recordingOn = computed(() =>
   isHost.value ? recording.value : Boolean(meeting.value && meeting.value.recording)
 )
+
+/* ---------- 桌面端会中能力：全局快捷键、置顶悬浮窗、托盘常驻（网页版自动跳过） ---------- */
+const desktopShell =
+  typeof window !== 'undefined' && Boolean(window.voxnote && window.voxnote.shortcuts && window.voxnote.float && window.voxnote.tray)
+const floatOpen = ref(false)
+let shellStarted = false
+let shellCleanups = []
+
+const shellState = computed(() => {
+  const m = meeting.value
+  const current = currentAgenda.value
+  return {
+    title: m ? m.title : '会议进行中',
+    elapsed: elapsed.value,
+    muted: selfMuted.value,
+    recording: recordingOn.value,
+    recordingPaused: recordingPaused.value,
+    isHost: isHost.value,
+    agenda: current ? `${current.index + 1}/${current.total} · ${current.item.title} ${current.text}` : ''
+  }
+})
+
+async function startDesktopShell() {
+  if (!desktopShell || shellStarted) return
+  shellStarted = true
+  const v = window.voxnote
+  if (loadSettings().shortcuts !== false) {
+    try {
+      const result = await v.shortcuts.register()
+      const items = (result && result.items) || []
+      try {
+        localStorage.setItem('voxnote-shortcut-status', JSON.stringify(items))
+      } catch (e) {
+        /* 本地记录失败不影响注册结果 */
+      }
+      const failed = items.filter((item) => !item.ok)
+      if (failed.length) {
+        showToast({
+          message: `快捷键被占用：${failed.map((item) => item.accelerator).join('、')}`,
+          tone: 'warning'
+        })
+      }
+    } catch (e) {
+      /* 注册失败不影响会议 */
+    }
+  }
+  shellCleanups.push(
+    v.shortcuts.on((payload) => {
+      const id = payload && payload.id
+      if (id === 'mute') toggleMute()
+      else if (id === 'captions') setCaptions(!captions.value)
+      else if (id === 'recording' && isHost.value) togglePauseRecording()
+    })
+  )
+  shellCleanups.push(
+    v.float.onAction((payload) => {
+      const action = payload && payload.action
+      if (action === 'mute') toggleMute()
+      else if (action === 'closed') floatOpen.value = false
+    })
+  )
+  shellCleanups.push(
+    v.tray.onAction((payload) => {
+      const action = payload && payload.action
+      if (action === 'mute') toggleMute()
+      else if (action === 'leave-host') leaveOpen.value = true
+      else if (action === 'leave') leaveMeeting()
+    })
+  )
+  try {
+    await v.tray.enable(shellState.value)
+  } catch (e) {
+    /* 托盘创建失败时会议照常进行 */
+  }
+}
+
+function stopDesktopShell() {
+  if (!desktopShell || !shellStarted) return
+  shellStarted = false
+  shellCleanups.forEach((fn) => {
+    try {
+      fn()
+    } catch (e) {
+      /* 清理失败忽略 */
+    }
+  })
+  shellCleanups = []
+  window.voxnote.shortcuts.unregister().catch(() => {})
+  window.voxnote.float.close().catch(() => {})
+  window.voxnote.tray.disable().catch(() => {})
+  floatOpen.value = false
+}
+
+async function toggleFloat() {
+  if (!desktopShell) return
+  try {
+    if (floatOpen.value) {
+      await window.voxnote.float.close()
+      floatOpen.value = false
+    } else {
+      const result = await window.voxnote.float.open(shellState.value)
+      if (result && result.opened === false) throw new Error(result.error || '悬浮窗不可用')
+      floatOpen.value = true
+    }
+  } catch (e) {
+    floatOpen.value = false
+    showToast({ message: '悬浮窗不可用，已返回主窗口', tone: 'warning' })
+  }
+}
+
+watch(shellState, (state) => {
+  if (!desktopShell || !shellStarted) return
+  window.voxnote.tray.update(state).catch(() => {})
+  if (floatOpen.value) window.voxnote.float.update(state).catch(() => {})
+})
 
 /* 会前预览选好的麦克风直接带进会议 */
 const micId = computed(() => {
@@ -732,6 +887,7 @@ async function load() {
     }
     meeting.value = current
     activeMeeting.set(current.id)
+    lastRecState = current.recording ? 'recording' : 'stopped'
     elapsed.value = current.durationSec || 0
     inviteLink.value = inviteUrl(current.inviteCode || current.id)
 
@@ -745,6 +901,8 @@ async function load() {
 
     joinStage.value = '正在接入会议…'
     await enterRoom(current)
+    /* 桌面端：进房成功后注册快捷键并启用托盘，离会时在 teardown 统一释放 */
+    startDesktopShell()
     /* 进房成功就把界面放出来，麦克风在后台继续开，不再让用户对着“正在接入会议”干等 */
     loading.value = false
     const micTask = openMic().catch(() => null)
@@ -811,11 +969,35 @@ function startEvents() {
       subCursor += 1
     },
     onRecording(payload) {
+      if (!payload) return
+      /* 录音开始 / 暂停 / 继续 / 停止：全员按状态变化播放提示音（不入分轨） */
+      const state = payload.state || (payload.recording ? 'recording' : 'stopped')
+      if (state && state !== lastRecState) {
+        lastRecState = state
+        playTone(`rec-${state}`)
+      }
       if (isHost.value || !meeting.value) return
       meeting.value = { ...meeting.value, recording: Boolean(payload.recording) }
     },
+    onAgenda(payload) {
+      applyAgenda(payload)
+    },
     onMember(payload) {
       if (!payload) return
+      /* 全员静音：除主持人外全部静音；被静音端提示后可自行解除 */
+      if (payload.action === 'mute-all') {
+        if (!isHost.value) {
+          if (trtc) trtc.updateLocalAudio({ mute: true }).catch(() => {})
+          selfMuted.value = true
+          showToast({ message: '主持人已将你静音，可自行解除', tone: 'warning' })
+        }
+        participants.value = participants.value.map((item) => {
+          if (item.id === localUserId) return isHost.value ? item : { ...item, muted: true }
+          if (item.role === '主持人') return item
+          return { ...item, muted: true }
+        })
+        return
+      }
       const mine = payload.userId === localUserId
       if (mine) {
         if (payload.action === 'mute') {
@@ -842,7 +1024,12 @@ function startEvents() {
       }
     },
     onMeeting(payload) {
-      if (!payload || payload.status !== 'ended_unexpected') return
+      if (!payload) return
+      /* 锁定状态由服务端广播，主持人 / 参会者保持同步 */
+      if (typeof payload.locked === 'boolean' && meeting.value) {
+        meeting.value = { ...meeting.value, locked: payload.locked }
+      }
+      if (payload.status !== 'ended_unexpected') return
       const id = meeting.value && meeting.value.id
       finishRecording().catch(() => {})
       teardown()
@@ -1759,6 +1946,58 @@ async function toggleLock() {
   }
 }
 
+/* 议程：状态来自服务端（初始帧 + SSE 广播），倒计时本地每秒刷新 */
+function applyAgenda(state) {
+  if (!state || !Array.isArray(state.items)) return
+  const rawIndex = Number(state.index)
+  agenda.value = {
+    items: state.items,
+    index: Number.isFinite(rawIndex) && rawIndex >= 0 && rawIndex < state.items.length ? rawIndex : -1,
+    startedAtMs: Number(state.startedAtMs) || 0
+  }
+  agendaNow.value = Date.now()
+}
+
+async function setAgenda(index) {
+  if (!meeting.value || !isHost.value) return
+  try {
+    const state = await API.setAgendaIndex(meeting.value.id, index)
+    applyAgenda(state)
+  } catch (e) {
+    showToast({ message: `切换议程失败：${e.message}`, tone: 'error' })
+  }
+}
+
+function startAgenda() {
+  setAgenda(0)
+}
+
+function switchAgenda(direction) {
+  const state = agenda.value
+  if (!state.items.length) return
+  const next = state.index + direction
+  if (next < 0 || next >= state.items.length) {
+    showToast({ message: direction > 0 ? '已经是最后一项议程' : '已经是第一项议程', tone: 'info' })
+    return
+  }
+  setAgenda(next)
+}
+
+/* 全员静音：二次确认后由服务端广播，除主持人外全部静音 */
+async function confirmMuteAll() {
+  if (!meeting.value || !isHost.value) return
+  mutingAll.value = true
+  try {
+    await API.muteAll(meeting.value.id)
+    muteAllOpen.value = false
+    showToast({ message: '已静音除你之外的所有参会者', tone: 'success' })
+  } catch (e) {
+    showToast({ message: `操作失败：${e.message}`, tone: 'error' })
+  } finally {
+    mutingAll.value = false
+  }
+}
+
 /* 会中事件上报：录音缺口归因靠这些记录，失败不影响会议本身 */
 function reportEvent(type, body) {
   const current = meeting.value
@@ -1800,6 +2039,7 @@ function handleOnline() {
 }
 
 function teardown() {
+  stopDesktopShell()
   stopCaptionFeed()
   stopEvents()
   stopPollingFallback()
@@ -1890,6 +2130,7 @@ onMounted(() => {
     setInterval(() => {
       if (!meeting.value) return
       elapsed.value += 1
+      agendaNow.value = Date.now()
       /* 15 秒没有新字幕就认为没有延迟可报，避免提示常挂 */
       if (lastCaptionAt && Date.now() - lastCaptionAt > 15000) captionLag.value = 0
     }, 1000)
@@ -1970,6 +2211,36 @@ onBeforeUnmount(() => {
   </div>
 
   <template v-else-if="meeting">
+    <div v-if="agenda.items.length" class="agenda-bar glass-card reveal">
+      <div class="agenda-left">
+        <span class="badge neutral mono">议程</span>
+        <template v-if="currentAgenda">
+          <strong class="agenda-title">
+            {{ currentAgenda.index + 1 }}/{{ currentAgenda.total }} · {{ currentAgenda.item.title }}
+          </strong>
+          <span class="agenda-time mono" :class="{ over: currentAgenda.over }">{{ currentAgenda.text }}</span>
+          <span v-if="currentAgenda.over" class="agenda-over-tip">已超时</span>
+        </template>
+        <span v-else class="agenda-idle">共 {{ agenda.items.length }} 项 · 尚未开始</span>
+      </div>
+      <div v-if="isHost" class="agenda-actions">
+        <FpButton v-if="!currentAgenda" size="sm" variant="glass" @click="startAgenda">开始议程</FpButton>
+        <template v-else>
+          <FpButton size="sm" variant="ghost" :disabled="currentAgenda.index === 0" @click="switchAgenda(-1)">
+            上一项
+          </FpButton>
+          <FpButton
+            size="sm"
+            variant="glass"
+            :disabled="currentAgenda.index >= currentAgenda.total - 1"
+            @click="switchAgenda(1)"
+          >
+            下一项
+          </FpButton>
+        </template>
+      </div>
+    </div>
+
     <div class="room-grid">
       <section class="tiles">
         <article
@@ -2103,9 +2374,17 @@ onBeforeUnmount(() => {
         <span class="ctrl-ico"><Icon name="radio" :size="20" /></span>
         <span>{{ recordingOn ? '主持人录音中' : '未录音' }}</span>
       </button>
+      <button v-if="isHost" type="button" class="ctrl" @click="muteAllOpen = true">
+        <span class="ctrl-ico"><Icon name="mic-off" :size="20" /></span>
+        <span>全员静音</span>
+      </button>
       <button type="button" class="ctrl" :class="{ active: captions }" @click="setCaptions(!captions)">
         <span class="ctrl-ico"><Icon name="captions" :size="20" /></span>
         <span>字幕</span>
+      </button>
+      <button v-if="desktopShell" type="button" class="ctrl" :class="{ active: floatOpen }" @click="toggleFloat">
+        <span class="ctrl-ico"><Icon name="picture-in-picture" :size="20" /></span>
+        <span>悬浮窗</span>
       </button>
       <button type="button" class="ctrl" @click="inviteOpen = true">
         <span class="ctrl-ico"><Icon name="link" :size="20" /></span>
@@ -2213,6 +2492,19 @@ onBeforeUnmount(() => {
     </template>
   </FpModal>
 
+  <FpModal v-model:visible="muteAllOpen" title="全员静音">
+    <template #header>
+      <h3 class="modal-title">静音所有参会者？</h3>
+    </template>
+    <p class="modal-note">
+      将静音除你之外的所有参会者。被静音的参会者会收到提示，之后仍可自行解除静音。
+    </p>
+    <template #footer>
+      <FpButton variant="ghost" @click="muteAllOpen = false">取消</FpButton>
+      <FpButton variant="primary" :loading="mutingAll" @click="confirmMuteAll">全员静音</FpButton>
+    </template>
+  </FpModal>
+
   <FpModal v-model:visible="leaveOpen" :title="isHost ? '结束会议' : '离开会议'">
     <template #header>
       <h3 class="modal-title">{{ isHost ? '结束这场会议？' : '离开会议？' }}</h3>
@@ -2234,6 +2526,50 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.agenda-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 16px;
+  margin-bottom: 14px;
+  border-radius: var(--r-lg);
+}
+.agenda-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.agenda-title {
+  font-size: 13.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.agenda-time {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-accent);
+  flex-shrink: 0;
+}
+.agenda-time.over {
+  color: var(--color-danger);
+}
+.agenda-over-tip {
+  font-size: 11.5px;
+  color: var(--color-danger);
+  flex-shrink: 0;
+}
+.agenda-idle {
+  font-size: 12.5px;
+  color: var(--color-text-tertiary);
+}
+.agenda-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
 .member-actions {
   display: flex;
   gap: 10px;

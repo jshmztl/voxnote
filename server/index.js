@@ -7,9 +7,10 @@ import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, rm, stat, unlink } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { buildMeetingDetail, trtcIdForUser } from './detail.js'
-import { buildSrt, buildAss, groupBySpeaker } from './exporters.js'
+import { buildSrt, buildAss, buildTxt, buildMarkdown, groupBySpeaker } from './exporters.js'
 import { eventFrame, publish, subscribe } from './events.js'
 import {
+  addAgendaActual,
   addMeetingMember,
   advanceAssetChunk,
   appendAssetChunk,
@@ -19,6 +20,7 @@ import {
   createAsrJob,
   deleteMeeting,
   deleteSegmentsByAsset,
+  effectiveSegmentText,
   findAsset,
   findAssetByPart,
   findExport,
@@ -32,6 +34,8 @@ import {
   getLatestAsrJob,
   getMeeting,
   getMemberConsent,
+  getMinutes,
+  getTranslations,
   getUserRetention,
   insertAsset,
   insertExport,
@@ -39,8 +43,10 @@ import {
   insertSegments,
   insertSubtitle,
   insertTrackEvent,
+  listAgenda,
   listAssetPaths,
   listAssets,
+  listChapters,
   listExports,
   listLiveMeetings,
   listMeetingNos,
@@ -52,12 +58,18 @@ import {
   listSubtitles,
   listTrackEvents,
   purgeMeetingData,
+  replaceAgenda,
+  replaceChapters,
+  saveMinutes,
+  saveTranslation,
+  searchSegmentsForUser,
   setCurrentMeeting,
   setMemberConsent,
   setUserRetention,
   updateMeeting,
   updateSegment
 } from './db.js'
+import { aiConfig, buildAiSource, generateChapters, generateMinutes, segmentText, translateSegments } from './ai.js'
 import { login, register, userFromToken } from './auth.js'
 import { blocked, consume, hit, reset, retryText } from './limiter.js'
 import { genUserSig, readTrtcConfig } from './sig.js'
@@ -198,7 +210,7 @@ function drainBody(req) {
 
 /* 录音文件回放：支持 Range，拖动进度条时浏览器只取需要的那一段
  * MediaRecorder 产出的 webm 没有索引，整段拉下来再定位会很慢，分段读取更稳 */
-async function streamAsset(req, res, asset) {
+async function streamAsset(req, res, asset, downloadName = '') {
   try {
     const info = await stat(asset.filePath)
     const headers = {
@@ -206,7 +218,9 @@ async function streamAsset(req, res, asset) {
       ...SECURITY_HEADERS,
       'Content-Type': asset.mime || 'application/octet-stream',
       'Accept-Ranges': 'bytes',
-      'Content-Disposition': `inline; filename="${asset.id}.webm"`
+      'Content-Disposition': downloadName
+        ? `attachment; filename*=UTF-8''${encodeURIComponent(downloadName)}`
+        : `inline; filename="${asset.id}.webm"`
     }
     const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || '').trim())
     if (range && (range[1] || range[2])) {
@@ -498,6 +512,115 @@ function createMeeting(body, user) {
   return { meetingId: meeting.id, roomId: meeting.roomId, inviteCode, meetingNo, meeting }
 }
 
+/* 议程入参校验：最多 10 条，标题 ≤30 字，时长 1–120 分钟（缺省 10 分钟） */
+function normalizeAgenda(raw) {
+  if (raw === undefined || raw === null) return { items: [] }
+  if (!Array.isArray(raw)) return { error: '议程格式不正确' }
+  if (raw.length > 10) return { error: '议程最多 10 条' }
+  const items = []
+  for (const entry of raw) {
+    const title = String((entry && entry.title) || '').trim()
+    if (!title) return { error: '议程标题不能为空' }
+    if (title.length > 30) return { error: '议程标题不能超过 30 字' }
+    const rawMin = Number(entry.durationMin)
+    const durationMin = Number.isFinite(rawMin) && rawMin > 0 ? Math.min(120, Math.max(1, Math.round(rawMin))) : 10
+    items.push({ title, durationMin })
+  }
+  return { items }
+}
+
+/* 议程当前状态：新入会 / 重连 / 刷新页面都靠它对齐倒计时 */
+function agendaState(meeting) {
+  const items = listAgenda(meeting.id)
+  const rawIndex = Number(meeting.agendaIndex)
+  const index = Number.isFinite(rawIndex) && rawIndex >= 0 && rawIndex < items.length ? rawIndex : -1
+  return {
+    items,
+    index,
+    startedAtMs: index >= 0 ? Number(meeting.agendaStartedAtMs) || 0 : 0
+  }
+}
+
+/* 纪要 / 章节生成任务：全局串行，结果通过 SSE 推送 */
+let minutesRunning = false
+async function runMinutesJob(meetingId) {
+  if (minutesRunning) return
+  minutesRunning = true
+  try {
+    const meeting = getMeeting(meetingId)
+    if (!meeting) return
+    const segments = listSegments(meetingId)
+    const participants = meetingParticipants(meeting, listParticipants())
+    const agenda = listAgenda(meetingId)
+    saveMinutes(meetingId, { status: 'running', error: '' })
+    publish(meetingId, 'minutes', { status: 'running' })
+    try {
+      const result = await generateMinutes({ segments, participants, agenda })
+      saveMinutes(meetingId, { status: 'ready', ...result, error: '' })
+      publish(meetingId, 'minutes', { status: 'ready' })
+    } catch (err) {
+      const message = String((err && err.message) || err).slice(0, 200)
+      saveMinutes(meetingId, { status: 'failed', error: message })
+      publish(meetingId, 'minutes', { status: 'failed', error: message })
+    }
+    /* 章节切分不依赖纪要成功：模型不可用时走规则兜底 */
+    try {
+      const chapterResult = await generateChapters({ segments, participants })
+      replaceChapters(meetingId, chapterResult.chapters)
+      publish(meetingId, 'chapters', { count: chapterResult.chapters.length })
+    } catch (err) {
+      /* 章节失败不影响纪要 */
+    }
+  } finally {
+    minutesRunning = false
+  }
+}
+
+/* 会议结束后自动排队生成纪要：不阻塞请求，失败可手动重试 */
+function scheduleMinutes(meetingId) {
+  if (!meetingId) return
+  const meeting = getMeeting(meetingId)
+  if (!meeting) return
+  if (meeting.status !== 'ready' && meeting.status !== 'partial_ready') return
+  const existing = getMinutes(meetingId)
+  if (existing && (existing.status === 'running' || existing.status === 'ready')) return
+  if (!listSegments(meetingId).some((seg) => segmentText(seg))) return
+  setTimeout(() => {
+    runMinutesJob(meetingId).catch(() => {})
+  }, 50)
+}
+
+/* 导出双语时的译文映射：只翻译当前有效文本，已有缓存且源文未变的直接复用 */
+async function resolveTranslations(segments, lang) {
+  const list = segments.filter((seg) => segmentText(seg))
+  const cached = getTranslations(list.map((seg) => seg.id), lang)
+  const translations = {}
+  const missing = []
+  list.forEach((seg) => {
+    const source = segmentText(seg)
+    const hash = createHash('sha1').update(source).digest('hex')
+    const hit = cached.get(seg.id)
+    if (hit && hit.sourceHash === hash) {
+      translations[seg.id] = hit.text
+    } else {
+      missing.push({ seg, hash })
+    }
+  })
+  let failed = 0
+  if (missing.length) {
+    const result = await translateSegments(missing.map((item) => item.seg), lang)
+    failed = result.failed
+    missing.forEach(({ seg, hash }) => {
+      const text = result.translations.get(seg.id)
+      if (text) {
+        translations[seg.id] = text
+        saveTranslation(seg.id, lang, text, hash)
+      }
+    })
+  }
+  return { translations, failed, total: list.length }
+}
+
 async function handleMeetings(req, res, rest, url, user) {
   const method = req.method
 
@@ -509,7 +632,11 @@ async function handleMeetings(req, res, rest, url, user) {
     if (method === 'POST') {
       const body = await readBody(req)
       if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
-      return sendOk(res, createMeeting(body, user))
+      const agenda = normalizeAgenda(body.agenda)
+      if (agenda.error) return sendError(res, 400, 40001, agenda.error)
+      const created = createMeeting(body, user)
+      if (agenda.items.length) replaceAgenda(created.meetingId, agenda.items)
+      return sendOk(res, created)
     }
     return methodNotAllowed(res)
   }
@@ -548,7 +675,8 @@ async function handleMeetings(req, res, rest, url, user) {
     return sendOk(res, {
       meeting: forUser(meeting, user),
       participants: meetingParticipants(meeting, listParticipants()),
-      subtitles: listSubtitles(meeting.id, 0).items
+      subtitles: listSubtitles(meeting.id, 0).items,
+      agenda: agendaState(meeting)
     })
   }
 
@@ -595,7 +723,10 @@ async function handleMeetings(req, res, rest, url, user) {
         stats: detail.stats,
         participants: detail.participants,
         assets: detail.assets,
-        events: detail.events
+        events: detail.events,
+        agenda: agendaState(meeting),
+        chapters: listChapters(meeting.id),
+        minutes: getMinutes(meeting.id)
       })
     }
 
@@ -619,13 +750,20 @@ async function handleMeetings(req, res, rest, url, user) {
       const body = (await readBody(req)) || {}
       const raw = Number(body.durationSec)
       const durationSec = Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0
+      /* 结束会议：把当前议程的剩余用时累加进实际用时，方便会后复盘 */
+      if (Number(meeting.agendaIndex) >= 0 && Number(meeting.agendaStartedAtMs) > 0) {
+        addAgendaActual(meeting.id, Number(meeting.agendaIndex), Date.now() - Number(meeting.agendaStartedAtMs))
+      }
       const updated = updateMeeting(meeting.id, {
         status: 'ready',
         durationSec,
         participants: Math.max(1, meeting.members.length),
-        locked: false
+        locked: false,
+        agendaIndex: -1,
+        agendaStartedAtMs: 0
       })
       setCurrentMeeting('', durationSec)
+      publish(meeting.id, 'meeting', { status: 'ready', at: Date.now() })
       return sendOk(res, { meeting: forUser(updated, user) })
     }
 
@@ -680,8 +818,92 @@ async function handleMeetings(req, res, rest, url, user) {
       if (method !== 'POST') return methodNotAllowed(res)
       if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以锁定会议')
       const body = (await readBody(req)) || {}
-      const updated = updateMeeting(meeting.id, { locked: Boolean(body.locked) })
+      const locked = Boolean(body.locked)
+      const updated = updateMeeting(meeting.id, { locked })
+      publish(meeting.id, 'meeting', { locked, at: Date.now() })
+      insertTrackEvent(meeting.id, {
+        pid: trtcIdForUser(user.id),
+        t: Math.max(0, Math.round((Date.now() - (meeting.startedMs || Date.now())) / 1000)),
+        type: 'host',
+        body: { detail: locked ? '主持人锁定了会议' : '主持人解除了会议锁定' }
+      })
       return sendOk(res, { meeting: forUser(updated, user) })
+    }
+
+    /* /v1/meetings/:id/mute-all  主持人一键静音除自己外的所有参会者 */
+    if (sub === 'mute-all') {
+      if (method !== 'POST') return methodNotAllowed(res)
+      if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以全员静音')
+      publish(meeting.id, 'member', { action: 'mute-all', userId: user.id, at: Date.now() })
+      insertTrackEvent(meeting.id, {
+        pid: trtcIdForUser(user.id),
+        t: Math.max(0, Math.round((Date.now() - (meeting.startedMs || Date.now())) / 1000)),
+        type: 'mute',
+        body: { detail: '主持人静音了除自己外的所有参会者' }
+      })
+      return sendOk(res, { muted: true })
+    }
+
+    /* /v1/meetings/:id/agenda  议程查询与切换当前议题 */
+    if (sub === 'agenda') {
+      if (method === 'GET') return sendOk(res, agendaState(meeting))
+      if (method !== 'POST') return methodNotAllowed(res)
+      if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以切换议程')
+      const body = (await readBody(req)) || {}
+      const items = listAgenda(meeting.id)
+      if (!items.length) return sendError(res, 400, 40001, '这场会议没有设置议程')
+      const index = Math.round(Number(body.index))
+      if (!Number.isFinite(index) || index < -1 || index >= items.length) {
+        return sendError(res, 400, 40001, '议程序号不合法')
+      }
+      const now = Date.now()
+      const prevIndex = Number(meeting.agendaIndex)
+      const prevStarted = Number(meeting.agendaStartedAtMs) || 0
+      if (prevIndex >= 0 && prevStarted > 0 && prevIndex !== index) {
+        addAgendaActual(meeting.id, prevIndex, now - prevStarted)
+      }
+      const updated = updateMeeting(meeting.id, {
+        agendaIndex: index,
+        agendaStartedAtMs: index >= 0 ? now : 0
+      })
+      const state = agendaState(updated)
+      publish(meeting.id, 'agenda', state)
+      if (index >= 0) {
+        insertTrackEvent(meeting.id, {
+          pid: trtcIdForUser(user.id),
+          t: Math.max(0, Math.round((now - (meeting.startedMs || now)) / 1000)),
+          type: 'agenda',
+          body: { detail: `切换议程到「${items[index].title}」` }
+        })
+      }
+      return sendOk(res, state)
+    }
+
+    /* /v1/meetings/:id/minutes  本地 AI 会议纪要 */
+    if (sub === 'minutes') {
+      if (method === 'GET') {
+        const minutes = getMinutes(meeting.id)
+        const source = buildAiSource(listSegments(meeting.id), meetingParticipants(meeting, listParticipants()))
+        const stale = Boolean(minutes && minutes.status === 'ready' && minutes.sourceHash && minutes.sourceHash !== source.sourceHash)
+        return sendOk(res, { minutes, stale, hasText: source.items.length > 0, ai: aiConfig() })
+      }
+      if (method !== 'POST') return methodNotAllowed(res)
+      if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以生成会议纪要')
+      if (meeting.status === 'live') return sendError(res, 400, 40001, '会议进行中，结束后再生成纪要')
+      const source = buildAiSource(listSegments(meeting.id), meetingParticipants(meeting, listParticipants()))
+      if (!source.items.length) return sendError(res, 400, 40001, '这场会议还没有可用的字幕内容')
+      if (minutesRunning) return sendOk(res, { minutes: getMinutes(meeting.id), queued: false })
+      saveMinutes(meeting.id, { status: 'pending', error: '' })
+      setTimeout(() => {
+        runMinutesJob(meeting.id).catch(() => {})
+      }, 20)
+      return sendOk(res, { minutes: getMinutes(meeting.id), queued: true })
+    }
+
+    /* /v1/meetings/:id/chapters  会议章节 */
+    if (sub === 'chapters') {
+      if (method !== 'GET') return methodNotAllowed(res)
+      return sendOk(res, { chapters: listChapters(meeting.id) })
     }
 
     /* /v1/meetings/:id/timeline?source=post|realtime */
@@ -835,7 +1057,8 @@ async function handleMeetings(req, res, rest, url, user) {
       const body = (await readBody(req)) || {}
       const on = Boolean(body.recording)
       const updated = updateMeeting(meeting.id, { recording: on })
-      publish(meeting.id, 'recording', { recording: on, at: Date.now() })
+      /* state 用于全员提示音：recording / stopped */
+      publish(meeting.id, 'recording', { recording: on, state: on ? 'recording' : 'stopped', at: Date.now() })
       return sendOk(res, { meeting: forUser(updated, user) })
     }
 
@@ -848,12 +1071,21 @@ async function handleMeetings(req, res, rest, url, user) {
         const type = String(body.type || '').slice(0, 24)
         if (!type) return sendError(res, 400, 40001, '事件类型不能为空')
         const t = Number(body.t)
+        const eventBody = body.body && typeof body.body === 'object' ? body.body : null
         insertTrackEvent(meeting.id, {
           pid: String(body.pid || '').slice(0, 64),
           t: Number.isFinite(t) && t > 0 ? Math.round(t * 10) / 10 : 0,
           type,
-          body: body.body && typeof body.body === 'object' ? body.body : null
+          body: eventBody
         })
+        /* 录音暂停 / 继续由主持人上报，转成全员可听的提示音事件 */
+        if (type === 'recording' && eventBody && (eventBody.state === 'paused' || eventBody.state === 'resumed')) {
+          publish(meeting.id, 'recording', {
+            recording: true,
+            state: eventBody.state,
+            at: Date.now()
+          })
+        }
         return sendJson(res, 201, { code: 0, data: { ok: true } })
       }
       if (method !== 'GET') return methodNotAllowed(res)
@@ -872,7 +1104,23 @@ async function handleMeetings(req, res, rest, url, user) {
       const backlog = listSubtitles(meeting.id, start)
       backlog.items.forEach((item) => res.write(eventFrame('caption', item)))
       res.write(eventFrame('cursor', { cursor: backlog.cursor }))
-      res.write(eventFrame('recording', { recording: Boolean(meeting.recording), at: Date.now() }))
+      res.write(
+        eventFrame('recording', {
+          recording: Boolean(meeting.recording),
+          state: meeting.recording ? 'recording' : 'stopped',
+          at: Date.now()
+        })
+      )
+      /* 连接建立时先同步一次会议状态（锁定 / 议程），刷新或重连后状态不丢 */
+      res.write(
+        eventFrame('meeting', {
+          locked: Boolean(meeting.locked),
+          agendaIndex: meeting.agendaIndex,
+          agendaStartedAtMs: meeting.agendaStartedAtMs,
+          at: Date.now()
+        })
+      )
+      res.write(eventFrame('agenda', agendaState(meeting)))
 
       const unsubscribe = subscribe(meeting.id, res)
       req.on('close', unsubscribe)
@@ -912,7 +1160,7 @@ async function handleMeetings(req, res, rest, url, user) {
         const body = await readBody(req, MAX_PNG_BYTES + 64 * 1024)
         if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
         const type = String(body.type || 'srt').toLowerCase()
-        if (type !== 'srt' && type !== 'ass' && type !== 'png') {
+        if (!['srt', 'ass', 'png', 'txt', 'md'].includes(type)) {
           return sendError(res, 400, 40001, '不支持的导出格式')
         }
 
@@ -939,7 +1187,28 @@ async function handleMeetings(req, res, rest, url, user) {
           ? Math.min(EXPORT_TTL_MAX_DAYS, Math.max(1, Math.round(requestedDays)))
           : EXPORT_TTL_DAYS
         const expiresAt = Date.now() + retentionDays * 24 * 60 * 60 * 1000
-        const options = { range, content: body.content, showWho: body.showWho, segmentId }
+        /* 双语导出：translateTo = en | zh；译文走本地模型并缓存，全部失败时提示退回原文导出 */
+        const translateLang = body.translateTo === 'en' || body.translateTo === 'zh' ? body.translateTo : ''
+        let translations = null
+        let untranslated = 0
+        let translateTotal = 0
+        if (translateLang && type !== 'png') {
+          const resolved = await resolveTranslations(segments, translateLang)
+          translateTotal = resolved.total
+          untranslated = resolved.failed
+          if (resolved.total > 0 && resolved.failed >= resolved.total) {
+            return sendError(res, 503, 50301, '本地模型不可用，翻译失败，请退回原文导出')
+          }
+          translations = resolved.translations
+        }
+        const options = {
+          range,
+          content: body.content,
+          showWho: body.showWho,
+          segmentId,
+          translations,
+          lang: translateLang
+        }
         const usedFileNames = new Set()
 
         /* PNG：画面由客户端按预览样式渲染好再回传，服务端只校验、落库、转发下载 */
@@ -962,11 +1231,20 @@ async function handleMeetings(req, res, rest, url, user) {
           return sendOk(res, { exportId, fileName, size, content: '', image: `data:image/png;base64,${match[1]}`, expiresAt })
         }
 
+        const minutesRecord = type === 'md' ? getMinutes(meeting.id) : null
+        const mdExtra = {
+          title: meeting.title,
+          date: [meeting.month, meeting.day].filter(Boolean).join(' ') || meeting.startedAt || '',
+          chapters: range === 'all' ? listChapters(meeting.id) : [],
+          summary: minutesRecord && minutesRecord.status === 'ready' ? minutesRecord.summary : '',
+          participants
+        }
         const files = groups.map((group, index) => {
-          const content =
-            type === 'srt'
-              ? buildSrt(group.segments, participants, options)
-              : buildAss(group.segments, participants, { ...options, title: meeting.title })
+          let content = ''
+          if (type === 'srt') content = buildSrt(group.segments, participants, options)
+          else if (type === 'ass') content = buildAss(group.segments, participants, { ...options, title: meeting.title })
+          else if (type === 'txt') content = buildTxt(group.segments, participants, options)
+          else content = buildMarkdown(group.segments, participants, { ...options, ...mdExtra })
           const suffix = range === 'per' ? `_${safeFilePart(group.name)}` : ''
           const base = `${titleBase(meeting)}_${monthDay(meeting)}${suffix}`
           /* 同名说话人（或未识别说话人）会撞文件名，撞了就加序号 */
@@ -979,12 +1257,13 @@ async function handleMeetings(req, res, rest, url, user) {
           usedFileNames.add(fileName)
           const size = formatSize(Buffer.byteLength(content, 'utf8'))
           const exportId = `exp_${stamp(now)}_${index}_${randomCode(3)}`
+          const typeLabel = type === 'srt' ? 'SRT' : type === 'ass' ? 'ASS' : type === 'txt' ? 'TXT' : 'MD'
           insertExport(
             meeting.id,
             {
               id: exportId,
               name: fileName,
-              type: type === 'srt' ? 'SRT' : 'ASS',
+              type: typeLabel,
               size,
               at,
               status: 'done',
@@ -1003,14 +1282,33 @@ async function handleMeetings(req, res, rest, url, user) {
           size: formatSize(totalBytes),
           content: files.length === 1 ? files[0].content : '',
           files,
-          expiresAt
+          expiresAt,
+          untranslated,
+          translated: translateTotal,
+          lang: translateLang
         })
       }
       return methodNotAllowed(res)
     }
   }
 
-  /* /v1/meetings/:id/assets/:assetId/file —— 下载/播放单段录音 */
+  /* PATCH /v1/meetings/:id/minutes/todos —— 勾选 / 取消待办完成（会议成员可操作） */
+  if (rest.length === 3 && rest[1] === 'minutes' && rest[2] === 'todos') {
+    if (method !== 'PATCH') return methodNotAllowed(res)
+    if (!meeting) return sendError(res, 404, 40401, '会议不存在')
+    if (!isMember(meeting, user)) return forbidden(res)
+    const body = (await readBody(req)) || {}
+    const current = getMinutes(meeting.id)
+    if (!current) return sendError(res, 404, 40401, '还没有生成会议纪要')
+    const todoId = String(body.todoId || '')
+    if (!current.todos.some((todo) => todo.id === todoId)) {
+      return sendError(res, 404, 40401, '待办不存在')
+    }
+    const todos = current.todos.map((todo) => (todo.id === todoId ? { ...todo, done: Boolean(body.done) } : todo))
+    return sendOk(res, { minutes: saveMinutes(meeting.id, { todos }) })
+  }
+
+  /* /v1/meetings/:id/assets/:assetId/file —— 回放 / 下载单段录音 */
   if (rest.length === 4 && rest[1] === 'assets' && rest[3] === 'file') {
     if (method !== 'GET') return methodNotAllowed(res)
     if (!meeting) return sendError(res, 404, 40401, '会议不存在')
@@ -1018,6 +1316,41 @@ async function handleMeetings(req, res, rest, url, user) {
     const asset = findAsset(rest[2])
     if (!asset || asset.meetingId !== meeting.id) return sendError(res, 404, 40401, '录音不存在')
     return streamAsset(req, res, asset)
+  }
+
+  /* /v1/meetings/:id/assets/:assetId/download —— 下载原始分轨音频（写一条导出历史）
+   * 主持人可下载全部；参会者仅能下载本人音轨 */
+  if (rest.length === 4 && rest[1] === 'assets' && rest[3] === 'download') {
+    if (method !== 'GET') return methodNotAllowed(res)
+    if (!meeting) return sendError(res, 404, 40401, '会议不存在')
+    if (!isMember(meeting, user)) return forbidden(res)
+    if (meeting.status === 'expired') return sendError(res, 410, 41001, '录音已按保留策略清理')
+    const asset = findAsset(rest[2])
+    if (!asset || asset.meetingId !== meeting.id) return sendError(res, 404, 40401, '录音不存在')
+    if (!isHost(meeting, user) && asset.pid !== trtcIdForUser(user.id)) {
+      return forbidden(res, '只能下载自己的音轨')
+    }
+    const participants = meetingParticipants(meeting, listParticipants())
+    const person = participants.find((item) => item.id === asset.pid)
+    const ext = String(asset.filePath || '').split('.').pop() || 'webm'
+    const fileName = `${titleBase(meeting)}_${safeFilePart(person ? person.name : '音轨')}_part${asset.part}.${ext}`
+    const now = new Date()
+    const at = `${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`
+    const expiresAt = Date.now() + EXPORT_TTL_DAYS * 24 * 60 * 60 * 1000
+    insertExport(
+      meeting.id,
+      {
+        id: `exp_${stamp(now)}_a_${randomCode(3)}`,
+        name: fileName,
+        type: 'AUDIO',
+        size: formatSize(asset.sizeBytes || 0),
+        at,
+        status: 'done',
+        expiresAt
+      },
+      JSON.stringify({ assetId: asset.id, meetingId: meeting.id })
+    )
+    return streamAsset(req, res, asset, fileName)
   }
 
   /* /v1/meetings/:id/asr/rerun —— 建会后识别任务
@@ -1177,7 +1510,7 @@ const server = http.createServer(async (req, res) => {
   const pathname = url.pathname
   const rate = pathname.startsWith('/update/')
     ? { key: `rate:update:${ip}`, limit: RATE_UPDATE, windowMs: RATE_UPDATE_WINDOW_MS }
-    : /\/assets\/[^/]+\/file$/.test(pathname)
+    : /\/assets\/[^/]+\/(file|download)$/.test(pathname)
       ? { key: `rate:media:${ip}`, limit: RATE_MEDIA, windowMs: RATE_WINDOW_MS }
       : req.method === 'GET' || req.method === 'HEAD'
         ? { key: `rate:read:${ip}`, limit: RATE_READ, windowMs: RATE_WINDOW_MS }
@@ -1284,6 +1617,26 @@ const server = http.createServer(async (req, res) => {
       return sendOk(res, { retentionDays: setUserRetention(user.id, raw) })
     }
 
+    /* GET /v1/search?q=&limit=&offset= —— 跨会议搜索字幕（FTS5，只搜当前账号可见且未过期的会议） */
+    if (resource === 'search' && rest.length === 0) {
+      if (req.method !== 'GET') return methodNotAllowed(res)
+      const user = userFromToken(req.headers.authorization)
+      if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
+      const q = String(url.searchParams.get('q') || '').trim()
+      if (!q) return sendOk(res, { total: 0, items: [], q: '' })
+      const limit = Number(url.searchParams.get('limit')) || 20
+      const offset = Number(url.searchParams.get('offset')) || 0
+      const result = searchSegmentsForUser(user.id, q, { limit, offset })
+      /* 补上说话人姓名与会议角色，前端直接展示 */
+      const items = result.items.map((item) => {
+        const meeting = getMeeting(item.meetingId)
+        const participants = meeting ? meetingParticipants(meeting, listParticipants()) : listParticipants()
+        const person = participants.find((entry) => entry.id === item.pid)
+        return { ...item, speakerName: person ? person.name : '未知说话人' }
+      })
+      return sendOk(res, { total: result.total, items, q })
+    }
+
     /* 入会凭证：UserSig 只由服务端签发，SecretKey 不出服务端 */
     if (resource === 'rtc' && rest.length === 1 && rest[0] === 'credential') {
       if (req.method !== 'POST' && req.method !== 'GET') return methodNotAllowed(res)
@@ -1306,7 +1659,10 @@ const server = http.createServer(async (req, res) => {
       /* 会议是账号数据：所有会议接口都要求登录，按账号隔离 */
       let user = userFromToken(req.headers.authorization)
       /* EventSource 与 <audio src> 带不了请求头，只对事件流和录音回放放行 ?token= */
-      if (!user && (rest[1] === 'events' || (rest.length === 4 && rest[1] === 'assets' && rest[3] === 'file'))) {
+      if (
+        !user &&
+        (rest[1] === 'events' || (rest.length === 4 && rest[1] === 'assets' && (rest[3] === 'file' || rest[3] === 'download')))
+      ) {
         user = userFromToken(`Bearer ${url.searchParams.get('token') || ''}`)
       }
       if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
@@ -1376,6 +1732,10 @@ const server = http.createServer(async (req, res) => {
         const finished = finishAsrTrack(jobId, assetId, { error: failed ? String(body.error) : '' })
         const updated = applyJobToMeeting(finished)
         publish(meeting.id, 'asr', { ...jobSummary(finished), meetingStatus: updated.status })
+        /* 全部音轨识别完成：自动排队生成本地 AI 纪要与章节 */
+        if (finished.status === 'done' || finished.status === 'partial') {
+          scheduleMinutes(meeting.id)
+        }
         return sendOk(res, { job: jobSummary(finished), meeting: forUser(updated, user), inserted })
       }
 
@@ -1511,6 +1871,19 @@ const server = http.createServer(async (req, res) => {
         res.end(bytes)
         return undefined
       }
+      /* 原始分轨音频导出记录：内容存的是 { assetId }，下载时回到录音文件流 */
+      if (item.type === 'AUDIO') {
+        let assetId = ''
+        try {
+          assetId = JSON.parse(content || '{}').assetId || ''
+        } catch (e) {
+          assetId = ''
+        }
+        const asset = assetId ? findAsset(assetId) : null
+        if (!asset) return sendError(res, 404, 40401, '录音文件不存在')
+        return streamAsset(req, res, asset, item.name)
+      }
+
       if (typeof content !== 'string') {
         const meeting = getMeeting(item.meeting_id)
         const segments = listSegments(item.meeting_id)
@@ -1519,12 +1892,15 @@ const server = http.createServer(async (req, res) => {
           : listParticipants()
         if (item.type === 'SRT') content = buildSrt(segments, participants, {})
         else if (item.type === 'ASS') content = buildAss(segments, participants, {})
+        else if (item.type === 'TXT') content = buildTxt(segments, participants, {})
+        else if (item.type === 'MD') content = buildMarkdown(segments, participants, { title: meeting ? meeting.title : '会议' })
         else return sendError(res, 404, 40401, '导出文件不存在')
       }
 
+      const contentType = item.type === 'MD' ? 'text/markdown; charset=utf-8' : 'text/plain; charset=utf-8'
       res.writeHead(200, {
         ...CORS_HEADERS,
-        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Type': contentType,
         'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(item.name)}`,
         'Content-Length': Buffer.byteLength(content)
       })

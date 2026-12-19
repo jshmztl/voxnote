@@ -51,6 +51,8 @@ db.exec(`
     meeting_no TEXT,
     room_id TEXT,
     locked INTEGER NOT NULL DEFAULT 0,
+    agenda_index INTEGER NOT NULL DEFAULT -1,
+    agenda_started_at_ms INTEGER NOT NULL DEFAULT 0,
     expires_at INTEGER,
     progress INTEGER,
     done_tracks INTEGER,
@@ -184,6 +186,62 @@ db.exec(`
     created_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_revisions_segment ON segment_revisions(segment_id, seq);
+
+  /* 会议议程：创建时填写，会中按项切换并计时，结束时记录各项实际用时 */
+  CREATE TABLE IF NOT EXISTS meeting_agenda (
+    id TEXT PRIMARY KEY,
+    meeting_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    duration_min INTEGER NOT NULL DEFAULT 10,
+    actual_ms INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS idx_agenda_meeting ON meeting_agenda(meeting_id, seq);
+
+  /* 本地 AI 纪要：每场会议一条，source_hash 用于判断定稿修改后纪要是否过期 */
+  CREATE TABLE IF NOT EXISTS meeting_minutes (
+    meeting_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    summary TEXT,
+    decisions_json TEXT,
+    todos_json TEXT,
+    keywords_json TEXT,
+    model TEXT,
+    source_hash TEXT,
+    error TEXT,
+    created_at INTEGER,
+    updated_at INTEGER
+  );
+
+  /* 会议章节 / 话题切分 */
+  CREATE TABLE IF NOT EXISTS meeting_chapters (
+    id TEXT PRIMARY KEY,
+    meeting_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    start_ms INTEGER NOT NULL,
+    end_ms INTEGER NOT NULL,
+    summary TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_chapters_meeting ON meeting_chapters(meeting_id, seq);
+
+  /* 译文缓存：源文本哈希不一致时自动重译 */
+  CREATE TABLE IF NOT EXISTS segment_translations (
+    segment_id TEXT NOT NULL,
+    lang TEXT NOT NULL,
+    text TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (segment_id, lang)
+  );
+
+  /* 跨会议全文搜索：定稿优先的当前有效文本，trigram 分词支持中文子串匹配 */
+  CREATE VIRTUAL TABLE IF NOT EXISTS segment_fts USING fts5(
+    segment_id UNINDEXED,
+    meeting_id UNINDEXED,
+    content,
+    tokenize='trigram'
+  );
 `)
 
 /* 旧库升级：邀请有效期 24 小时，需要 expires_at 列 */
@@ -197,6 +255,12 @@ if (!meetingColumns.includes('started_ms')) {
 }
 if (!meetingColumns.includes('host_seen_ms')) {
   db.exec('ALTER TABLE meetings ADD COLUMN host_seen_ms INTEGER')
+}
+if (!meetingColumns.includes('agenda_index')) {
+  db.exec('ALTER TABLE meetings ADD COLUMN agenda_index INTEGER NOT NULL DEFAULT -1')
+}
+if (!meetingColumns.includes('agenda_started_at_ms')) {
+  db.exec('ALTER TABLE meetings ADD COLUMN agenda_started_at_ms INTEGER NOT NULL DEFAULT 0')
 }
 
 /* 旧库升级：录音告知时间落在成员关系上 */
@@ -319,6 +383,8 @@ function hydrateMeeting(row) {
     meetingNo: row.meeting_no || '',
     roomId: row.room_id || '',
     locked: Boolean(row.locked),
+    agendaIndex: Number.isFinite(Number(row.agenda_index)) ? Number(row.agenda_index) : -1,
+    agendaStartedAtMs: Number(row.agenda_started_at_ms) || 0,
     expiresAt: row.expires_at || 0,
     progress: row.progress === null ? undefined : row.progress,
     doneTracks: row.done_tracks === null ? undefined : row.done_tracks,
@@ -371,6 +437,11 @@ export function deleteMeeting(id) {
     db.prepare('DELETE FROM track_event WHERE meeting_id = ?').run(target)
     db.prepare('DELETE FROM asr_tracks WHERE job_id IN (SELECT id FROM asr_jobs WHERE meeting_id = ?)').run(target)
     db.prepare('DELETE FROM asr_jobs WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM meeting_agenda WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM meeting_minutes WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM meeting_chapters WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM segment_translations WHERE segment_id IN (SELECT id FROM segments WHERE meeting_id = ?)').run(target)
+    db.prepare('DELETE FROM segment_fts WHERE meeting_id = ?').run(target)
     db.prepare('DELETE FROM meeting_members WHERE meeting_id = ?').run(target)
     const result = db.prepare('DELETE FROM meetings WHERE id = ?').run(target)
     db.exec('COMMIT')
@@ -396,6 +467,11 @@ export function purgeMeetingData(meetingId) {
     db.prepare('DELETE FROM track_event WHERE meeting_id = ?').run(target)
     db.prepare('DELETE FROM asr_tracks WHERE job_id IN (SELECT id FROM asr_jobs WHERE meeting_id = ?)').run(target)
     db.prepare('DELETE FROM asr_jobs WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM meeting_agenda WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM meeting_minutes WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM meeting_chapters WHERE meeting_id = ?').run(target)
+    db.prepare('DELETE FROM segment_translations WHERE segment_id IN (SELECT id FROM segments WHERE meeting_id = ?)').run(target)
+    db.prepare('DELETE FROM segment_fts WHERE meeting_id = ?').run(target)
     db.prepare('UPDATE meetings SET segments_count = 0, progress = 0, done_tracks = 0, total_tracks = 0 WHERE id = ?').run(target)
     db.exec('COMMIT')
   } catch (err) {
@@ -493,6 +569,8 @@ const MEETING_COLUMNS = {
   meetingNo: 'meeting_no',
   roomId: 'room_id',
   locked: 'locked',
+  agendaIndex: 'agenda_index',
+  agendaStartedAtMs: 'agenda_started_at_ms',
   progress: 'progress',
   doneTracks: 'done_tracks',
   totalTracks: 'total_tracks',
@@ -912,6 +990,7 @@ export function insertSegments(meetingId, list) {
         seq,
         JSON.stringify(item.body)
       )
+      indexSegment(item.id, meetingId, item.body)
     })
     db.prepare(
       'UPDATE meetings SET segments_count = (SELECT COUNT(*) FROM segments WHERE meeting_id = ?) WHERE id = ?'
@@ -936,7 +1015,11 @@ export function deleteSegmentsByAsset(meetingId, assetId) {
       }
     })
     .map((row) => row.id)
-  ids.forEach((id) => db.prepare('DELETE FROM segments WHERE id = ?').run(id))
+  ids.forEach((id) => {
+    db.prepare('DELETE FROM segments WHERE id = ?').run(id)
+    db.prepare('DELETE FROM segment_fts WHERE segment_id = ?').run(id)
+    db.prepare('DELETE FROM segment_translations WHERE segment_id = ?').run(id)
+  })
   db.prepare('UPDATE meetings SET segments_count = (SELECT COUNT(*) FROM segments WHERE meeting_id = ?) WHERE id = ?').run(
     meetingId,
     meetingId
@@ -975,6 +1058,7 @@ export function updateSegment(id, patch, editor = null) {
   delete next.revision
   const body = { ...current, ...next, revision: currentRevision + 1 }
   db.prepare('UPDATE segments SET body = ? WHERE id = ?').run(JSON.stringify(body), row.id)
+  indexSegment(row.id, row.meeting_id, body)
 
   const before = {}
   const after = {}
@@ -1111,6 +1195,288 @@ export function getExportContent(exportId) {
   const row = db.prepare('SELECT content FROM export_files WHERE export_id = ?').get(String(exportId || ''))
   return row ? row.content : null
 }
+
+/* ---------- 全文搜索（FTS5，trigram 分词） ---------- */
+
+/* 当前有效文本：定稿 > 会后校正 > 实时识别 */
+export function effectiveSegmentText(body) {
+  if (!body) return ''
+  return String(body.final || body.post || body.realtime || '').trim()
+}
+
+/* 写入 / 更新一条片段的搜索索引；片段被删时调用方要显式清理 */
+function indexSegment(id, meetingId, body) {
+  db.prepare('DELETE FROM segment_fts WHERE segment_id = ?').run(String(id))
+  const content = effectiveSegmentText(body)
+  if (!content) return
+  db.prepare('INSERT INTO segment_fts (segment_id, meeting_id, content) VALUES (?, ?, ?)').run(
+    String(id),
+    String(meetingId),
+    content
+  )
+}
+
+/* 启动时幂等重建索引，兼容老库与历史片段 */
+export function rebuildSegmentFts() {
+  db.exec('DELETE FROM segment_fts')
+  const rows = db.prepare('SELECT id, meeting_id, body FROM segments').all()
+  rows.forEach((row) => {
+    let body = null
+    try {
+      body = JSON.parse(row.body)
+    } catch (e) {
+      body = null
+    }
+    const content = effectiveSegmentText(body)
+    if (content) {
+      db.prepare('INSERT INTO segment_fts (segment_id, meeting_id, content) VALUES (?, ?, ?)').run(
+        row.id,
+        row.meeting_id,
+        content
+      )
+    }
+  })
+  return rows.length
+}
+
+/* 跨会议搜索：只搜当前账号可见且未过期的会议
+ * trigram 分词对 ≥3 字的查询走 MATCH；1–2 字用 instr 兜底，保证中文短词也能命中 */
+export function searchSegmentsForUser(userId, query, { limit = 20, offset = 0 } = {}) {
+  const q = String(query || '').trim().slice(0, 100)
+  if (!q) return { total: 0, items: [] }
+  const cap = Math.min(50, Math.max(1, Math.floor(Number(limit) || 20)))
+  const off = Math.max(0, Math.floor(Number(offset) || 0))
+  const visible = `(m.owner_id IS NULL OR m.owner_id = ? OR EXISTS (SELECT 1 FROM meeting_members mm WHERE mm.meeting_id = m.id AND mm.user_id = ?))`
+  let from = ''
+  let where = ''
+  let params = []
+  if ([...q].length >= 3) {
+    const match = `"${q.replace(/"/g, '""')}"`
+    from = 'segment_fts JOIN meetings m ON m.id = segment_fts.meeting_id JOIN segments s ON s.id = segment_fts.segment_id'
+    where = `segment_fts MATCH ? AND m.status != 'expired' AND ${visible}`
+    params = [match, userId, userId]
+  } else {
+    from = 'segments s JOIN meetings m ON m.id = s.meeting_id'
+    where = `instr(s.body, ?) > 0 AND m.status != 'expired' AND ${visible}`
+    params = [q, userId, userId]
+  }
+  const total = db.prepare(`SELECT COUNT(*) AS n FROM ${from} WHERE ${where}`).get(...params).n
+  const rows = db
+    .prepare(
+      `SELECT s.id AS segmentId, s.meeting_id AS meetingId, s.body AS body,
+              m.title AS meetingTitle, m.status AS meetingStatus
+       FROM ${from}
+       WHERE ${where}
+       ORDER BY m.seq ASC, s.seq ASC
+       LIMIT ? OFFSET ?`
+    )
+    .all(...params, cap, off)
+  const items = rows
+    .map((row) => {
+      let body = {}
+      try {
+        body = JSON.parse(row.body)
+      } catch (e) {
+        body = {}
+      }
+      const text = effectiveSegmentText(body)
+      if (!text) return null
+      return {
+        segmentId: row.segmentId,
+        meetingId: row.meetingId,
+        meetingTitle: row.meetingTitle || '会议',
+        meetingStatus: row.meetingStatus || '',
+        pid: body.pid || '',
+        startMs: Math.round((Number(body.start) || 0) * 1000),
+        text
+      }
+    })
+    .filter(Boolean)
+  return { total, items }
+}
+
+/* ---------- 议程 ---------- */
+
+export function listAgenda(meetingId) {
+  return db
+    .prepare('SELECT id, seq, title, duration_min, actual_ms FROM meeting_agenda WHERE meeting_id = ? ORDER BY seq')
+    .all(String(meetingId))
+    .map((row) => ({
+      id: row.id,
+      seq: row.seq,
+      title: row.title,
+      durationMin: row.duration_min,
+      actualMs: row.actual_ms || 0
+    }))
+}
+
+export function replaceAgenda(meetingId, items) {
+  db.exec('BEGIN')
+  try {
+    db.prepare('DELETE FROM meeting_agenda WHERE meeting_id = ?').run(String(meetingId))
+    const insert = db.prepare(
+      'INSERT INTO meeting_agenda (id, meeting_id, seq, title, duration_min, actual_ms) VALUES (?, ?, ?, ?, ?, 0)'
+    )
+    items.forEach((item, index) => {
+      insert.run(
+        `ag_${Date.now()}_${index}_${Math.floor(Math.random() * 900 + 100)}`,
+        String(meetingId),
+        index,
+        item.title,
+        item.durationMin
+      )
+    })
+    db.exec('COMMIT')
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+  return listAgenda(meetingId)
+}
+
+/* 切换议题时把上一项的实际用时累加进去 */
+export function addAgendaActual(meetingId, seq, deltaMs) {
+  if (!Number.isFinite(Number(seq)) || Number(seq) < 0 || !Number.isFinite(Number(deltaMs)) || deltaMs <= 0) return
+  db.prepare('UPDATE meeting_agenda SET actual_ms = actual_ms + ? WHERE meeting_id = ? AND seq = ?').run(
+    Math.round(Number(deltaMs)),
+    String(meetingId),
+    Number(seq)
+  )
+}
+
+/* ---------- 本地 AI 纪要 / 章节 ---------- */
+
+export function getMinutes(meetingId) {
+  const row = db.prepare('SELECT * FROM meeting_minutes WHERE meeting_id = ?').get(String(meetingId))
+  if (!row) return null
+  const parse = (value, fallback) => {
+    if (!value) return fallback
+    try {
+      return JSON.parse(value)
+    } catch (e) {
+      return fallback
+    }
+  }
+  return {
+    meetingId: row.meeting_id,
+    status: row.status,
+    summary: row.summary || '',
+    decisions: parse(row.decisions_json, []),
+    todos: parse(row.todos_json, []),
+    keywords: parse(row.keywords_json, []),
+    model: row.model || '',
+    sourceHash: row.source_hash || '',
+    error: row.error || '',
+    createdAt: row.created_at || 0,
+    updatedAt: row.updated_at || 0
+  }
+}
+
+export function saveMinutes(meetingId, patch) {
+  const current = getMinutes(meetingId) || {
+    meetingId,
+    status: 'pending',
+    summary: '',
+    decisions: [],
+    todos: [],
+    keywords: [],
+    model: '',
+    sourceHash: '',
+    error: '',
+    createdAt: 0,
+    updatedAt: 0
+  }
+  const next = { ...current, ...patch }
+  const now = Date.now()
+  db.prepare(
+    `INSERT INTO meeting_minutes
+     (meeting_id, status, summary, decisions_json, todos_json, keywords_json, model, source_hash, error, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(meeting_id) DO UPDATE SET
+       status = excluded.status, summary = excluded.summary,
+       decisions_json = excluded.decisions_json, todos_json = excluded.todos_json,
+       keywords_json = excluded.keywords_json, model = excluded.model,
+       source_hash = excluded.source_hash, error = excluded.error, updated_at = excluded.updated_at`
+  ).run(
+    String(meetingId),
+    next.status || 'pending',
+    next.summary || '',
+    JSON.stringify(next.decisions || []),
+    JSON.stringify(next.todos || []),
+    JSON.stringify(next.keywords || []),
+    next.model || '',
+    next.sourceHash || '',
+    next.error || '',
+    current.createdAt || now,
+    now
+  )
+  return getMinutes(meetingId)
+}
+
+export function listChapters(meetingId) {
+  return db
+    .prepare('SELECT id, seq, title, start_ms, end_ms, summary FROM meeting_chapters WHERE meeting_id = ? ORDER BY seq')
+    .all(String(meetingId))
+    .map((row) => ({
+      id: row.id,
+      seq: row.seq,
+      title: row.title,
+      startMs: row.start_ms,
+      endMs: row.end_ms,
+      summary: row.summary || ''
+    }))
+}
+
+export function replaceChapters(meetingId, chapters) {
+  db.exec('BEGIN')
+  try {
+    db.prepare('DELETE FROM meeting_chapters WHERE meeting_id = ?').run(String(meetingId))
+    const insert = db.prepare(
+      'INSERT INTO meeting_chapters (id, meeting_id, seq, title, start_ms, end_ms, summary) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    )
+    chapters.forEach((item, index) => {
+      insert.run(
+        `ch_${Date.now()}_${index}_${Math.floor(Math.random() * 900 + 100)}`,
+        String(meetingId),
+        index,
+        item.title,
+        Math.max(0, Math.round(item.startMs)),
+        Math.max(0, Math.round(item.endMs)),
+        item.summary || ''
+      )
+    })
+    db.exec('COMMIT')
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+  return listChapters(meetingId)
+}
+
+/* ---------- 译文缓存 ---------- */
+
+export function getTranslations(segmentIds, lang) {
+  const map = new Map()
+  if (!segmentIds || !segmentIds.length) return map
+  const stmt = db.prepare('SELECT text, source_hash FROM segment_translations WHERE segment_id = ? AND lang = ?')
+  segmentIds.forEach((id) => {
+    const row = stmt.get(String(id), String(lang))
+    if (row) map.set(String(id), { text: row.text, sourceHash: row.source_hash })
+  })
+  return map
+}
+
+export function saveTranslation(segmentId, lang, text, sourceHash) {
+  db.prepare(
+    `INSERT INTO segment_translations (segment_id, lang, text, source_hash, created_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(segment_id, lang) DO UPDATE SET
+       text = excluded.text, source_hash = excluded.source_hash, created_at = excluded.created_at`
+  ).run(String(segmentId), String(lang), String(text), String(sourceHash), Date.now())
+}
+
+/* 启动时重建搜索索引，保证老库升级后立即可搜 */
+rebuildSegmentFts()
 
 /* ---------- 旧版 data.json 一次性导入 ---------- */
 

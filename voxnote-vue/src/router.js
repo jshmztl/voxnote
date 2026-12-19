@@ -10,6 +10,7 @@ import ReplayView from './views/ReplayView.vue'
 import SettingsView from './views/SettingsView.vue'
 import LoginView from './views/LoginView.vue'
 import InviteView from './views/InviteView.vue'
+import FloatView from './views/FloatView.vue'
 import { isLoggedIn } from './data/auth'
 
 const router = createRouter({
@@ -18,6 +19,8 @@ const router = createRouter({
     { path: '/login', name: 'login', component: LoginView, meta: { bare: true } },
     /* 邀请链接：#/j/<邀请码>，未登录先登录再自动入会 */
     { path: '/j/:code', name: 'invite', component: InviteView, meta: { bare: true } },
+    /* 桌面端会中置顶悬浮窗：独立轻量窗口加载，不校验登录态（只展示主窗口推送的状态） */
+    { path: '/float', name: 'float', component: FloatView, meta: { bare: true, public: true } },
     { path: '/', name: 'meetings', component: MeetingListView },
     { path: '/meetings/:id', name: 'meeting-detail', component: MeetingDetailView },
     /* 时间轴校对与导出是单场会议内的操作，必须带会议 ID */
@@ -42,6 +45,7 @@ router.beforeEach((to) => {
   }
   /* 邀请落地页要先存下邀请码再跳登录，不能在这里被拦掉 */
   if (to.name === 'invite') return true
+  if (to.meta.public === true) return true
   if (!isLoggedIn()) {
     return { name: 'login' }
   }

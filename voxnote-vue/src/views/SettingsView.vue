@@ -31,6 +31,12 @@ const micTitle = computed(() => {
 })
 /* 桌面端版本号：检查更新用真实值，网页版没有这个接口 */
 const appInfo = ref(null)
+/* 桌面端专属能力：网页版隐藏全局快捷键设置 */
+const desktopShell = typeof window !== 'undefined' && Boolean(window.voxnote && window.voxnote.shortcuts)
+const shortcutStatus = ref([])
+const shortcutConflicts = computed(() =>
+  shortcutStatus.value.filter((item) => item && item.ok === false)
+)
 
 onMounted(async () => {
   try {
@@ -54,6 +60,15 @@ onMounted(async () => {
       /* 拿不到版本号时按网页版处理 */
     }
   }
+  if (desktopShell) {
+    /* 会中注册结果存在本地：有冲突时设置页持续提示，直到下次入会重新注册 */
+    try {
+      const stored = JSON.parse(localStorage.getItem('voxnote-shortcut-status') || '[]')
+      if (Array.isArray(stored) && stored.length) shortcutStatus.value = stored
+    } catch (e) {
+      /* 本地记录损坏时忽略 */
+    }
+  }
   /* 保留策略以服务端为准：巡检清理按账号存的天数执行，本地只是镜像 */
   try {
     const remote = await API.fetchMySettings()
@@ -63,6 +78,14 @@ onMounted(async () => {
     /* 离线时沿用本地设置 */
   }
 })
+
+/* 关闭全局快捷键总开关时立刻注销（会中修改立即生效） */
+watch(
+  () => settings.shortcuts,
+  (value) => {
+    if (!value && desktopShell) window.voxnote.shortcuts.unregister().catch(() => {})
+  }
+)
 
 /* 改保留天数即同步服务端；失败时明确提示，避免以为已经生效 */
 watch(
@@ -284,6 +307,32 @@ function openPolicy(name) {
       </div>
     </FpCard>
 
+    <FpCard
+      v-if="desktopShell"
+      class="glass-card settings-card reveal"
+      :bordered="false"
+      shadow="never"
+    >
+      <div class="card-head">
+        <h2>桌面端</h2>
+      </div>
+      <div class="settings-row">
+        <div class="settings-label">
+          全局快捷键
+          <span class="settings-hint">
+            仅会议中生效：Ctrl/Cmd+Shift+M 静音 · +C 字幕 · +R 录音暂停（主持人）
+          </span>
+        </div>
+        <div class="settings-control">
+          <FpSwitch v-model="settings.shortcuts" size="sm" />
+        </div>
+      </div>
+      <p v-if="shortcutConflicts.length" class="shortcut-warn">
+        <Icon name="alert-triangle" :size="14" />
+        快捷键被占用：{{ shortcutConflicts.map((item) => item.accelerator).join('、') }}，请关闭冲突应用
+      </p>
+    </FpCard>
+
     <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
       <div class="card-head">
         <h2>OBS 联动</h2>
@@ -388,3 +437,17 @@ function openPolicy(name) {
     </template>
   </FpModal>
 </template>
+
+<style scoped>
+.shortcut-warn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(255, 149, 0, 0.12);
+  color: #c77700;
+  font-size: 12px;
+}
+</style>

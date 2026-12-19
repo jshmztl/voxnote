@@ -14,6 +14,19 @@ import { handleApiRequest } from './api.js'
 import { getMediaStatus } from './permissions.js'
 import { getDatabase } from './db.js'
 import { startSpeechRecognition, stopSpeechRecognition, recognizeWaveFile } from './speech.js'
+import {
+  registerShortcuts,
+  unregisterShortcuts,
+  getShortcutStatus,
+  openFloat,
+  closeFloat,
+  updateFloat,
+  getFloatState,
+  handleFloatAction,
+  enableTray,
+  updateTray,
+  disableTray
+} from './shell.js'
 
 /* TRTC 凭据只从环境变量读取，绝不写入仓库与安装包；缺省时 POC 页面按 SKIP 处理 */
 function pocCredentials() {
@@ -203,6 +216,24 @@ export function registerIpc() {
     permissionNote: getMediaStatus().media,
     credentials: pocCredentials()
   }))
+
+  /* 会中桌面能力：全局快捷键、置顶悬浮窗、托盘常驻 */
+  ipcMain.handle('shortcuts:register', () => registerShortcuts())
+  ipcMain.handle('shortcuts:unregister', () => {
+    unregisterShortcuts()
+    return true
+  })
+  ipcMain.handle('shortcuts:status', () => ({ items: getShortcutStatus() }))
+
+  ipcMain.handle('float:open', (_event, state) => openFloat(state))
+  ipcMain.handle('float:close', () => closeFloat())
+  ipcMain.handle('float:update', (_event, state) => updateFloat(state))
+  ipcMain.handle('float:get-state', () => getFloatState())
+  ipcMain.handle('float:action', (_event, payload) => handleFloatAction(payload))
+
+  ipcMain.handle('tray:enable', (_event, state) => enableTray(state))
+  ipcMain.handle('tray:update', (_event, state) => updateTray(state))
+  ipcMain.handle('tray:disable', () => disableTray())
 
   handleWindow('window:minimize', (win) => win.minimize())
 

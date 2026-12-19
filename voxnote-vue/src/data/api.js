@@ -2,7 +2,17 @@
  * 会议元数据以服务端为准（跨设备可见），桌面端再镜像一份到本机库，
  * 详情、时间轴、字幕、导出这些本地产物继续走 IPC。
  */
-import { http, ping, downloadExportFile, serverRequest, uploadBlob, isDesktop, API_BASE, authToken } from './http'
+import {
+  http,
+  ping,
+  downloadExportFile,
+  downloadAssetFile,
+  serverRequest,
+  uploadBlob,
+  isDesktop,
+  API_BASE,
+  authToken
+} from './http'
 
 export { API_BASE }
 
@@ -70,7 +80,8 @@ export const API = {
       body: {
         title: payload.title,
         recording: payload.recording,
-        captions: payload.captions
+        captions: payload.captions,
+        agenda: payload.agenda
       }
     })
     await mirror(data.meeting)
@@ -102,6 +113,51 @@ export const API = {
     })
     await mirror(data.meeting)
     return data
+  },
+
+  /* POST /v1/meetings/:id/mute-all —— 主持人一键静音除自己外的所有参会者 */
+  muteAll(id) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/mute-all`, { method: 'POST', body: {} })
+  },
+
+  /* GET /v1/meetings/:id/agenda —— 议程条目与当前进度（倒计时以服务端时间为准） */
+  fetchAgenda(id) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/agenda`)
+  },
+
+  /* POST /v1/meetings/:id/agenda  { index } —— 主持人切换当前议题，-1 表示结束议程 */
+  setAgendaIndex(id, index) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/agenda`, {
+      method: 'POST',
+      body: { index }
+    })
+  },
+
+  /* ---- 本地 AI 纪要 / 章节（Ollama 不可用时返回失败状态与原因） ---- */
+  fetchMinutes(id) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/minutes`)
+  },
+  generateMinutes(id) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/minutes`, { method: 'POST', body: {} })
+  },
+  updateMinutesTodo(id, todoId, done) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/minutes/todos`, {
+      method: 'PATCH',
+      body: { todoId, done }
+    })
+  },
+  fetchChapters(id) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/chapters`)
+  },
+
+  /* ---- 跨会议全文搜索（FTS5，仅当前账号可见且未过期的会议） ---- */
+  searchSegments(q, limit = 20) {
+    return serverRequest(`/v1/search?q=${encodeURIComponent(q)}&limit=${limit}`)
+  },
+
+  /* ---- 下载原始分轨音频（主持人全部 / 参会者仅本人，写一条导出历史） ---- */
+  downloadAsset(id, assetId, fileName) {
+    return downloadAssetFile(id, assetId, fileName)
   },
 
   /* POST /v1/meetings/join  { code } */
@@ -215,7 +271,10 @@ export const API = {
 
   /* GET /v1/meetings/:id/events —— SSE 事件流：字幕 + 录音状态
    * EventSource 不能带 Authorization，令牌走 query；断线重连时用 after 游标补齐 */
-  subscribeEvents(id, { after = 0, onCaption, onRecording, onMember, onMeeting, onError, onOpen } = {}) {
+  subscribeEvents(
+    id,
+    { after = 0, onCaption, onRecording, onMember, onMeeting, onAgenda, onMinutes, onChapters, onError, onOpen } = {}
+  ) {
     const source = new EventSource(
       `${API_BASE}/v1/meetings/${encodeURIComponent(id)}/events?after=${after}&token=${encodeURIComponent(authToken())}`
     )
@@ -241,6 +300,18 @@ export const API = {
     source.addEventListener('meeting', (event) => {
       const item = parse(event)
       if (item && onMeeting) onMeeting(item)
+    })
+    source.addEventListener('agenda', (event) => {
+      const item = parse(event)
+      if (item && onAgenda) onAgenda(item)
+    })
+    source.addEventListener('minutes', (event) => {
+      const item = parse(event)
+      if (item && onMinutes) onMinutes(item)
+    })
+    source.addEventListener('chapters', (event) => {
+      const item = parse(event)
+      if (item && onChapters) onChapters(item)
     })
     source.onopen = () => {
       if (onOpen) onOpen()

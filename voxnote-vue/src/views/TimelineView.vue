@@ -781,8 +781,17 @@ async function load() {
       revision: item.revision || 1
     }))
     durationSec.value = data.durationSec || (data.meeting && data.meeting.durationSec) || 0
-    const first = segments.value.find((item) => isLow(item)) || segments.value[0]
+    /* 从搜索或章节跳转过来时带 segment / t：优先选中指定片段，其次定位到该时间点所在片段 */
+    const wanted = String(route.query.segment || '')
+    const atSec = Number(route.query.t)
+    let target = wanted ? segments.value.find((item) => item.id === wanted) : null
+    if (!target && Number.isFinite(atSec) && atSec > 0) {
+      const before = segments.value.filter((item) => item.start <= atSec + 0.5)
+      target = before[before.length - 1] || segments.value[0]
+    }
+    const first = target || segments.value.find((item) => isLow(item)) || segments.value[0]
     selectedId.value = first ? first.id : ''
+    if (Number.isFinite(atSec) && atSec > 0) playT.value = atSec
   } catch (e) {
     error.value = e.message
     meeting.value = null
