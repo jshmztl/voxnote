@@ -34,6 +34,7 @@ import {
   getLatestAsrJob,
   getMeeting,
   getMemberConsent,
+  getMemberMuted,
   getMinutes,
   getTranslations,
   getUserRetention,
@@ -63,8 +64,10 @@ import {
   saveMinutes,
   saveTranslation,
   searchSegmentsForUser,
+  setAllMembersMuted,
   setCurrentMeeting,
   setMemberConsent,
+  setMemberMuted,
   setUserRetention,
   updateMeeting,
   updateSegment
@@ -420,7 +423,13 @@ function isMember(meeting, user) {
 
 /* 返回给调用方的会议带上当前用户的角色，列表和详情共用 */
 function forUser(meeting, user) {
-  const view = { ...meeting, role: isHost(meeting, user) ? 'host' : 'member' }
+  const host = isHost(meeting, user)
+  const view = {
+    ...meeting,
+    role: host ? 'host' : 'member',
+    /* 成员静音状态落库：重连 / 重新入会沿用，主持人始终不被静音 */
+    muted: host ? false : getMemberMuted(meeting.id, user.id)
+  }
   /* 进行中的会议按开始时间实时算时长：duration_sec 只在结束时落库，
    * 不补这一步列表与详情会一直显示 00:00 */
   if (view.status === 'live' && Number(view.startedMs) > 0) {
@@ -541,39 +550,69 @@ function agendaState(meeting) {
   }
 }
 
-/* 纪要 / 章节生成任务：全局串行，结果通过 SSE 推送 */
+/* 纪要 / 章节生成任务：全局串行队列，结果通过 SSE 推送
+ * 多场会议同时完成识别时排队执行，避免后一场被直接丢弃 */
+const minutesQueue = []
 let minutesRunning = false
+let minutesCurrentId = ''
+
 async function runMinutesJob(meetingId) {
+  const meeting = getMeeting(meetingId)
+  if (!meeting) return
+  const segments = listSegments(meetingId)
+  const participants = meetingParticipants(meeting, listParticipants())
+  const agenda = listAgenda(meetingId)
+  saveMinutes(meetingId, { status: 'running', error: '' })
+  publish(meetingId, 'minutes', { status: 'running' })
+  try {
+    const result = await generateMinutes({ segments, participants, agenda })
+    saveMinutes(meetingId, { status: 'ready', ...result, error: '' })
+    publish(meetingId, 'minutes', { status: 'ready' })
+  } catch (err) {
+    const message = String((err && err.message) || err).slice(0, 200)
+    saveMinutes(meetingId, { status: 'failed', error: message })
+    publish(meetingId, 'minutes', { status: 'failed', error: message })
+  }
+  /* 章节切分不依赖纪要成功：模型不可用时走规则兜底 */
+  try {
+    const chapterResult = await generateChapters({ segments, participants })
+    replaceChapters(meetingId, chapterResult.chapters)
+    publish(meetingId, 'chapters', { count: chapterResult.chapters.length })
+  } catch (err) {
+    /* 章节失败不影响纪要 */
+  }
+}
+
+async function drainMinutesQueue() {
   if (minutesRunning) return
   minutesRunning = true
   try {
-    const meeting = getMeeting(meetingId)
-    if (!meeting) return
-    const segments = listSegments(meetingId)
-    const participants = meetingParticipants(meeting, listParticipants())
-    const agenda = listAgenda(meetingId)
-    saveMinutes(meetingId, { status: 'running', error: '' })
-    publish(meetingId, 'minutes', { status: 'running' })
-    try {
-      const result = await generateMinutes({ segments, participants, agenda })
-      saveMinutes(meetingId, { status: 'ready', ...result, error: '' })
-      publish(meetingId, 'minutes', { status: 'ready' })
-    } catch (err) {
-      const message = String((err && err.message) || err).slice(0, 200)
-      saveMinutes(meetingId, { status: 'failed', error: message })
-      publish(meetingId, 'minutes', { status: 'failed', error: message })
-    }
-    /* 章节切分不依赖纪要成功：模型不可用时走规则兜底 */
-    try {
-      const chapterResult = await generateChapters({ segments, participants })
-      replaceChapters(meetingId, chapterResult.chapters)
-      publish(meetingId, 'chapters', { count: chapterResult.chapters.length })
-    } catch (err) {
-      /* 章节失败不影响纪要 */
+    while (minutesQueue.length) {
+      const meetingId = minutesQueue.shift()
+      minutesCurrentId = meetingId
+      try {
+        await runMinutesJob(meetingId)
+      } catch (err) {
+        console.error('[voxnote-server] minutes job failed', err)
+      }
+      minutesCurrentId = ''
     }
   } finally {
     minutesRunning = false
+    minutesCurrentId = ''
   }
+}
+
+function queueMinutesJob(meetingId) {
+  if (!meetingId) return false
+  if (minutesCurrentId === meetingId || minutesQueue.includes(meetingId)) return false
+  minutesQueue.push(meetingId)
+  drainMinutesQueue().catch(() => {})
+  return true
+}
+
+function minutesBusyFor(meetingId) {
+  return minutesCurrentId === meetingId || minutesQueue.includes(meetingId)
 }
 
 /* 会议结束后自动排队生成纪要：不阻塞请求，失败可手动重试 */
@@ -583,10 +622,14 @@ function scheduleMinutes(meetingId) {
   if (!meeting) return
   if (meeting.status !== 'ready' && meeting.status !== 'partial_ready') return
   const existing = getMinutes(meetingId)
-  if (existing && (existing.status === 'running' || existing.status === 'ready')) return
+  if (existing && existing.status === 'ready') return
   if (!listSegments(meetingId).some((seg) => segmentText(seg))) return
+  if (minutesBusyFor(meetingId)) return
+  /* 先落 pending，详情页轮询能立刻看到任务已排队 */
+  saveMinutes(meetingId, { status: 'pending', error: '' })
+  publish(meetingId, 'minutes', { status: 'pending' })
   setTimeout(() => {
-    runMinutesJob(meetingId).catch(() => {})
+    queueMinutesJob(meetingId)
   }, 50)
 }
 
@@ -803,6 +846,7 @@ async function handleMeetings(req, res, rest, url, user) {
       if (!target) return sendError(res, 404, 40401, '这位参会者不在会议里')
       if (target === meeting.ownerId) return sendError(res, 400, 40001, '不能对自己执行这个操作')
 
+      if (action === 'mute') setMemberMuted(meeting.id, target, true)
       publish(meeting.id, 'member', { action, userId: target, at: Date.now() })
       insertTrackEvent(meeting.id, {
         pid: trtcIdForUser(target),
@@ -834,6 +878,7 @@ async function handleMeetings(req, res, rest, url, user) {
     if (sub === 'mute-all') {
       if (method !== 'POST') return methodNotAllowed(res)
       if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以全员静音')
+      setAllMembersMuted(meeting.id, true, meeting.ownerId || user.id)
       publish(meeting.id, 'member', { action: 'mute-all', userId: user.id, at: Date.now() })
       insertTrackEvent(meeting.id, {
         pid: trtcIdForUser(user.id),
@@ -842,6 +887,15 @@ async function handleMeetings(req, res, rest, url, user) {
         body: { detail: '主持人静音了除自己外的所有参会者' }
       })
       return sendOk(res, { muted: true })
+    }
+
+    /* /v1/meetings/:id/mute-state  成员同步自己的静音状态：重连 / 重新入会时沿用 */
+    if (sub === 'mute-state') {
+      if (method !== 'POST') return methodNotAllowed(res)
+      const body = (await readBody(req)) || {}
+      const muted = Boolean(body.muted)
+      if (!isHost(meeting, user)) setMemberMuted(meeting.id, user.id, muted)
+      return sendOk(res, { muted: isHost(meeting, user) ? false : muted })
     }
 
     /* /v1/meetings/:id/agenda  议程查询与切换当前议题 */
@@ -892,10 +946,13 @@ async function handleMeetings(req, res, rest, url, user) {
       if (meeting.status === 'live') return sendError(res, 400, 40001, '会议进行中，结束后再生成纪要')
       const source = buildAiSource(listSegments(meeting.id), meetingParticipants(meeting, listParticipants()))
       if (!source.items.length) return sendError(res, 400, 40001, '这场会议还没有可用的字幕内容')
-      if (minutesRunning) return sendOk(res, { minutes: getMinutes(meeting.id), queued: false })
+      if (minutesBusyFor(meeting.id)) {
+        return sendOk(res, { minutes: getMinutes(meeting.id), queued: false })
+      }
       saveMinutes(meeting.id, { status: 'pending', error: '' })
+      publish(meeting.id, 'minutes', { status: 'pending' })
       setTimeout(() => {
-        runMinutesJob(meeting.id).catch(() => {})
+        queueMinutesJob(meeting.id)
       }, 20)
       return sendOk(res, { minutes: getMinutes(meeting.id), queued: true })
     }
@@ -1078,8 +1135,13 @@ async function handleMeetings(req, res, rest, url, user) {
           type,
           body: eventBody
         })
-        /* 录音暂停 / 继续由主持人上报，转成全员可听的提示音事件 */
-        if (type === 'recording' && eventBody && (eventBody.state === 'paused' || eventBody.state === 'resumed')) {
+        /* 录音暂停 / 继续由主持人上报，转成全员可听的提示音事件；非主持人上报不广播 */
+        if (
+          type === 'recording' &&
+          isHost(meeting, user) &&
+          eventBody &&
+          (eventBody.state === 'paused' || eventBody.state === 'resumed')
+        ) {
           publish(meeting.id, 'recording', {
             recording: true,
             state: eventBody.state,
@@ -1193,7 +1255,12 @@ async function handleMeetings(req, res, rest, url, user) {
         let untranslated = 0
         let translateTotal = 0
         if (translateLang && type !== 'png') {
-          const resolved = await resolveTranslations(segments, translateLang)
+          /* 只翻译本次实际导出的片段：仅当前段时不必把整场都翻一遍，失败计数也只算导出范围 */
+          const targetSegments =
+            range === 'one' && segmentId
+              ? segments.filter((item) => item.id === segmentId)
+              : segments
+          const resolved = await resolveTranslations(targetSegments, translateLang)
           translateTotal = resolved.total
           untranslated = resolved.failed
           if (resolved.total > 0 && resolved.failed >= resolved.total) {
@@ -1851,8 +1918,12 @@ const server = http.createServer(async (req, res) => {
     /* GET /v1/exports/:id/download */
     if (resource === 'exports' && rest.length === 2 && rest[1] === 'download') {
       if (req.method !== 'GET') return methodNotAllowed(res)
+      const user = userFromToken(req.headers.authorization)
+      if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
       const item = findExport(rest[0])
       if (!item) return sendError(res, 404, 40401, '导出文件不存在')
+      const itemMeeting = getMeeting(item.meeting_id)
+      if (!itemMeeting || !isMember(itemMeeting, user)) return forbidden(res)
       /* 历史导出只保留 7 天 */
       if (item.expires_at && Date.now() > item.expires_at) {
         return sendError(res, 410, 41001, '导出文件已过期（默认保留 7 天），请重新导出')
@@ -1880,7 +1951,13 @@ const server = http.createServer(async (req, res) => {
           assetId = ''
         }
         const asset = assetId ? findAsset(assetId) : null
-        if (!asset) return sendError(res, 404, 40401, '录音文件不存在')
+        if (!asset || asset.meetingId !== item.meeting_id) {
+          return sendError(res, 404, 40401, '录音文件不存在')
+        }
+        /* 导出历史同样按原始音频权限校验：主持人全部，参会者仅本人 */
+        if (!isHost(itemMeeting, user) && asset.pid !== trtcIdForUser(user.id)) {
+          return forbidden(res, '只能下载自己的音轨')
+        }
         return streamAsset(req, res, asset, item.name)
       }
 

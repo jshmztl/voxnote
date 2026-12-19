@@ -120,6 +120,14 @@ export const API = {
     return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/mute-all`, { method: 'POST', body: {} })
   },
 
+  /* POST /v1/meetings/:id/mute-state  { muted } —— 成员同步自己的静音状态，重连 / 再入会沿用 */
+  setMyMuted(id, muted) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/mute-state`, {
+      method: 'POST',
+      body: { muted }
+    })
+  },
+
   /* GET /v1/meetings/:id/agenda —— 议程条目与当前进度（倒计时以服务端时间为准） */
   fetchAgenda(id) {
     return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/agenda`)

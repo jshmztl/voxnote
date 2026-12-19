@@ -452,7 +452,7 @@ async function load() {
     participants.value = timeline.participants || []
     segments.value = timeline.segments || []
     history.value = exports || []
-    assets.value = (assetData && assetData.items) || []
+    assets.value = ((assetData && assetData.items) || []).filter((item) => item && item.sizeBytes > 0)
   } catch (e) {
     error.value = e.message
   } finally {

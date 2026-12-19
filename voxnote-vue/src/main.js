@@ -6,8 +6,10 @@ import App from './App.vue'
 import router from './router'
 import Icon from './components/Icon.vue'
 
-createApp(App)
+const app = createApp(App)
   .use(FluidPill)
   .component('Icon', Icon)
   .use(router)
-  .mount('#app')
+
+/* 等首个路由解析完再挂载：悬浮窗等裸路由首帧就能拿到正确 route.name */
+router.isReady().then(() => app.mount('#app'))

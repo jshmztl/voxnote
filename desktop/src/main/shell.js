@@ -167,9 +167,10 @@ function handleFloatAction(payload) {
 
 function handleTrayLeave() {
   const host = Boolean(trayState && trayState.isHost)
+  /* 从托盘离开时主窗口可能还藏在托盘里：先恢复主窗口，避免离会后窗口和托盘都看不到 */
+  showMainWindow()
   if (host) {
     /* 主持人结束会议需要回主窗口确认 */
-    showMainWindow()
     sendToMain('room:tray-action', { action: 'leave-host' })
   } else {
     sendToMain('room:tray-action', { action: 'leave' })
@@ -221,9 +222,14 @@ function createTray() {
 
 function enableTray(state) {
   trayState = state && typeof state === 'object' ? { ...state } : {}
-  setMeetingActive(true)
   const created = createTray()
-  if (created) refreshTrayMenu()
+  if (created) {
+    refreshTrayMenu()
+    /* 只有托盘真正创建成功才拦截主窗口关闭，否则关闭后用户将无处恢复窗口 */
+    setMeetingActive(true)
+  } else {
+    setMeetingActive(false)
+  }
   return { enabled: Boolean(created) }
 }
 

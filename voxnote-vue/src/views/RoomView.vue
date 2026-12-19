@@ -70,7 +70,10 @@ const agenda = ref({ items: [], index: -1, startedAtMs: 0 })
 const agendaNow = ref(Date.now())
 const muteAllOpen = ref(false)
 const mutingAll = ref(false)
+/* 成员端看到的主持人暂停录音状态（录音仍开启，只是暂停出分片） */
+const remoteRecordingPaused = ref(false)
 let lastRecState = ''
+let lastTrayKey = ''
 
 const captionSize = loadSettings().captionSize || 16
 /* 字幕位置与提示音来自设置页 */
@@ -257,7 +260,11 @@ async function startDesktopShell() {
       const id = payload && payload.id
       if (id === 'mute') toggleMute()
       else if (id === 'captions') setCaptions(!captions.value)
-      else if (id === 'recording' && isHost.value) togglePauseRecording()
+      else if (id === 'recording' && isHost.value) {
+        /* 主持人快捷键：没在录音就开始录音，正在录音则暂停 / 继续 */
+        if (tracks.size) togglePauseRecording()
+        else toggleRecording()
+      }
     })
   )
   shellCleanups.push(
@@ -297,6 +304,7 @@ function stopDesktopShell() {
   window.voxnote.float.close().catch(() => {})
   window.voxnote.tray.disable().catch(() => {})
   floatOpen.value = false
+  lastTrayKey = ''
 }
 
 async function toggleFloat() {
@@ -318,7 +326,12 @@ async function toggleFloat() {
 
 watch(shellState, (state) => {
   if (!desktopShell || !shellStarted) return
-  window.voxnote.tray.update(state).catch(() => {})
+  /* 托盘菜单只在关键状态变化时重建，避免每秒刷新把用户正打开的菜单顶掉 */
+  const trayKey = `${state.title}|${state.muted}|${state.isHost}|${state.recordingPaused}`
+  if (trayKey !== lastTrayKey) {
+    lastTrayKey = trayKey
+    window.voxnote.tray.update(state).catch(() => {})
+  }
   if (floatOpen.value) window.voxnote.float.update(state).catch(() => {})
 })
 
@@ -620,12 +633,13 @@ async function enterRoom(target, { rejoin = false } = {}) {
     return
   }
 
-  const startMuted = Boolean(loadSettings().autoMute)
+  const startMuted =
+    Boolean(loadSettings().autoMute) || (!isHost.value && Boolean(meeting.value && meeting.value.muted))
   participants.value = [
     {
       id: credential.userId,
       name: credential.displayName || displayName(),
-      role: '主持人',
+      role: isHost.value ? '主持人' : '参会者',
       c: '#0A84FF',
       muted: startMuted
     },
@@ -688,7 +702,9 @@ async function startLocalAudioOnce({ mute }) {
  * 增强降噪失败时自动降级为标准降噪重试一次，不阻塞入会。 */
 async function openMic({ rejoin = false } = {}) {
   if (!trtc) return
-  const startMuted = rejoin ? selfMuted.value : Boolean(loadSettings().autoMute)
+  const startMuted = rejoin
+    ? selfMuted.value
+    : Boolean(loadSettings().autoMute) || (!isHost.value && Boolean(meeting.value && meeting.value.muted))
   const startedAt = Date.now()
   micOpening.value = true
   try {
@@ -977,6 +993,7 @@ function startEvents() {
         playTone(`rec-${state}`)
       }
       if (isHost.value || !meeting.value) return
+      remoteRecordingPaused.value = state === 'paused'
       meeting.value = { ...meeting.value, recording: Boolean(payload.recording) }
     },
     onAgenda(payload) {
@@ -1028,6 +1045,21 @@ function startEvents() {
       /* 锁定状态由服务端广播，主持人 / 参会者保持同步 */
       if (typeof payload.locked === 'boolean' && meeting.value) {
         meeting.value = { ...meeting.value, locked: payload.locked }
+      }
+      /* 主持人正常结束会议：成员端收到 ready 后收尾离场，主持人自己走 endMeeting 流程 */
+      if (payload.status === 'ready') {
+        if (isHost.value) return
+        const endedId = meeting.value && meeting.value.id
+        teardown()
+        armedMeeting.clear()
+        showToast({ message: '主持人已结束会议，可以查看会议记录', tone: 'info' })
+        if (endedId) {
+          activeMeeting.set(endedId)
+          router.push(`/meetings/${endedId}`)
+        } else {
+          router.push('/')
+        }
+        return
       }
       if (payload.status !== 'ended_unexpected') return
       const id = meeting.value && meeting.value.id
@@ -1090,6 +1122,8 @@ async function toggleMute() {
     )
     playTone(next ? 'mute' : 'join')
     reportEvent(next ? 'mute' : 'unmute')
+    /* 静音状态同步到服务端：重连 / 重新入会时沿用 */
+    if (meeting.value) API.setMyMuted(meeting.value.id, next).catch(() => {})
     showToast({
       message: next ? '已静音，其他人听不到你' : '已取消静音',
       tone: next ? 'warning' : 'success'
@@ -1753,6 +1787,11 @@ async function startRecording({ fromObs = false } = {}) {
       if (item.id !== localUserId) scheduleRemoteAttach(item.id)
     })
     await API.setRecording(meeting.value.id, true).catch(() => {})
+    /* 首次进房时 SSE 可能还没连上：本机补一次开始提示音，事件流连上后不会重复播放 */
+    if (lastRecState !== 'recording') {
+      lastRecState = 'recording'
+      playTone('rec-recording')
+    }
     showToast({
       message: fromObs ? 'OBS 开始录制，声笺已同步开始录音' : '录音已开始，按参会者分轨边录边传',
       tone: 'success'
@@ -1770,6 +1809,11 @@ async function stopRecording({ silent = false } = {}) {
   recordingPaused.value = false
   if (meeting.value) await API.setRecording(meeting.value.id, false).catch(() => {})
   if (silent) return
+  /* 与开始提示音同理：SSE 没连上时本机兜底播放停止提示音 */
+  if (lastRecState !== 'stopped') {
+    lastRecState = 'stopped'
+    playTone('rec-stopped')
+  }
   const uploaded = stopped.reduce((sum, item) => sum + (item ? item.uploaded : 0), 0)
   const lost = stopped.reduce((sum, item) => sum + (item ? item.lost : 0), 0)
   showToast(
@@ -1802,7 +1846,9 @@ function togglePauseRecording() {
     showToast({ message: '当前没有进行中的录音', tone: 'info' })
     return
   }
-  if (recordingPaused.value) {
+  const resuming = recordingPaused.value
+  const nextState = resuming ? 'resumed' : 'paused'
+  if (resuming) {
     resumeAllTracks()
     reportEvent('recording', { detail: '主持人恢复录音' })
     showToast({ message: '录音已恢复，继续按人分轨上传', tone: 'success' })
@@ -1810,6 +1856,11 @@ function togglePauseRecording() {
     pauseAllTracks()
     reportEvent('recording', { detail: '主持人暂停录音，暂停期间不产生新分片' })
     showToast({ message: '录音已暂停，暂停期间不产生新分片', tone: 'warning' })
+  }
+  /* 本机先播一次提示音，SSE 广播回来时状态相同就不再重复 */
+  if (lastRecState !== nextState) {
+    lastRecState = nextState
+    playTone(`rec-${nextState}`)
   }
 }
 
@@ -2172,7 +2223,7 @@ onBeforeUnmount(() => {
         :type="isHost && recordingPaused ? 'warning' : 'danger'"
         size="md"
       >
-        <span class="rec-dot-sm" />{{ isHost ? (recordingPaused ? '录音已暂停' : '录音中') : '主持人录音中' }}
+        <span class="rec-dot-sm" />{{ isHost ? (recordingPaused ? '录音已暂停' : '录音中') : (remoteRecordingPaused ? '主持人已暂停录音' : '主持人录音中') }}
       </FpTag>
       <FpButton v-if="meeting" variant="ghost" size="sm" @click="copyMeetingNo">
         <Icon name="copy" :size="15" />{{ meetingNoText }}
@@ -2372,7 +2423,7 @@ onBeforeUnmount(() => {
       </button>
       <button v-else-if="!isHost" type="button" class="ctrl" disabled>
         <span class="ctrl-ico"><Icon name="radio" :size="20" /></span>
-        <span>{{ recordingOn ? '主持人录音中' : '未录音' }}</span>
+        <span>{{ recordingOn ? (remoteRecordingPaused && !isHost ? '主持人暂停中' : '主持人录音中') : '未录音' }}</span>
       </button>
       <button v-if="isHost" type="button" class="ctrl" @click="muteAllOpen = true">
         <span class="ctrl-ico"><Icon name="mic-off" :size="20" /></span>
@@ -2411,7 +2462,7 @@ onBeforeUnmount(() => {
           }}
         </span>
         <span v-else>
-          {{ recordingOn ? '主持人正在录音 · 你这边无需上传' : '本场未录音' }}
+          {{ recordingOn ? (remoteRecordingPaused ? '主持人已暂停录音 · 你这边无需上传' : '主持人正在录音 · 你这边无需上传') : '本场未录音' }}
         </span>
       </div>
       <button type="button" class="ctrl danger" @click="leaveOpen = true">

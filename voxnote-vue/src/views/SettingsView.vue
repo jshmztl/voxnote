@@ -83,7 +83,15 @@ onMounted(async () => {
 watch(
   () => settings.shortcuts,
   (value) => {
-    if (!value && desktopShell) window.voxnote.shortcuts.unregister().catch(() => {})
+    if (!value && desktopShell) {
+      window.voxnote.shortcuts.unregister().catch(() => {})
+      shortcutStatus.value = []
+      try {
+        localStorage.removeItem('voxnote-shortcut-status')
+      } catch (e) {
+        /* 本地记录清理失败忽略 */
+      }
+    }
   }
 )
 

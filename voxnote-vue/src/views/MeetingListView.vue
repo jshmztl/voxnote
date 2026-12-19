@@ -64,8 +64,9 @@ let searchSeq = 0
 watch(query, (value) => {
   const keyword = String(value || '').trim()
   window.clearTimeout(searchTimer)
+  /* 每次输入变化立刻换序号：旧请求晚到也不会覆盖新关键词的结果 */
+  const seq = ++searchSeq
   if (!keyword) {
-    searchSeq += 1
     searchResults.value = []
     searchTotal.value = 0
     searching.value = false
@@ -75,7 +76,6 @@ watch(query, (value) => {
   searching.value = true
   searchError.value = ''
   searchTimer = window.setTimeout(async () => {
-    const seq = ++searchSeq
     try {
       const data = await API.searchSegments(keyword, 20)
       if (seq !== searchSeq) return

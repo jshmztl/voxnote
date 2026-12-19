@@ -77,7 +77,15 @@ if (!hasLock) {
     ensureServer()
 
     app.on('activate', () => {
-      if (!getMainWindow()) createMainWindow()
+      const win = getMainWindow()
+      if (!win) {
+        createMainWindow()
+        return
+      }
+      /* 会中最小化到托盘后从任务栏 / Dock 唤起：隐藏的窗口要重新显示 */
+      if (win.isMinimized()) win.restore()
+      win.show()
+      win.focus()
     })
   })
 

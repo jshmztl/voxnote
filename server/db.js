@@ -67,6 +67,7 @@ db.exec(`
     user_id TEXT NOT NULL,
     name TEXT NOT NULL,
     consent_at INTEGER,
+    muted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (meeting_id, user_id)
   );
   CREATE INDEX IF NOT EXISTS idx_members_user ON meeting_members(user_id);
@@ -267,6 +268,10 @@ if (!meetingColumns.includes('agenda_started_at_ms')) {
 const memberColumns = db.prepare('PRAGMA table_info(meeting_members)').all().map((col) => col.name)
 if (!memberColumns.includes('consent_at')) {
   db.exec('ALTER TABLE meeting_members ADD COLUMN consent_at INTEGER')
+}
+/* 旧库升级：成员静音状态落库，重连 / 重新入会时沿用 */
+if (!memberColumns.includes('muted')) {
+  db.exec('ALTER TABLE meeting_members ADD COLUMN muted INTEGER NOT NULL DEFAULT 0')
 }
 
 /* 旧库升级：录音改成边录边传后需要分片计数与最大分片号 */
@@ -620,6 +625,28 @@ export function getMemberConsent(meetingId, userId) {
     .prepare('SELECT consent_at FROM meeting_members WHERE meeting_id = ? AND user_id = ?')
     .get(String(meetingId), String(userId))
   return row ? row.consent_at || 0 : 0
+}
+
+/* 成员静音状态：主持人静音 / 全员静音后落库，成员自行解除静音时更新 */
+export function setMemberMuted(meetingId, userId, muted) {
+  const result = db
+    .prepare('UPDATE meeting_members SET muted = ? WHERE meeting_id = ? AND user_id = ?')
+    .run(muted ? 1 : 0, String(meetingId), String(userId))
+  return result.changes > 0
+}
+
+export function setAllMembersMuted(meetingId, muted, exceptUserId = '') {
+  const result = db
+    .prepare('UPDATE meeting_members SET muted = ? WHERE meeting_id = ? AND user_id != ?')
+    .run(muted ? 1 : 0, String(meetingId), String(exceptUserId || ''))
+  return result.changes
+}
+
+export function getMemberMuted(meetingId, userId) {
+  const row = db
+    .prepare('SELECT muted FROM meeting_members WHERE meeting_id = ? AND user_id = ?')
+    .get(String(meetingId), String(userId))
+  return row ? Boolean(row.muted) : false
 }
 
 /* 结束与掉线规则的巡检对象：所有进行中的会议 */
@@ -1247,30 +1274,41 @@ export function searchSegmentsForUser(userId, query, { limit = 20, offset = 0 } 
   const cap = Math.min(50, Math.max(1, Math.floor(Number(limit) || 20)))
   const off = Math.max(0, Math.floor(Number(offset) || 0))
   const visible = `(m.owner_id IS NULL OR m.owner_id = ? OR EXISTS (SELECT 1 FROM meeting_members mm WHERE mm.meeting_id = m.id AND mm.user_id = ?))`
-  let from = ''
-  let where = ''
-  let params = []
-  if ([...q].length >= 3) {
-    const match = `"${q.replace(/"/g, '""')}"`
-    from = 'segment_fts JOIN meetings m ON m.id = segment_fts.meeting_id JOIN segments s ON s.id = segment_fts.segment_id'
-    where = `segment_fts MATCH ? AND m.status != 'expired' AND ${visible}`
-    params = [match, userId, userId]
-  } else {
-    from = 'segments s JOIN meetings m ON m.id = s.meeting_id'
-    where = `instr(s.body, ?) > 0 AND m.status != 'expired' AND ${visible}`
-    params = [q, userId, userId]
+  /* 与索引同一口径的有效文本：定稿 > 会后校正 > 实时识别；短词按它匹配，避免命中 JSON 字段名 */
+  const effective = `COALESCE(NULLIF(json_extract(s.body, '$.final'), ''), NULLIF(json_extract(s.body, '$.post'), ''), json_extract(s.body, '$.realtime'), '')`
+  const runQuery = (useFts) => {
+    const from = useFts
+      ? 'segment_fts JOIN meetings m ON m.id = segment_fts.meeting_id JOIN segments s ON s.id = segment_fts.segment_id'
+      : 'segments s JOIN meetings m ON m.id = s.meeting_id'
+    const where = useFts
+      ? `segment_fts MATCH ? AND m.status != 'expired' AND ${visible}`
+      : `instr(lower(${effective}), lower(?)) > 0 AND m.status != 'expired' AND ${visible}`
+    const params = [useFts ? `"${q.replace(/"/g, '""')}"` : q, userId, userId]
+    const total = db.prepare(`SELECT COUNT(*) AS n FROM ${from} WHERE ${where}`).get(...params).n
+    const rows = db
+      .prepare(
+        `SELECT s.id AS segmentId, s.meeting_id AS meetingId, s.body AS body,
+                m.title AS meetingTitle, m.status AS meetingStatus
+         FROM ${from}
+         WHERE ${where}
+         ORDER BY m.seq ASC, s.seq ASC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...params, cap, off)
+    return { total, rows }
   }
-  const total = db.prepare(`SELECT COUNT(*) AS n FROM ${from} WHERE ${where}`).get(...params).n
-  const rows = db
-    .prepare(
-      `SELECT s.id AS segmentId, s.meeting_id AS meetingId, s.body AS body,
-              m.title AS meetingTitle, m.status AS meetingStatus
-       FROM ${from}
-       WHERE ${where}
-       ORDER BY m.seq ASC, s.seq ASC
-       LIMIT ? OFFSET ?`
-    )
-    .all(...params, cap, off)
+  let result
+  if ([...q].length >= 3) {
+    try {
+      result = runQuery(true)
+    } catch (e) {
+      /* 纯符号等特殊查询可能不符合 FTS 语法，退回逐条匹配 */
+      result = runQuery(false)
+    }
+  } else {
+    result = runQuery(false)
+  }
+  const { total, rows } = result
   const items = rows
     .map((row) => {
       let body = {}

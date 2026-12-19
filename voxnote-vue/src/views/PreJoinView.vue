@@ -15,6 +15,8 @@ const route = useRoute()
 const router = useRouter()
 
 const meeting = ref(null)
+/* 会议议程：会前先让参会者知道要讨论什么，会中再进入倒计时 */
+const agenda = ref([])
 const loading = ref(true)
 const error = ref('')
 const joining = ref(false)
@@ -198,13 +200,17 @@ async function load() {
   error.value = ''
   try {
     const id = route.params.id
-    const current = await API.fetchMeeting(id)
+    const [current, agendaData] = await Promise.all([
+      API.fetchMeeting(id),
+      API.fetchAgenda(id).catch(() => ({ items: [] }))
+    ])
     if (current.status === 'ready' || current.status === 'expired') {
       showToast({ message: '这场会议已经结束，可以查看会议记录', tone: 'info' })
       router.replace(`/meetings/${current.id}`)
       return
     }
     meeting.value = current
+    agenda.value = (agendaData && agendaData.items) || []
     activeMeeting.set(current.id)
     recordOnJoin.value = current.recording !== false
     captionOnJoin.value = current.captions !== false
@@ -416,10 +422,52 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </FpCard>
+
+    <FpCard v-if="agenda.length" class="glass-card agenda-preview reveal" :bordered="false" shadow="never">
+      <div class="card-head">
+        <div>
+          <h2>会议议程</h2>
+          <p>会中会按议题显示倒计时，由主持人切换当前议题</p>
+        </div>
+        <span class="meeting-count">{{ agenda.length }} 项</span>
+      </div>
+      <div class="agenda-preview-list">
+        <div v-for="(item, index) in agenda" :key="item.id || index" class="agenda-preview-item">
+          <span class="agenda-preview-no mono">{{ index + 1 }}</span>
+          <strong>{{ item.title }}</strong>
+          <span class="agenda-preview-min">{{ item.durationMin }} 分钟</span>
+        </div>
+      </div>
+    </FpCard>
   </div>
 </template>
 
 <style scoped>
+.agenda-preview { grid-column: 1 / -1; }
+.agenda-preview-list { display: flex; flex-direction: column; }
+.agenda-preview-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--color-border);
+  font-size: 13px;
+}
+.agenda-preview-item:last-child { border-bottom: 0; }
+.agenda-preview-no {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgba(10, 132, 255, 0.12);
+  color: var(--color-accent, #0a84ff);
+  font-size: 11px;
+}
+.agenda-preview-item strong { flex: 1; min-width: 0; font-weight: 600; }
+.agenda-preview-min { flex-shrink: 0; font-size: 11.5px; color: var(--color-text-tertiary); }
 .consent-row { margin-top: 14px; }
 .consent-label {
   display: flex;

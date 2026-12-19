@@ -64,11 +64,12 @@ async function refreshMinutes() {
     minutesStale.value = Boolean(data.stale)
     minutesHasText.value = Boolean(data.hasText)
     aiInfo.value = data.ai || null
+    /* 纪要成功或失败后章节任务都还在跑（失败时走规则兜底），空列表就补拉几次 */
     if (
       minutes.value &&
-      minutes.value.status === 'ready' &&
+      ['ready', 'failed'].includes(minutes.value.status) &&
       !chapters.value.length &&
-      chapterTries < 4
+      chapterTries < 15
     ) {
       chapterTries += 1
       chapterTimer = window.setTimeout(() => loadChapters(id), 2000)
@@ -86,9 +87,9 @@ async function loadChapters(id) {
     chapters.value = (data && data.chapters) || []
     if (
       !chapters.value.length &&
-      chapterTries < 4 &&
+      chapterTries < 15 &&
       minutes.value &&
-      minutes.value.status === 'ready'
+      ['ready', 'failed'].includes(minutes.value.status)
     ) {
       chapterTries += 1
       chapterTimer = window.setTimeout(() => loadChapters(id), 2500)
@@ -168,6 +169,8 @@ async function regenerateMinutes() {
   if (minutesBusy.value || !meeting.value) return
   minutesBusy.value = true
   chapterTries = 0
+  /* 重新生成会同时重切章节：先清空旧章节，任务完成后由轮询补拉新结果 */
+  chapters.value = []
   try {
     const data = await API.generateMinutes(meeting.value.id)
     minutes.value = data.minutes || minutes.value
