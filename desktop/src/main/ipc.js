@@ -9,7 +9,7 @@ import { basename, join } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createHash, randomUUID } from 'node:crypto'
-import { rankDownloadCandidates, resolveUpdate, UPDATE_CDN_BASE, UPDATE_REPO } from './update.js'
+import { rankDownloadCandidates, resolveUpdate, UPDATE_CDN_BASE, UPDATE_CNB_REPO, UPDATE_REPO } from './update.js'
 import { getMainWindow, hideMainWindowToTray } from './window.js'
 import { handleApiRequest } from './api.js'
 import { getMediaStatus } from './permissions.js'
@@ -275,7 +275,7 @@ export function registerIpc() {
 
   ipcMain.handle('media:status', () => getMediaStatus())
 
-  /* 检查更新：并发读取 GitHub / Cloudflare 下载代理 / 自建接口服务的 update.json，取版本最高者；
+  /* 检查更新：并发读取 CNB / GitHub / Cloudflare 下载代理 / 自建接口服务的 update.json，取版本最高者（同版本优先 CNB）；
    * 结果里的 url / sha256 / 候选下载源缓存为 pendingUpdate，下面的安装只认这一份记录 */
   ipcMain.handle('update:check', async (_event, baseUrl) => {
     const result = await resolveUpdate({
@@ -283,6 +283,7 @@ export function registerIpc() {
       baseUrl,
       repo: process.env.VOXNOTE_UPDATE_REPO || UPDATE_REPO,
       cdnBase: process.env.VOXNOTE_UPDATE_CDN || UPDATE_CDN_BASE,
+      cnbRepo: process.env.VOXNOTE_UPDATE_CNB || UPDATE_CNB_REPO,
       fetchImpl: updateFetch
     })
     /* url / sha256 / 候选下载源都缓存在主进程，安装时只认这一份记录 */
@@ -292,7 +293,7 @@ export function registerIpc() {
     return result
   })
 
-  /* 下载安装包：先测速选出最快的候选源（GitHub / Cloudflare 代理），逐个尝试并在每个源下载后校验 SHA-256，
+  /* 下载安装包：先探测所有候选源（CNB 探测成功时优先，其余按测速排序：GitHub / Cloudflare 代理），逐个尝试并在每个源下载后校验 SHA-256，
    * 校验通过才交给系统安装；全程通过 update:progress 向设置页推送阶段、进度与速度；全部失败时删除临时文件并报错 */
   ipcMain.handle('update:install', async (event, url) => {
     const target = String(url || '')
