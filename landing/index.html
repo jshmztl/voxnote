@@ -4,30 +4,27 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>声笺 VoxNote · 把会议的声音，写成能改的文稿</title>
-<meta name="description" content="声笺 VoxNote 是桌面端语音会议工具：逐人分轨录音、本机实时字幕、会后合流回放与时间轴校对，完事直接导出 SRT / ASS / PNG。识别全部在主持人电脑上完成。" />
+<meta name="description" content="声笺 VoxNote 是桌面端语音会议工具：逐人分轨录音、主持人本机实时字幕、会后合流回放与时间轴校对，完事直接导出 SRT / ASS / PNG。识别全部在主持人电脑上完成。" />
 <meta name="theme-color" content="#070a10" />
-<meta property="og:title" content="声笺 VoxNote · 会议录音与字幕工作台" />
+<meta property="og:title" content="声笺 VoxNote · 把会议的声音，写成能改的文稿" />
 <meta property="og:description" content="逐人分轨录音、本机实时字幕、合流回放、时间轴校对，导出 SRT / ASS / PNG。" />
 <meta property="og:type" content="website" />
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23070a10'/%3E%3Cg fill='%232e8bff'%3E%3Crect x='15' y='26' width='5' height='12' rx='2.5'/%3E%3Crect x='25' y='18' width='5' height='28' rx='2.5'/%3E%3Crect x='35' y='22' width='5' height='20' rx='2.5'/%3E%3Crect x='45' y='28' width='5' height='8' rx='2.5' fill='%2335d6b0'/%3E%3C/g%3E%3C/svg%3E" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23070a10'/%3E%3Cg fill='%232e8bff'%3E%3Crect x='14' y='26' width='5' height='12' rx='2.5'/%3E%3Crect x='24' y='18' width='5' height='28' rx='2.5'/%3E%3Crect x='34' y='21' width='5' height='22' rx='2.5'/%3E%3Crect x='44' y='28' width='5' height='8' rx='2.5' fill='%2335d6b0'/%3E%3C/g%3E%3C/svg%3E" />
 <style>
-  /* ============ 基础与设计变量 ============ */
+  /* ============ 设计变量与基础 ============ */
   :root {
     --ink: #070a10;
     --ink-2: #0b1018;
-    --panel: rgba(255, 255, 255, 0.035);
-    --panel-strong: rgba(255, 255, 255, 0.06);
     --line: rgba(255, 255, 255, 0.09);
     --line-soft: rgba(255, 255, 255, 0.055);
     --text: #eef3fa;
     --text-2: #a7b3c4;
     --text-3: #6d7a8c;
     --blue: #2e8bff;
-    --blue-soft: rgba(46, 139, 255, 0.14);
+    --blue-2: #59b0ff;
+    --indigo: #7c8cff;
     --teal: #35d6b0;
     --warm: #ffb35c;
-    --radius: 18px;
-    --radius-sm: 12px;
     --max: 1180px;
     --font: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
     --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, "Liberation Mono", monospace;
@@ -47,16 +44,18 @@
     text-rendering: optimizeLegibility;
     overflow-x: hidden;
   }
+  /* 多层弥散光晕 + 顶部网格，解决“死黑”背景 */
   body::before {
-    /* 极细网格 + 两处克制光晕，撑起深色空间感 */
     content: "";
     position: fixed;
     inset: 0;
-    z-index: -1;
+    z-index: -2;
     background:
-      radial-gradient(900px 520px at 82% -8%, rgba(46, 139, 255, 0.18), transparent 68%),
-      radial-gradient(720px 420px at 6% 12%, rgba(53, 214, 176, 0.07), transparent 70%),
-      linear-gradient(180deg, #070a10 0%, #070a10 42%, #060910 100%);
+      radial-gradient(920px 560px at 84% -6%, rgba(46, 139, 255, 0.22), transparent 66%),
+      radial-gradient(760px 520px at 2% 6%, rgba(53, 214, 176, 0.10), transparent 70%),
+      radial-gradient(680px 460px at 64% 42%, rgba(124, 140, 255, 0.07), transparent 72%),
+      radial-gradient(820px 520px at 18% 90%, rgba(46, 139, 255, 0.07), transparent 70%),
+      linear-gradient(180deg, #070a10 0%, #070a10 46%, #060910 100%);
   }
   body::after {
     content: "";
@@ -64,12 +63,13 @@
     inset: 0;
     z-index: -1;
     pointer-events: none;
-    opacity: 0.5;
+    opacity: 0.42;
     background-image:
-      linear-gradient(rgba(255, 255, 255, 0.028) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(255, 255, 255, 0.028) 1px, transparent 1px);
+      linear-gradient(rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
     background-size: 72px 72px;
-    mask-image: radial-gradient(1200px 700px at 50% 0%, #000 20%, transparent 85%);
+    -webkit-mask-image: radial-gradient(1200px 720px at 50% 0%, #000 18%, transparent 86%);
+    mask-image: radial-gradient(1200px 720px at 50% 0%, #000 18%, transparent 86%);
   }
   a { color: inherit; text-decoration: none; }
   img { max-width: 100%; display: block; }
@@ -78,326 +78,583 @@
 
   .wrap { width: min(var(--max), calc(100% - 48px)); margin-inline: auto; }
   .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
-  .skip {
-    position: absolute; left: -999px; top: 8px; z-index: 100;
-    background: var(--blue); color: #fff; padding: 8px 14px; border-radius: 8px;
-  }
+  .skip { position: absolute; left: -999px; top: 8px; z-index: 100; background: var(--blue); color: #fff; padding: 8px 14px; border-radius: 8px; }
   .skip:focus { left: 16px; }
 
   /* ============ 顶栏 ============ */
   header.site {
-    position: sticky; top: 0; z-index: 50;
-    backdrop-filter: blur(18px) saturate(140%);
-    background: rgba(7, 10, 16, 0.72);
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    backdrop-filter: blur(20px) saturate(150%);
+    -webkit-backdrop-filter: blur(20px) saturate(150%);
+    background: rgba(7, 10, 16, 0.66);
     border-bottom: 1px solid var(--line-soft);
   }
-  .nav {
-    height: 66px;
-    display: flex; align-items: center; gap: 28px;
-  }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.01em; }
-  .brand svg { width: 30px; height: 30px; flex: none; }
-  .brand small {
-    font-family: var(--mono); font-size: 11px; font-weight: 500;
-    color: var(--text-3); letter-spacing: 0.14em; text-transform: uppercase;
-  }
-  .nav-links { display: flex; gap: 24px; margin-left: auto; }
-  .nav-links a { font-size: 14px; color: var(--text-2); transition: color 0.2s var(--ease); }
+  .nav { height: 66px; display: flex; align-items: center; gap: 28px; }
+  .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.01em; font-size: 17px; }
+  .brand svg { width: 30px; height: 30px; flex: none; filter: drop-shadow(0 4px 12px rgba(46, 139, 255, 0.35)); }
+  .brand small { font-family: var(--mono); font-size: 11px; font-weight: 500; color: var(--text-3); letter-spacing: 0.14em; text-transform: uppercase; }
+  .nav-links { display: flex; gap: 26px; margin-left: auto; }
+  .nav-links a { position: relative; font-size: 14px; color: var(--text-2); transition: color 0.2s var(--ease); }
   .nav-links a:hover { color: var(--text); }
+  .nav-links a::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -6px;
+    height: 1px;
+    border-radius: 2px;
+    background: linear-gradient(90deg, var(--blue), var(--teal));
+    transform: scaleX(0);
+    transform-origin: left;
+    transition: transform 0.25s var(--ease);
+  }
+  .nav-links a:hover::after { transform: scaleX(1); }
   .nav-cta {
-    font-size: 14px; font-weight: 600; padding: 9px 16px; border-radius: 999px;
-    background: var(--blue); color: #fff; box-shadow: 0 6px 22px rgba(46, 139, 255, 0.28);
+    font-size: 14px;
+    font-weight: 600;
+    padding: 9px 18px;
+    border-radius: 999px;
+    background: linear-gradient(135deg, var(--blue), #1f6fe6);
+    color: #fff;
+    box-shadow: 0 6px 22px rgba(46, 139, 255, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.25);
     transition: transform 0.2s var(--ease), box-shadow 0.2s var(--ease);
   }
-  .nav-cta:hover { transform: translateY(-1px); box-shadow: 0 10px 26px rgba(46, 139, 255, 0.36); }
+  .nav-cta:hover { transform: translateY(-1px); box-shadow: 0 12px 28px rgba(46, 139, 255, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.25); }
+
+  /* ============ 邀请横幅（?join= 时显示） ============ */
+  .join-banner {
+    display: none;
+    border-bottom: 1px solid rgba(46, 139, 255, 0.25);
+    background: linear-gradient(90deg, rgba(46, 139, 255, 0.16), rgba(53, 214, 176, 0.08));
+  }
+  .join-banner.on { display: block; }
+  .join-banner .wrap { display: flex; align-items: center; gap: 14px; padding: 12px 0; flex-wrap: wrap; }
+  .join-banner strong { font-size: 12px; font-family: var(--mono); letter-spacing: 0.12em; color: var(--blue-2); }
+  .join-banner b { font-family: var(--mono); font-size: 19px; letter-spacing: 0.08em; }
+  .join-banner small { color: var(--text-2); font-size: 13px; }
+  .join-banner button {
+    margin-left: auto;
+    border: 1px solid rgba(89, 176, 255, 0.45);
+    background: rgba(46, 139, 255, 0.2);
+    color: #d6e8ff;
+    padding: 6px 14px;
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .join-banner button:hover { background: rgba(46, 139, 255, 0.32); }
 
   /* ============ Hero ============ */
-  .hero { padding: 76px 0 40px; }
-  .hero-grid {
-    display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
-    gap: 56px; align-items: center;
-  }
+  .hero { position: relative; padding: 84px 0 30px; }
+  .hero-grid { display: grid; grid-template-columns: minmax(0, 1.04fr) minmax(0, 0.96fr); gap: 54px; align-items: center; }
   .eyebrow {
-    display: inline-flex; align-items: center; gap: 10px;
-    font-family: var(--mono); font-size: 11.5px; letter-spacing: 0.18em;
-    text-transform: uppercase; color: var(--text-3);
-    padding: 6px 12px; border: 1px solid var(--line); border-radius: 999px;
-    background: rgba(255, 255, 255, 0.02);
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: var(--text-2);
+    padding: 6px 14px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.03);
   }
-  .eyebrow i {
-    width: 6px; height: 6px; border-radius: 50%; background: var(--teal);
-    box-shadow: 0 0 12px var(--teal);
+  .eyebrow i { width: 6px; height: 6px; border-radius: 50%; background: var(--teal); box-shadow: 0 0 12px var(--teal); }
+  h1 { margin: 24px 0 18px; font-size: clamp(40px, 5.4vw, 66px); line-height: 1.1; letter-spacing: -0.025em; font-weight: 800; }
+  h1 .grad {
+    background: linear-gradient(100deg, #6fc0ff 0%, #2e8bff 46%, #35d6b0 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    -webkit-text-fill-color: transparent;
   }
-  h1 {
-    margin: 22px 0 18px;
-    font-size: clamp(38px, 5.2vw, 62px);
-    line-height: 1.14; letter-spacing: -0.02em; font-weight: 700;
-  }
-  h1 em { font-style: normal; color: var(--blue); }
-  .hero p.lead {
-    margin: 0; max-width: 34em; color: var(--text-2); font-size: 17px;
-  }
+  .hero p.lead { margin: 0; max-width: 33em; color: var(--text-2); font-size: 16.5px; }
   .hero-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 30px; }
   .btn {
-    display: inline-flex; align-items: center; justify-content: center; gap: 9px;
-    height: 48px; padding: 0 22px; border-radius: 12px; font-size: 15px; font-weight: 600;
-    border: 1px solid transparent; cursor: pointer; transition: all 0.2s var(--ease);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    height: 50px;
+    padding: 0 24px;
+    border-radius: 14px;
+    font-size: 15px;
+    font-weight: 600;
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: transform 0.2s var(--ease), box-shadow 0.2s var(--ease), background 0.2s var(--ease), border-color 0.2s var(--ease);
   }
-  .btn svg { width: 17px; height: 17px; }
-  .btn-primary { background: var(--blue); color: #fff; box-shadow: 0 10px 30px rgba(46, 139, 255, 0.3); }
-  .btn-primary:hover { transform: translateY(-2px); box-shadow: 0 16px 36px rgba(46, 139, 255, 0.38); }
-  .btn-ghost { background: rgba(255, 255, 255, 0.03); border-color: var(--line); color: var(--text); }
-  .btn-ghost:hover { background: rgba(255, 255, 255, 0.07); border-color: rgba(255, 255, 255, 0.18); }
-  .hero-facts {
-    display: flex; flex-wrap: wrap; gap: 8px 22px; margin-top: 22px;
-    font-size: 13px; color: var(--text-3);
+  .btn svg { width: 17px; height: 17px; flex: none; }
+  .btn-primary {
+    background: linear-gradient(135deg, #3d98ff 0%, #1f6fe6 100%);
+    color: #fff;
+    box-shadow: 0 12px 32px rgba(46, 139, 255, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.28);
   }
+  .btn-primary:hover { transform: translateY(-2px); box-shadow: 0 18px 40px rgba(46, 139, 255, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.28); }
+  .btn-ghost { background: rgba(255, 255, 255, 0.035); border-color: var(--line); color: var(--text); }
+  .btn-ghost:hover { background: rgba(255, 255, 255, 0.08); border-color: rgba(255, 255, 255, 0.2); transform: translateY(-2px); }
+  .hero-facts { display: flex; flex-wrap: wrap; gap: 8px 22px; margin-top: 24px; font-size: 13px; color: var(--text-3); }
   .hero-facts span { display: inline-flex; align-items: center; gap: 7px; }
-  .hero-facts span::before {
-    content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--teal);
-  }
+  .hero-facts span::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--teal); box-shadow: 0 0 8px rgba(53, 214, 176, 0.7); }
 
-  /* 分轨演示卡：Hero 右侧的主视觉，用产品自己的语言（波形 + 分轨）而不是通用插画 */
+  /* Hero 右侧主视觉：仿真产品窗口（分轨波形 + 实时字幕 + 播放控制） */
+  .hero-visual { position: relative; min-width: 0; }
+  .hero-visual::before {
+    content: "";
+    position: absolute;
+    inset: 8% -8% -10% -8%;
+    z-index: -1;
+    pointer-events: none;
+    background:
+      radial-gradient(58% 52% at 70% 32%, rgba(46, 139, 255, 0.28), transparent 70%),
+      radial-gradient(46% 44% at 18% 88%, rgba(53, 214, 176, 0.16), transparent 70%);
+    filter: blur(34px);
+  }
   .mix-demo {
     position: relative;
-    border: 1px solid var(--line);
+    border: 1px solid transparent;
     border-radius: 22px;
-    background: linear-gradient(165deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.015) 55%);
-    padding: 20px 20px 18px;
-    box-shadow: 0 30px 80px rgba(0, 0, 0, 0.45);
+    background:
+      linear-gradient(165deg, rgba(18, 26, 40, 0.92), rgba(10, 15, 24, 0.94)) padding-box,
+      linear-gradient(140deg, rgba(89, 176, 255, 0.6), rgba(255, 255, 255, 0.08) 34%, rgba(53, 214, 176, 0.42) 70%, rgba(124, 140, 255, 0.55)) border-box;
+    padding: 16px 18px 14px;
+    box-shadow: 0 34px 90px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   }
-  .mix-demo::before {
-    content: "";
-    position: absolute; inset: -1px; border-radius: 22px; pointer-events: none;
-    background: linear-gradient(140deg, rgba(46, 139, 255, 0.5), transparent 42%, transparent 62%, rgba(53, 214, 176, 0.35));
-    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-    -webkit-mask-composite: xor; mask-composite: exclude;
-    padding: 1px;
-  }
-  .mix-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
-  .mix-head strong { font-size: 13.5px; font-weight: 600; letter-spacing: 0.01em; }
-  .mix-head span { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
-  .mix-row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
-  .mix-who {
-    width: 62px; flex: none; display: flex; align-items: center; gap: 7px;
-    font-size: 12px; color: var(--text-2);
-  }
-  .mix-who b {
-    width: 20px; height: 20px; border-radius: 50%; flex: none;
-    display: grid; place-items: center; font-size: 10px; font-weight: 600; color: #04121f;
-    background: var(--c, var(--blue));
-  }
+  .mix-top { display: flex; align-items: center; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--line-soft); }
+  .mix-dots { display: flex; gap: 6px; flex: none; }
+  .mix-dots i { width: 9px; height: 9px; border-radius: 50%; background: rgba(255, 255, 255, 0.16); }
+  .mix-dots i:nth-child(1) { background: rgba(255, 95, 86, 0.8); }
+  .mix-dots i:nth-child(2) { background: rgba(255, 189, 46, 0.82); }
+  .mix-dots i:nth-child(3) { background: rgba(48, 209, 88, 0.78); }
+  .mix-demo { min-width: 0; }
+  .mix-top strong { flex: 1; min-width: 0; font-size: 13.5px; font-weight: 600; letter-spacing: 0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mix-time { margin-left: auto; font-size: 12px; color: var(--text-2); white-space: nowrap; }
+  .mix-rows { display: grid; gap: 10px; padding: 14px 0 10px; }
+  .mix-row { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 12px; align-items: center; }
+  .mix-who { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-2); white-space: nowrap; }
+  .mix-who b { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 700; color: #061021; background: var(--c); flex: none; }
+  .mix-eq { display: inline-flex; align-items: flex-end; gap: 2px; height: 11px; margin-left: auto; }
+  .mix-eq i { width: 2.5px; border-radius: 2px; background: var(--c); transform-origin: bottom; animation: eq 0.9s ease-in-out infinite; }
+  .mix-eq i:nth-child(1) { height: 6px; animation-delay: -0.2s; }
+  .mix-eq i:nth-child(2) { height: 11px; animation-delay: -0.5s; }
+  .mix-eq i:nth-child(3) { height: 8px; animation-delay: -0.05s; }
   .mix-track {
-    position: relative; flex: 1; height: 26px; border-radius: 7px;
-    background: rgba(255, 255, 255, 0.035); overflow: hidden;
+    position: relative;
+    height: 46px;
+    border-radius: 10px;
+    border: 1px solid var(--line-soft);
+    background: linear-gradient(90deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.015));
+    overflow: hidden;
   }
-  .mix-track svg { position: absolute; inset: 6px 8px; width: calc(100% - 16px); height: calc(100% - 12px); }
-  .mix-track svg path { fill: none; stroke: var(--c, var(--blue)); stroke-width: 1.6; opacity: 0.85; }
-  .mix-playhead {
-    position: absolute; top: 0; bottom: 0; left: 46%; width: 2px;
-    background: linear-gradient(180deg, var(--teal), rgba(53, 214, 176, 0.2));
-    box-shadow: 0 0 14px rgba(53, 214, 176, 0.7);
+  .mix-row.on .mix-track { border-color: rgba(46, 139, 255, 0.42); box-shadow: 0 0 0 1px rgba(46, 139, 255, 0.14), 0 8px 24px rgba(46, 139, 255, 0.12); }
+  .mix-track svg { width: 100%; height: 100%; display: block; }
+  .mix-track path.wave { fill: none; stroke: var(--c); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; filter: drop-shadow(0 0 4px var(--c)); }
+  .mix-playhead { position: absolute; top: 0; bottom: 0; left: 36%; width: 1.5px; background: linear-gradient(180deg, transparent, #fff 28%, #fff 72%, transparent); box-shadow: 0 0 8px rgba(255, 255, 255, 0.8); animation: sweep 11s ease-in-out infinite alternate; }
+  .mix-caption {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    margin: 0 0 12px;
+    padding: 9px 12px;
+    border-radius: 12px;
+    border: 1px solid rgba(46, 139, 255, 0.22);
+    background: rgba(46, 139, 255, 0.09);
+    font-size: 12.5px;
+    color: #dbe9ff;
   }
-  .mix-foot {
-    display: flex; align-items: center; justify-content: space-between;
-    margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line-soft);
-    font-family: var(--mono); font-size: 11px; color: var(--text-3);
+  .mix-caption b { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font-size: 10.5px; font-weight: 700; background: var(--blue); color: #fff; flex: none; }
+  .mix-caption em { font-style: normal; color: var(--blue-2); font-weight: 600; flex: none; }
+  .mix-caption .txt { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mix-caption .caret { width: 1.5px; height: 13px; background: var(--blue-2); flex: none; animation: blink 1.1s steps(2) infinite; }
+  .mix-transport { display: flex; align-items: center; gap: 10px; padding-top: 10px; border-top: 1px solid var(--line-soft); }
+  .t-play { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; background: linear-gradient(135deg, #3d98ff, #1f6fe6); color: #fff; box-shadow: 0 4px 14px rgba(46, 139, 255, 0.4); flex: none; }
+  .t-play svg { width: 12px; height: 12px; }
+  .t-progress { position: relative; flex: 1; height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.09); }
+  .t-progress i { position: absolute; top: 0; bottom: 0; left: 0; width: 34%; border-radius: 999px; background: linear-gradient(90deg, var(--blue), var(--teal)); }
+  .t-progress b { position: absolute; left: 34%; top: 50%; width: 10px; height: 10px; border-radius: 50%; background: #fff; transform: translate(-50%, -50%); box-shadow: 0 0 0 3px rgba(46, 139, 255, 0.3); }
+  .t-chip { font-family: var(--mono); font-size: 11px; color: var(--text-2); padding: 3px 8px; border-radius: 8px; border: 1px solid var(--line-soft); background: rgba(255, 255, 255, 0.03); white-space: nowrap; }
+  .mix-foot { display: flex; justify-content: space-between; gap: 10px; margin-top: 10px; font-size: 11.5px; color: var(--text-3); }
+  .mix-foot b { color: var(--teal); font-weight: 600; }
+  .float-chip {
+    position: absolute;
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 14px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    background: rgba(11, 16, 24, 0.84);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
   }
-  .mix-foot b { color: var(--text-2); font-weight: 500; }
-  .mix-note { margin-top: 12px; font-size: 11.5px; color: var(--text-3); line-height: 1.6; }
-
-  /* ============ 加入会议条 ============ */
+  .float-chip svg { width: 14px; height: 14px; color: var(--teal); flex: none; }
+  .chip-1 { left: -22px; bottom: -50px; animation: chipFloat 6s ease-in-out infinite; }
+  .chip-2 { right: -18px; top: -18px; animation: chipFloat 7.5s ease-in-out infinite reverse; }
+  @keyframes chipFloat { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-7px); } }
+  @keyframes sweep { from { left: 34%; } to { left: 62%; } }
+  @keyframes blink { 50% { opacity: 0; } }
+  @keyframes eq { 0%, 100% { transform: scaleY(0.35); } 50% { transform: scaleY(1); } }
+  /* ============ 邀请条（Hero 底部次级入口） ============ */
   .join-strip {
-    margin: 26px 0 0; padding: 18px 20px; border-radius: var(--radius);
-    border: 1px solid var(--line); background: var(--panel);
-    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px 20px; align-items: center;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px 18px;
+    margin-top: 74px;
+    padding: 14px 18px 14px 20px;
+    border-radius: 16px;
+    border: 1px solid var(--line);
+    background: linear-gradient(90deg, rgba(46, 139, 255, 0.08), rgba(255, 255, 255, 0.025) 42%, rgba(255, 255, 255, 0.02));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
   }
-  .join-strip h2 { margin: 0 0 3px; font-size: 15px; }
-  .join-strip p { margin: 0; font-size: 13px; color: var(--text-3); }
-  .join-form { display: flex; gap: 8px; }
+  .join-icon {
+    width: 38px;
+    height: 38px;
+    border-radius: 12px;
+    display: grid;
+    place-items: center;
+    flex: none;
+    color: var(--blue-2);
+    background: rgba(46, 139, 255, 0.14);
+    border: 1px solid rgba(46, 139, 255, 0.25);
+  }
+  .join-icon svg { width: 18px; height: 18px; }
+  .join-copy { min-width: 0; margin-right: auto; }
+  .join-copy strong { display: block; font-size: 14.5px; font-weight: 600; line-height: 1.4; }
+  .join-copy span { display: block; font-size: 12.5px; color: var(--text-3); line-height: 1.5; margin-top: 2px; }
+  .join-form { display: flex; align-items: center; gap: 8px; }
   .join-form input {
-    width: 208px; height: 42px; padding: 0 14px; border-radius: 10px;
-    background: rgba(255, 255, 255, 0.04); border: 1px solid var(--line);
-    color: var(--text); font-family: var(--mono); font-size: 14px; letter-spacing: 0.02em;
+    height: 40px;
+    width: 190px;
+    padding: 0 14px;
+    border-radius: 11px;
+    border: 1px solid var(--line);
+    background: rgba(5, 8, 13, 0.7);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 13px;
+    letter-spacing: 0.06em;
+    outline: none;
+    transition: border-color 0.2s, box-shadow 0.2s;
   }
-  .join-form input::placeholder { color: var(--text-3); font-family: var(--font); letter-spacing: 0; }
-  .join-form input:focus { border-color: rgba(46, 139, 255, 0.55); outline: none; box-shadow: 0 0 0 3px rgba(46, 139, 255, 0.14); }
-  .join-form button { height: 42px; padding: 0 18px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel-strong); color: var(--text); font-size: 14px; cursor: pointer; transition: background 0.2s var(--ease); }
-  .join-form button:hover { background: rgba(255, 255, 255, 0.1); }
-  .join-hint { grid-column: 1 / -1; font-size: 12.5px; color: var(--warm); min-height: 0; }
+  .join-form input::placeholder { color: var(--text-3); letter-spacing: 0; font-family: var(--font); }
+  .join-form input:focus { border-color: rgba(46, 139, 255, 0.6); box-shadow: 0 0 0 3px rgba(46, 139, 255, 0.16); }
+  .join-form button {
+    height: 40px;
+    padding: 0 18px;
+    border-radius: 11px;
+    border: 1px solid rgba(46, 139, 255, 0.35);
+    background: rgba(46, 139, 255, 0.16);
+    color: #cfe4ff;
+    font-size: 13.5px;
+    font-weight: 600;
+    font-family: inherit;
+    cursor: pointer;
+    transition: background 0.2s var(--ease), border-color 0.2s var(--ease);
+  }
+  .join-form button:hover { background: rgba(46, 139, 255, 0.26); border-color: rgba(46, 139, 255, 0.55); }
+  .join-hint { flex-basis: 100%; margin: -4px 0 0; padding-left: 56px; font-size: 12px; color: var(--text-3); line-height: 1.6; }
   .join-hint:empty { display: none; }
 
-  /* ============ 通用区块 ============ */
-  section { padding: 78px 0; }
-  .section-head { max-width: 640px; margin-bottom: 38px; }
-  .section-kicker {
-    display: block; font-family: var(--mono); font-size: 11px; letter-spacing: 0.2em;
-    text-transform: uppercase; color: var(--blue); margin-bottom: 12px;
-  }
-  h2.title { margin: 0 0 12px; font-size: clamp(26px, 3.4vw, 36px); line-height: 1.24; letter-spacing: -0.015em; }
-  .section-head p { margin: 0; color: var(--text-2); font-size: 15.5px; }
+  /* ============ 通用区块头 ============ */
+  .section { padding-top: 104px; }
+  .section-head { max-width: 720px; margin-bottom: 38px; }
+  .section-kicker { display: inline-flex; align-items: center; gap: 9px; font-family: var(--mono); font-size: 11.5px; letter-spacing: 0.18em; text-transform: uppercase; color: var(--blue-2); }
+  .section-kicker::before { content: ""; width: 22px; height: 1px; background: linear-gradient(90deg, var(--blue), transparent); }
+  .section-head h2 { margin: 14px 0 12px; font-size: clamp(28px, 3.4vw, 40px); line-height: 1.2; letter-spacing: -0.02em; font-weight: 800; }
+  .section-head p { margin: 0; color: var(--text-2); font-size: 15.5px; max-width: 44em; }
 
-  /* 功能：编号条目，两列但不做等宽卡片墙 */
-  .features { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 56px; }
-  .feature { padding: 26px 0; border-top: 1px solid var(--line-soft); }
-  .feature:nth-child(1), .feature:nth-child(2) { border-top-color: rgba(255, 255, 255, 0.14); }
-  .feature-top { display: flex; align-items: baseline; gap: 14px; margin-bottom: 8px; }
-  .feature-idx { font-family: var(--mono); font-size: 12px; color: var(--text-3); letter-spacing: 0.06em; }
-  .feature h3 { margin: 0; font-size: 17.5px; letter-spacing: -0.01em; }
-  .feature p { margin: 0; color: var(--text-2); font-size: 14.5px; }
-  .feature .tag {
-    display: inline-block; margin-top: 10px; font-family: var(--mono); font-size: 10.5px;
-    letter-spacing: 0.08em; text-transform: uppercase; color: var(--teal);
-    border: 1px solid rgba(53, 214, 176, 0.28); border-radius: 999px; padding: 2px 9px;
+  /* ============ 功能特性 ============ */
+  .features { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  .feature {
+    position: relative;
+    padding: 24px 24px 22px;
+    border-radius: 18px;
+    border: 1px solid var(--line-soft);
+    background: linear-gradient(170deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.018));
+    overflow: hidden;
+    transition: transform 0.3s var(--ease), border-color 0.3s var(--ease), box-shadow 0.3s var(--ease);
   }
+  .feature::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: radial-gradient(340px 180px at 12% 0%, rgba(46, 139, 255, 0.14), transparent 70%);
+    opacity: 0;
+    transition: opacity 0.3s var(--ease);
+  }
+  .feature:hover { transform: translateY(-4px); border-color: rgba(89, 176, 255, 0.34); box-shadow: 0 20px 46px rgba(0, 0, 0, 0.38), 0 0 0 1px rgba(46, 139, 255, 0.08); }
+  .feature:hover::before { opacity: 1; }
+  .feature-icon {
+    width: 42px;
+    height: 42px;
+    border-radius: 12px;
+    display: grid;
+    place-items: center;
+    color: #bfe0ff;
+    background: linear-gradient(150deg, rgba(46, 139, 255, 0.28), rgba(46, 139, 255, 0.08));
+    border: 1px solid rgba(89, 176, 255, 0.3);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 8px 20px rgba(15, 50, 110, 0.35);
+  }
+  .feature-icon svg { width: 21px; height: 21px; }
+  .feature-idx { position: absolute; top: 22px; right: 22px; font-family: var(--mono); font-size: 12px; letter-spacing: 0.1em; color: rgba(255, 255, 255, 0.2); }
+  .feature h3 { margin: 18px 0 8px; font-size: 16.5px; font-weight: 700; letter-spacing: 0.005em; }
+  .feature p { margin: 0; font-size: 14px; color: var(--text-2); line-height: 1.75; }
+  .feature .tag { display: inline-block; margin-top: 14px; font-size: 11.5px; color: var(--text-2); padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line-soft); background: rgba(255, 255, 255, 0.03); }
 
-  /* ============ 截图 ============ */
-  .shots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 26px; }
-  .shot {
-    margin: 0; border: 1px solid var(--line); border-radius: var(--radius);
-    background: rgba(255, 255, 255, 0.02); overflow: hidden;
-    transition: transform 0.35s var(--ease), border-color 0.35s var(--ease);
+  /* ============ 数据亮点带 ============ */
+  .stats-band {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    margin-top: 26px;
+    padding: 6px;
+    border-radius: 20px;
+    border: 1px solid var(--line-soft);
+    background: linear-gradient(120deg, rgba(46, 139, 255, 0.08), rgba(255, 255, 255, 0.025) 40%, rgba(53, 214, 176, 0.06));
   }
-  .shot:hover { transform: translateY(-3px); border-color: rgba(255, 255, 255, 0.16); }
+  .stat { padding: 24px 20px 22px 26px; }
+  .stat + .stat { border-left: 1px solid var(--line-soft); }
+  .stat strong {
+    display: block;
+    font-size: 30px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    line-height: 1.2;
+    background: linear-gradient(120deg, #bfe0ff, #59b0ff 55%, #35d6b0);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    -webkit-text-fill-color: transparent;
+  }
+  .stat span { display: block; margin-top: 6px; font-size: 12.5px; color: var(--text-2); line-height: 1.5; }
+
+  /* ============ 界面截图 ============ */
+  .shots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+  .shot { margin: 0; cursor: zoom-in; }
   .shot.wide { grid-column: 1 / -1; }
-  .shot img { width: 100%; height: auto; }
-  .shot figcaption {
-    display: flex; align-items: center; justify-content: space-between; gap: 14px;
-    padding: 12px 16px; border-top: 1px solid var(--line-soft);
-    font-size: 13px; color: var(--text-2);
+  .shot-frame {
+    position: relative;
+    border-radius: 16px;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.03);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.42);
+    transition: transform 0.35s var(--ease), border-color 0.3s var(--ease), box-shadow 0.35s var(--ease);
   }
-  .shot figcaption span { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+  .shot:hover .shot-frame {
+    transform: translateY(-4px);
+    border-color: rgba(89, 176, 255, 0.4);
+    box-shadow: 0 30px 70px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(46, 139, 255, 0.15), 0 0 44px rgba(46, 139, 255, 0.12);
+  }
+  .shot-bar { display: flex; align-items: center; gap: 7px; height: 34px; padding: 0 14px; background: rgba(255, 255, 255, 0.04); border-bottom: 1px solid var(--line-soft); }
+  .shot-bar i { width: 8px; height: 8px; border-radius: 50%; background: rgba(255, 255, 255, 0.16); }
+  .shot-bar i:nth-child(1) { background: rgba(255, 95, 86, 0.7); }
+  .shot-bar i:nth-child(2) { background: rgba(255, 189, 46, 0.75); }
+  .shot-bar i:nth-child(3) { background: rgba(48, 209, 88, 0.7); }
+  .shot-bar em { margin-left: 10px; font-style: normal; font-size: 11.5px; color: var(--text-3); font-family: var(--mono); letter-spacing: 0.04em; }
+  .shot-frame img { width: 100%; height: auto; transition: transform 0.5s var(--ease); }
+  .shot:hover .shot-frame img { transform: scale(1.015); }
+  .shot figcaption { padding: 12px 4px 0; display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 10px; font-size: 13.5px; color: var(--text-2); }
+  .shot figcaption b { color: var(--text); font-weight: 600; font-size: 14.5px; }
+  .shot figcaption span { font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; color: var(--text-3); }
 
-  /* ============ 流程 ============ */
-  .flow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 18px; counter-reset: step; }
-  .flow-step { position: relative; padding: 20px 18px 18px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--panel); }
-  .flow-step::before {
-    counter-increment: step; content: "0" counter(step);
-    font-family: var(--mono); font-size: 11px; color: var(--blue); letter-spacing: 0.12em;
+  /* 截图灯箱 */
+  .lightbox {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    display: grid;
+    place-items: center;
+    padding: 4vh 4vw;
+    background: rgba(3, 6, 11, 0.88);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 0.25s var(--ease), visibility 0.25s var(--ease);
+    cursor: zoom-out;
   }
-  .flow-step h3 { margin: 8px 0 6px; font-size: 15px; }
-  .flow-step p { margin: 0; font-size: 13px; color: var(--text-2); }
+  .lightbox.open { opacity: 1; visibility: visible; }
+  .lightbox figure { margin: 0; display: flex; flex-direction: column; align-items: center; max-width: 100%; }
+  .lightbox img { max-width: 100%; max-height: 84vh; border-radius: 14px; border: 1px solid rgba(255, 255, 255, 0.16); box-shadow: 0 40px 100px rgba(0, 0, 0, 0.7); }
+  .lightbox figcaption { margin-top: 14px; font-size: 13px; color: var(--text-2); text-align: center; }
+  /* ============ 流程 ============ */
+  .flow { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+  .flow::before {
+    content: "";
+    position: absolute;
+    top: 25px;
+    left: 8%;
+    right: 8%;
+    height: 1px;
+    background: linear-gradient(90deg, transparent, rgba(89, 176, 255, 0.5) 18%, rgba(53, 214, 176, 0.5) 82%, transparent);
+  }
+  .flow-step { position: relative; padding: 0 6px; }
+  .flow-num {
+    position: relative;
+    z-index: 1;
+    width: 50px;
+    height: 50px;
+    border-radius: 16px;
+    display: grid;
+    place-items: center;
+    font-family: var(--mono);
+    font-size: 14px;
+    font-weight: 700;
+    color: #dff0ff;
+    background: linear-gradient(150deg, #16365f, #0d1b2e);
+    border: 1px solid rgba(89, 176, 255, 0.4);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  }
+  .flow-step h3 { margin: 18px 0 6px; font-size: 16px; font-weight: 700; }
+  .flow-step p { margin: 0; font-size: 13.5px; color: var(--text-2); line-height: 1.75; }
 
   /* ============ 下载 ============ */
   .download {
-    display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.75fr);
-    gap: 40px; align-items: center;
-    padding: 34px; border: 1px solid var(--line); border-radius: 24px;
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+    gap: 40px;
+    padding: 42px 44px;
+    border-radius: 26px;
+    border: 1px solid transparent;
     background:
-      radial-gradient(600px 220px at 12% 0%, rgba(46, 139, 255, 0.16), transparent 70%),
-      linear-gradient(150deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.012));
+      linear-gradient(155deg, rgba(20, 28, 43, 0.94), rgba(9, 13, 21, 0.96) 55%, rgba(13, 22, 36, 0.94)) padding-box,
+      linear-gradient(140deg, rgba(89, 176, 255, 0.6), rgba(255, 255, 255, 0.08) 32%, rgba(53, 214, 176, 0.35) 68%, rgba(124, 140, 255, 0.5)) border-box;
+    box-shadow: 0 34px 90px rgba(0, 0, 0, 0.5);
+    overflow: hidden;
   }
-  .download h2 { margin: 0 0 10px; font-size: clamp(24px, 3vw, 32px); letter-spacing: -0.015em; }
-  .download p { margin: 0 0 22px; color: var(--text-2); font-size: 15px; max-width: 34em; }
-  .download .btn { width: 100%; max-width: 320px; }
-  .download-meta { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 6px 18px; font-family: var(--mono); font-size: 11.5px; color: var(--text-3); }
-  .download-side { border-left: 1px solid var(--line-soft); padding-left: 32px; }
-  .download-side div + div { margin-top: 14px; }
-  .download-side dt { font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--text-3); font-family: var(--mono); }
-  .download-side dd { margin: 3px 0 0; font-size: 13.5px; color: var(--text-2); }
+  .download::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(520px 300px at 88% 0%, rgba(46, 139, 255, 0.22), transparent 70%),
+      radial-gradient(420px 280px at 0% 100%, rgba(53, 214, 176, 0.1), transparent 70%);
+  }
+  .download > * { position: relative; }
+  .dl-main h2 { margin: 12px 0 10px; font-size: clamp(26px, 3vw, 36px); font-weight: 800; letter-spacing: -0.02em; line-height: 1.2; }
+  .dl-main p { margin: 0; color: var(--text-2); font-size: 14.5px; max-width: 36em; }
+  .dl-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; margin-top: 26px; }
+  .btn-download { height: 56px; padding: 0 30px; border-radius: 16px; font-size: 16px; }
+  .dl-meta { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 14px; font-size: 12.5px; color: var(--text-3); }
+  .dl-meta span { display: inline-flex; align-items: center; gap: 6px; }
+  .dl-checks { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 20px; font-size: 13px; color: var(--text-2); }
+  .dl-checks span { display: inline-flex; align-items: center; gap: 7px; }
+  .dl-checks svg { width: 14px; height: 14px; color: var(--teal); flex: none; }
+  .dl-side { align-self: center; padding: 20px 22px; border-radius: 16px; background: rgba(5, 8, 13, 0.5); border: 1px solid var(--line-soft); }
+  .dl-side h3 { margin: 0 0 12px; font-family: var(--mono); font-size: 11.5px; font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: var(--text-3); }
+  .dl-side dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 9px 16px; font-size: 13px; }
+  .dl-side dt { color: var(--text-3); white-space: nowrap; }
+  .dl-side dd { margin: 0; color: var(--text-2); text-align: right; line-height: 1.55; }
 
-  /* ============ FAQ ============ */
-  .faq { max-width: 820px; }
+  /* ============ 常见问题 ============ */
+  .faq { max-width: 860px; }
   .faq details { border-bottom: 1px solid var(--line-soft); }
+  .faq details:first-child { border-top: 1px solid var(--line-soft); }
   .faq summary {
-    list-style: none; cursor: pointer; padding: 18px 30px 18px 0; position: relative;
-    font-size: 15.5px; font-weight: 500;
+    list-style: none;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+    padding: 20px 4px;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text);
+    transition: color 0.2s var(--ease);
   }
   .faq summary::-webkit-details-marker { display: none; }
-  .faq summary::after {
-    content: "+"; position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
-    font-family: var(--mono); font-size: 18px; color: var(--text-3); transition: transform 0.2s var(--ease);
-  }
-  .faq details[open] summary::after { transform: translateY(-50%) rotate(45deg); color: var(--blue); }
-  .faq p { margin: 0 0 18px; color: var(--text-2); font-size: 14.5px; max-width: 62ch; }
+  .faq summary:hover { color: var(--blue-2); }
+  .faq summary::after { content: "+"; flex: none; font-family: var(--mono); font-size: 20px; font-weight: 400; color: var(--text-3); transition: transform 0.25s var(--ease), color 0.2s; }
+  .faq details[open] summary::after { transform: rotate(45deg); color: var(--blue-2); }
+  .faq details p { margin: 0; padding: 0 40px 22px 4px; font-size: 14.5px; line-height: 1.8; color: var(--text-2); }
 
   /* ============ 页脚 ============ */
-  footer.site { border-top: 1px solid var(--line-soft); padding: 34px 0 44px; }
-  .foot { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 26px; font-size: 12.5px; color: var(--text-3); }
-  .foot .brand { font-size: 14px; color: var(--text-2); }
-  .foot .sep { margin-left: auto; }
+  footer.site { margin-top: 104px; padding: 34px 0 46px; border-top: 1px solid var(--line-soft); }
+  .foot { display: flex; align-items: center; flex-wrap: wrap; gap: 14px 28px; }
+  .foot .brand { font-size: 15px; }
+  .foot .brand svg { width: 24px; height: 24px; }
+  .foot p { margin: 0; font-size: 13px; color: var(--text-3); }
+  .foot-links { margin-left: auto; display: flex; gap: 20px; font-size: 13px; color: var(--text-2); }
+  .foot-links a { transition: color 0.2s var(--ease); }
+  .foot-links a:hover { color: var(--text); }
+  .foot-copy { flex-basis: 100%; margin: 2px 0 0 !important; font-size: 12px !important; color: var(--text-3); }
 
-  /* ============ 会议号提示横幅 ============ */
-  .join-banner {
-    display: none; position: sticky; top: 66px; z-index: 40;
-    border-bottom: 1px solid rgba(255, 179, 92, 0.35);
-    background: linear-gradient(90deg, rgba(255, 179, 92, 0.16), rgba(255, 179, 92, 0.06));
-    backdrop-filter: blur(14px);
-  }
-  .join-banner.on { display: block; }
-  .join-banner .wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 11px 0; }
-  .join-banner strong { font-size: 13.5px; color: var(--warm); }
-  .join-banner b { font-family: var(--mono); font-size: 15px; letter-spacing: 0.08em; color: #fff; }
-  .join-banner small { font-size: 12.5px; color: var(--text-2); }
-  .join-banner button {
-    margin-left: auto; height: 32px; padding: 0 14px; border-radius: 8px; cursor: pointer;
-    border: 1px solid rgba(255, 179, 92, 0.4); background: rgba(255, 179, 92, 0.14);
-    color: #ffd8a8; font-size: 12.5px;
-  }
-  .join-banner button:hover { background: rgba(255, 179, 92, 0.22); }
-
-  /* ============ 动效 ============ */
+  /* ============ 滚动淡入 ============ */
   .reveal { opacity: 0; transform: translateY(18px); transition: opacity 0.7s var(--ease), transform 0.7s var(--ease); }
   .reveal.in { opacity: 1; transform: none; }
-  @media (prefers-reduced-motion: reduce) {
-    html { scroll-behavior: auto; }
-    .reveal { opacity: 1; transform: none; transition: none; }
-    .shot, .btn, .nav-cta { transition: none; }
-  }
 
   /* ============ 响应式 ============ */
-  @media (max-width: 980px) {
-    .hero { padding: 54px 0 20px; }
-    .hero-grid { grid-template-columns: 1fr; gap: 38px; }
-    .features { grid-template-columns: 1fr; gap: 0; }
-    .feature:nth-child(2) { border-top-color: var(--line-soft); }
-    .shots { grid-template-columns: 1fr; }
-    .flow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .download { grid-template-columns: 1fr; gap: 26px; padding: 26px; }
-    .download-side { border-left: 0; border-top: 1px solid var(--line-soft); padding: 20px 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 18px; }
-    .download-side dt { margin-top: 0; }
-    .join-strip { grid-template-columns: 1fr; }
-    .join-form input { width: 100%; }
-    .join-form { flex-wrap: wrap; }
-    .join-banner { top: 0; position: static; }
-  }
-  @media (max-width: 720px) {
-    .wrap { width: calc(100% - 32px); }
-    .nav { height: 60px; gap: 14px; }
+  @media (max-width: 1020px) {
+    .hero-grid { grid-template-columns: minmax(0, 1fr); gap: 48px; }
+    .hero { padding-top: 60px; }
+    .hero-visual { max-width: 620px; }
+    .features { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .stats-band { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .stat:nth-child(3) { border-left: none; }
+    .stat:nth-child(n+3) { border-top: 1px solid var(--line-soft); }
+    .flow { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 30px 16px; }
+    .flow::before { display: none; }
+    .download { grid-template-columns: 1fr; padding: 36px 30px; gap: 28px; }
     .nav-links { display: none; }
-    .nav-cta { margin-left: auto; font-size: 13px; padding: 8px 13px; }
-    .brand small { display: none; }
-    h1 { font-size: clamp(32px, 9vw, 42px); }
-    section { padding: 56px 0; }
-    .hero-facts { gap: 6px 16px; }
+    .nav-cta { margin-left: auto; }
+  }
+  @media (max-width: 760px) {
+    .wrap { width: min(var(--max), calc(100% - 32px)); }
+    .section { padding-top: 74px; }
+    .hero { padding-top: 44px; }
+    .eyebrow { font-size: 10px; letter-spacing: 0.1em; padding: 5px 12px; }
+    .chip-1 { left: 4px; bottom: -46px; }
+    .chip-2 { right: 4px; top: -16px; }
+    .join-strip { margin-top: 68px; }
+    .features { grid-template-columns: 1fr; }
+    .shots { grid-template-columns: 1fr; }
+    .stats-band { grid-template-columns: 1fr; }
+    .stat + .stat { border-left: none; border-top: 1px solid var(--line-soft); }
     .flow { grid-template-columns: 1fr; }
-    .download .btn { max-width: none; }
-    .download-side { grid-template-columns: 1fr 1fr; }
-    .shot figcaption { flex-direction: column; align-items: flex-start; gap: 4px; }
+    .join-strip { padding: 16px; }
+    .join-form { width: 100%; }
+    .join-form input { flex: 1; width: auto; min-width: 0; }
+    .join-hint { padding-left: 0; }
+    .download { padding: 28px 20px; border-radius: 20px; }
+    .foot-links { margin-left: 0; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    *, *::before, *::after { animation: none !important; transition-duration: 0.01ms !important; }
+    .reveal { opacity: 1; transform: none; }
   }
 </style>
 </head>
 <body>
-<a class="skip" href="#main">跳到主要内容</a>
 
 <header class="site">
   <div class="wrap nav">
     <a class="brand" href="#top" aria-label="声笺 VoxNote 首页">
-      <svg viewBox="0 0 64 64" aria-hidden="true">
-        <rect width="64" height="64" rx="16" fill="#0d1420" stroke="rgba(255,255,255,.12)" />
-        <g fill="#2e8bff">
-          <rect x="15" y="26" width="5" height="12" rx="2.5" />
-          <rect x="25" y="17" width="5" height="30" rx="2.5" />
-          <rect x="35" y="22" width="5" height="20" rx="2.5" />
-        </g>
-        <rect x="45" y="28" width="5" height="8" rx="2.5" fill="#35d6b0" />
-      </svg>
-      声笺 <small>VoxNote</small>
+      <svg viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3d98ff"/><stop offset="1" stop-color="#35d6b0"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="#0c1320"/><rect x="0.5" y="0.5" width="63" height="63" rx="15.5" fill="none" stroke="rgba(255,255,255,0.14)"/><g fill="url(#lg)"><rect x="15" y="26" width="6" height="12" rx="3"/><rect x="25" y="17" width="6" height="30" rx="3"/><rect x="35" y="21" width="6" height="22" rx="3"/><rect x="45" y="28" width="6" height="8" rx="3"/></g></svg>
+      <span>声笺 <small>VoxNote</small></span>
     </a>
     <nav class="nav-links" aria-label="页面导航">
       <a href="#features">功能</a>
       <a href="#shots">界面</a>
-      <a href="#download">下载</a>
+      <a href="#flow">流程</a>
       <a href="#faq">常见问题</a>
     </nav>
     <a class="nav-cta" href="#download">下载 Windows 版</a>
@@ -412,16 +669,15 @@
     <button type="button" id="joinCopy">复制会议号</button>
   </div>
 </section>
-
 <main id="main">
   <div class="wrap" id="top">
     <section class="hero">
       <div class="hero-grid">
-        <div>
+        <div class="hero-copy">
           <span class="eyebrow"><i></i>DESKTOP · 语音会议 + 逐人分轨录音</span>
-          <h1>把会议的声音，<br />写成<em>能改</em>的文稿。</h1>
+          <h1>把会议的声音，<br />写成<span class="grad">能改</span>的文稿。</h1>
           <p class="lead">
-            主持人一开录，声笺就按人各开一路音轨；字幕在本机识别，会后自动对齐成一条时间轴。
+            主持人一开录，声笺就按人各开一路音轨；实时字幕与会后识别都在本机完成，会后自动对齐成一条时间轴。
             校对完直接导出 SRT、ASS 或 PNG——整条链路不经过云端，也没有按分钟计费。
           </p>
           <div class="hero-actions">
@@ -429,52 +685,81 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 19h16" stroke-linecap="round" stroke-linejoin="round"/></svg>
               下载 Windows 版
             </a>
-            <a class="btn btn-ghost" href="#shots">先看界面</a>
+            <a class="btn btn-ghost" href="#shots">先看界面
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 12h14m0 0-5-5m5 5-5 5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </a>
           </div>
           <div class="hero-facts">
             <span>Windows 10 / 11 x64</span>
             <span>免费，无云端算力</span>
-            <span>识别只在你的电脑上跑</span>
+            <span>优先 Vulkan GPU 加速</span>
           </div>
         </div>
 
-        <div class="mix-demo" aria-hidden="true">
-          <div class="mix-head">
-            <strong>合流回放 · 产品周会</strong>
-            <span>00:24 / 01:12</span>
-          </div>
-          <div class="mix-row" style="--c:#2e8bff">
-            <div class="mix-who"><b style="--c:#2e8bff">林</b>林岸</div>
-            <div class="mix-track" style="--c:#2e8bff">
-              <svg viewBox="0 0 300 14" preserveAspectRatio="none"><path d="M0 7h8l4-5 4 10 4-8 4 6 4-9 4 12 4-7 4 4 4-8 4 10 4-6 4 5 4-9 4 11 4-7 4 5 4-8 4 9 4-4 4 7 4-9 4 6 4-10 4 8 4-5 4 6 4-8 4 9 4-4 4 12 4-8 4 4 4-9 4 10 4-6 4 3 4-7 4 8 4-3 4 5 4-6 4 4 4-8 4 9 4-5 4 6 4-7 4 3 4 8 4-6 4 4 4-9 4 10 4-6 4 5 4-7 4 3 4 8 4-4 4 6 4-9 4 10 4-5 4 4 4-8 4 7 4-3 4 6 4-5 4 8"/></svg>
-              <span class="mix-playhead"></span>
+        <div class="hero-visual">
+          <div class="mix-demo" aria-hidden="true">
+            <div class="mix-top">
+              <span class="mix-dots"><i></i><i></i><i></i></span>
+              <strong>合流回放 · 产品周会</strong>
+              <span class="mix-time mono">00:24 / 01:12</span>
+            </div>
+            <div class="mix-rows">
+              <div class="mix-row on" style="--c:#4da3ff">
+                <div class="mix-who"><b>林</b>林岸<span class="mix-eq"><i></i><i></i><i></i></span></div>
+                <div class="mix-track">
+                  <svg viewBox="0 -6 300 26" preserveAspectRatio="none"><path class="wave" vector-effect="non-scaling-stroke" d="M0 7h8l4-5 4 10 4-8 4 6 4-9 4 12 4-7 4 4 4-8 4 10 4-6 4 5 4-9 4 11 4-7 4 5 4-8 4 9 4-4 4 7 4-9 4 6 4-10 4 8 4-5 4 6 4-8 4 9 4-4 4 12 4-8 4 4 4-9 4 10 4-6 4 3 4-7 4 8 4-3 4 5 4-6 4 4 4-8 4 9 4-5 4 6 4-7 4 3 4 8 4-6 4 4 4-9 4 10 4-6 4 5 4-7 4 3 4 8 4-4 4 6 4-9 4 10 4-5 4 4 4-8 4 7 4-3 4 6 4-5 4 8"/></svg>
+                  <span class="mix-playhead"></span>
+                </div>
+              </div>
+              <div class="mix-row" style="--c:#35d6b0">
+                <div class="mix-who"><b>周</b>周予</div>
+                <div class="mix-track">
+                  <svg viewBox="0 -6 300 26" preserveAspectRatio="none"><path class="wave" vector-effect="non-scaling-stroke" d="M0 7h26l4-3 4 6 4-4 4 2 4-5 4 7 4-4 4 3 4-6 4 8 4-5 4 4 4-7 4 9 4-6 4 4 4-8 4 10 4-5 4 3 4-6 4 8 4-4 4 5 4-7 4 9 4-5 4 4 4-6 4 8 4-4 4 3 4-7 4 9 4-5 4 4 4-8 4 10 4-5 4 3 4-6 4 8 4-4 4 5 4-7 4 9 4-5 4 4 4-6 4 8 4-4 4 3 4-7 4 9 4-5 4 4 4-6 4 8 4-4 4 32h300"/></svg>
+                  <span class="mix-playhead"></span>
+                </div>
+              </div>
+              <div class="mix-row" style="--c:#ffb35c">
+                <div class="mix-who"><b>陈</b>陈述</div>
+                <div class="mix-track">
+                  <svg viewBox="0 -6 300 26" preserveAspectRatio="none"><path class="wave" vector-effect="non-scaling-stroke" d="M0 7h96l4-4 4 7 4-5 4 3 4-6 4 8 4-4 4 4 4-7 4 9 4-5 4 4 4-8 4 10 4-5 4 4 4-6 4 8 4-4 4 5 4-7 4 9 4-5 4 4 4-6 4 8 4-4 4 3 4-7 4 9 4-5 4 4 4-8 4 10 4-5 4 4 4-6 4 8 4-4 4 5 4-7 4 9 4-5 4 4 4-6 4 8 4-4 4 3 4-7 4 9 4-5 4 4 4-8 4 10 4-5 4 4 4-6 4 8 4-4 4 32h300"/></svg>
+                  <span class="mix-playhead"></span>
+                </div>
+              </div>
+            </div>
+            <div class="mix-caption">
+              <b>林</b><em>林岸</em>
+              <span class="txt">这个版本下周三之前可以提测，大家今晚再过一遍。</span>
+              <span class="caret"></span>
+            </div>
+            <div class="mix-transport">
+              <span class="t-play"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.52.85l10.2-6.5a1 1 0 0 0 0-1.7L9.52 4.65A1 1 0 0 0 8 5.5Z"/></svg></span>
+              <div class="t-progress"><i></i><b></b></div>
+              <span class="t-chip">1.0×</span>
+              <span class="t-chip">逐人音量</span>
+            </div>
+            <div class="mix-foot">
+              <span>3 路音轨 · 按录制偏移对齐</span>
+              <span><b>缺口 0 处</b> · 逐人静音</span>
             </div>
           </div>
-          <div class="mix-row" style="--c:#35d6b0">
-            <div class="mix-who"><b style="--c:#35d6b0">周</b>周予</div>
-            <div class="mix-track" style="--c:#35d6b0">
-              <svg viewBox="0 0 300 14" preserveAspectRatio="none"><path d="M0 7h26l4-3 4 6 4-4 4 2 4-5 4 7 4-4 4 3 4-6 4 8 4-5 4 4 4-7 4 9 4-6 4 4 4-8 4 10 4-5 4 3 4-6 4 8 4-4 4 5 4-7 4 9 4-5 4 4 4-6 4 8 4-4 4 3 4-7 4 9 4-5 4 4 4-8 4 10 4-5 4 3 4-6 4 8 4-4 4 5 4-7 4 9 4-5 4 4 4-6 4 8 4-4 4 32h300"/></svg>
-              <span class="mix-playhead"></span>
-            </div>
-          </div>
-          <div class="mix-row" style="--c:#ffb35c">
-            <div class="mix-who"><b style="--c:#ffb35c">陈</b>陈述</div>
-            <div class="mix-track" style="--c:#ffb35c">
-              <svg viewBox="0 0 300 14" preserveAspectRatio="none"><path d="M0 7h96l4-4 4 7 4-5 4 3 4-6 4 8 4-4 4 4 4-7 4 9 4-5 4 4 4-8 4 10 4-5 4 4 4-6 4 8 4-4 4 5 4-7 4 9 4-5 4 4 4-6 4 8 4-4 4 3 4-7 4 9 4-5 4 4 4-8 4 10 4-5 4 4 4-6 4 8 4-4 4 5 4-7 4 9 4-5 4 4 4-6 4 8 4-4 4 3 4-7 4 9 4-5 4 4 4-8 4 10 4-5 4 4 4-6 4 8 4-4 4 32h300"/></svg>
-              <span class="mix-playhead"></span>
-            </div>
-          </div>
-          <div class="mix-foot">
-            <span>3 路音轨 · 按录制偏移对齐</span>
-            <span><b>缺口 0 处</b> · 逐人静音</span>
-          </div>
+          <span class="float-chip chip-1">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3" stroke-linecap="round"/></svg>
+            实时字幕 · 本机识别
+          </span>
+          <span class="float-chip chip-2">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6v12M8 4v16M12 7v10M16 4v16M20 8v8" stroke-linecap="round"/></svg>
+            逐人分轨 · 断点续传
+          </span>
         </div>
       </div>
 
       <div class="join-strip reveal">
-        <div>
-          <h2>收到会议邀请？</h2>
-          <p>输入 9 位会议号，先装好桌面端，再在「加入会议」里粘贴。</p>
+        <span class="join-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="13" height="14" rx="2.5"/><path d="m16 10 5-3v10l-5-3" stroke-linejoin="round"/></svg>
+        </span>
+        <div class="join-copy">
+          <strong>收到会议邀请？</strong>
+          <span>输入 9 位会议号，先装好桌面端，再在「加入会议」里粘贴。</span>
         </div>
         <form class="join-form" id="joinForm" autocomplete="off">
           <label for="joinInput" class="skip">会议号</label>
@@ -485,122 +770,183 @@
       </div>
     </section>
   </div>
-
   <div class="wrap">
-    <section id="features">
+    <section class="section" id="features">
       <div class="section-head reveal">
         <span class="section-kicker">CAPABILITIES</span>
-        <h2 class="title">不是把会议录下来，而是把内容留下来。</h2>
+        <h2>不是把会议录下来，<br />而是把内容留下来。</h2>
         <p>录音、字幕、校对、导出是一条链。声笺把每一环都做成能追溯的真实数据，而不是一段无法编辑的音频。</p>
       </div>
       <div class="features">
         <article class="feature reveal">
-          <div class="feature-top"><span class="feature-idx">01</span><h3>逐人分轨录音</h3></div>
+          <span class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 6v12M8 4v16M12 7v10M16 4v16M20 8v8"/></svg></span>
+          <span class="feature-idx">01</span>
+          <h3>逐人分轨录音</h3>
           <p>主持人按参会者各开一路音轨，每 8 秒一片边录边传；断网只丢当前片，恢复后从断点续传。无人说话的片段只推进时间轴，不占存储。</p>
           <span class="tag">分片直传 · 断点续传</span>
         </article>
         <article class="feature reveal">
-          <div class="feature-top"><span class="feature-idx">02</span><h3>本机实时字幕</h3></div>
-          <p>每个人只识别自己并上传文本，先上屏草稿、稳定后落定，房间内实时同步。识别在你的电脑上完成，语音不出本机。</p>
-          <span class="tag">本地识别 · SSE 推送</span>
+          <span class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2.5"/><path d="M7 10h4M7 14h8M15 10h2"/></svg></span>
+          <span class="feature-idx">02</span>
+          <h3>主持人本机实时字幕</h3>
+          <p>主持人端按人分轨在本机识别：说话过程中滚动出草稿、句末自动定稿，全员实时看到带发言人姓名的字幕（包括发言人自己）。语音不出主持人电脑。</p>
+          <span class="tag">本机识别 · 句末定稿</span>
         </article>
         <article class="feature reveal">
-          <div class="feature-top"><span class="feature-idx">03</span><h3>合流回放</h3></div>
+          <span class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M10 8.5 16 12l-6 3.5v-7Z"/></svg></span>
+          <span class="feature-idx">03</span>
+          <h3>合流回放</h3>
           <p>会后把所有分轨按录制偏移对齐到同一条时间轴，像听一场正常会议：单轨静音、调音量、拖进度，定位到哪句就校对哪句。</p>
           <span class="tag">多轨对齐 · 拖动定位</span>
         </article>
         <article class="feature reveal">
-          <div class="feature-top"><span class="feature-idx">04</span><h3>时间轴校对</h3></div>
+          <span class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></span>
+          <span class="feature-idx">04</span>
+          <h3>时间轴校对</h3>
           <p>定稿即锁定，时间可微调；批量定稿、撤销重做、J/K 切段、Enter 定稿，说话人错了整段换轨，专有词表一键替换，每次改动都有修订历史。</p>
           <span class="tag">改到能用为止</span>
         </article>
         <article class="feature reveal">
-          <div class="feature-top"><span class="feature-idx">05</span><h3>多格式导出</h3></div>
+          <span class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3v5h5"/><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M9 13h6M9 17h4"/></svg></span>
+          <span class="feature-idx">05</span>
+          <h3>多格式导出</h3>
           <p>SRT、ASS、PNG 三种成品，支持逐人拆分、仅导出当前段；样式（字号、颜色、位置、说话人、描边）所见即所得，文件按保留天数自动清理。</p>
           <span class="tag">SRT · ASS · PNG</span>
         </article>
         <article class="feature reveal">
-          <div class="feature-top"><span class="feature-idx">06</span><h3>会中可靠性与联动</h3></div>
-          <p>网络劣化提前告警、断线自动重连、设备热插拔自动切换；可跟随 OBS 开始/暂停/停止录制，画面与音轨用同一时间基准对齐。</p>
-          <span class="tag">自愈 · OBS 联动</span>
+          <span class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg></span>
+          <span class="feature-idx">06</span>
+          <h3>会中可靠性与联动</h3>
+          <p>网络劣化提前告警、断线自动重连、设备热插拔自动切换；可跟随 OBS 开始 / 暂停 / 停止录制。最小化或收进托盘时自动呼出置顶悬浮窗，显示当前发言人。</p>
+          <span class="tag">自愈 · OBS 联动 · 悬浮窗</span>
+        </article>
+      </div>
+      <div class="stats-band reveal">
+        <div class="stat"><strong>100%</strong><span>本机识别，语音不出电脑</span></div>
+        <div class="stat"><strong>逐人</strong><span>各自一路音轨，分片续传</span></div>
+        <div class="stat"><strong>3 种</strong><span>SRT · ASS · PNG 成品导出</span></div>
+        <div class="stat"><strong>0 元</strong><span>免费使用，无云端算力账单</span></div>
+      </div>
+    </section>
+
+    <section class="section" id="shots">
+      <div class="section-head reveal">
+        <span class="section-kicker">INTERFACE</span>
+        <h2>界面就是工作台。</h2>
+        <p>没有多余的仪表盘。左边选会议，右边是录音资产、时间轴和导出，所有数字都来自真实入库的数据。点击任意截图可放大查看。</p>
+      </div>
+      <div class="shots">
+        <figure class="shot wide reveal">
+          <div class="shot-frame">
+            <div class="shot-bar"><i></i><i></i><i></i><em>声笺 · 会议列表</em></div>
+            <img src="assets/meetings.png" width="1024" height="640" loading="lazy" alt="声笺会议列表：加入会议、发起会议与最近会议卡片" />
+          </div>
+          <figcaption><b>会议列表</b><span>NOTES / 最近会议</span></figcaption>
+        </figure>
+        <figure class="shot reveal">
+          <div class="shot-frame">
+            <div class="shot-bar"><i></i><i></i><i></i><em>声笺 · 时间轴校对</em></div>
+            <img src="assets/timeline.png" width="1024" height="640" loading="lazy" alt="时间轴校对界面：按段编辑正文、定稿与说话人" />
+          </div>
+          <figcaption><b>时间轴校对</b><span>EDIT / 逐段定稿</span></figcaption>
+        </figure>
+        <figure class="shot reveal">
+          <div class="shot-frame">
+            <div class="shot-bar"><i></i><i></i><i></i><em>声笺 · 合流回放</em></div>
+            <img src="assets/replay.png" width="1024" height="640" loading="lazy" alt="合流回放界面：多路音轨、播放头与逐人音量" />
+          </div>
+          <figcaption><b>合流回放</b><span>MIX / 多轨对齐</span></figcaption>
+        </figure>
+        <figure class="shot reveal">
+          <div class="shot-frame">
+            <div class="shot-bar"><i></i><i></i><i></i><em>声笺 · 导出与样式</em></div>
+            <img src="assets/export.png" width="1024" height="640" loading="lazy" alt="导出界面：格式、预览、样式与历史导出" />
+          </div>
+          <figcaption><b>导出与样式</b><span>EXPORT / SRT · ASS · PNG</span></figcaption>
+        </figure>
+        <figure class="shot reveal">
+          <div class="shot-frame">
+            <div class="shot-bar"><i></i><i></i><i></i><em>声笺 · 会议详情</em></div>
+            <img src="assets/detail.png" width="1024" height="640" loading="lazy" alt="会议详情：时长、参会者、音轨资产、字幕段与缺口" />
+          </div>
+          <figcaption><b>会议详情</b><span>MEETING / 真实入库数据</span></figcaption>
+        </figure>
+      </div>
+    </section>
+  </div>
+
+  <div class="wrap">
+    <section class="section" id="flow">
+      <div class="section-head reveal">
+        <span class="section-kicker">WORKFLOW</span>
+        <h2>从发起到交付，四步。</h2>
+      </div>
+      <div class="flow">
+        <article class="flow-step reveal">
+          <div class="flow-num">01</div>
+          <h3>发起或加入</h3>
+          <p>创建会议拿到 9 位会议号，或输入别人的会议号加入房间。</p>
+        </article>
+        <article class="flow-step reveal">
+          <div class="flow-num">02</div>
+          <h3>开会</h3>
+          <p>主持人开录后按人分轨、边录边传；字幕实时上屏，网络与设备状态可见。</p>
+        </article>
+        <article class="flow-step reveal">
+          <div class="flow-num">03</div>
+          <h3>会后识别</h3>
+          <p>结束会议自动排队，在主持人电脑上补齐识别，进度与失败原因都能看到。</p>
+        </article>
+        <article class="flow-step reveal">
+          <div class="flow-num">04</div>
+          <h3>校对与导出</h3>
+          <p>对着音频逐段改稿，定稿后导出 SRT、ASS 或字幕图片。</p>
         </article>
       </div>
     </section>
 
-    <section id="shots">
-      <div class="section-head reveal">
-        <span class="section-kicker">INTERFACE</span>
-        <h2 class="title">界面就是工作台。</h2>
-        <p>没有多余的仪表盘。左边选会议，右边是录音资产、时间轴和导出，所有数字都来自真实入库的数据。</p>
-      </div>
-      <div class="shots">
-        <figure class="shot wide reveal">
-          <img src="assets/meetings.png" width="1024" height="640" loading="lazy" alt="声笺会议列表：加入会议、发起会议与最近会议卡片" />
-          <figcaption>会议列表 <span>NOTES / 最近会议</span></figcaption>
-        </figure>
-        <figure class="shot reveal">
-          <img src="assets/timeline.png" width="1024" height="640" loading="lazy" alt="时间轴校对界面：按段编辑正文、定稿与说话人" />
-          <figcaption>时间轴校对 <span>EDIT / 逐段定稿</span></figcaption>
-        </figure>
-        <figure class="shot reveal">
-          <img src="assets/replay.png" width="1024" height="640" loading="lazy" alt="合流回放界面：多路音轨、播放头与逐人音量" />
-          <figcaption>合流回放 <span>MIX / 多轨对齐</span></figcaption>
-        </figure>
-        <figure class="shot reveal">
-          <img src="assets/export.png" width="1024" height="640" loading="lazy" alt="导出界面：格式、预览、样式与历史导出" />
-          <figcaption>导出与样式 <span>EXPORT / SRT · ASS · PNG</span></figcaption>
-        </figure>
-        <figure class="shot reveal">
-          <img src="assets/detail.png" width="1024" height="640" loading="lazy" alt="会议详情：时长、参会者、音轨资产、字幕段与缺口" />
-          <figcaption>会议详情 <span>MEETING / 真实入库数据</span></figcaption>
-        </figure>
-      </div>
-    </section>
-
-    <section id="flow">
-      <div class="section-head reveal">
-        <span class="section-kicker">WORKFLOW</span>
-        <h2 class="title">从发起到交付，四步。</h2>
-      </div>
-      <div class="flow">
-        <article class="flow-step reveal"><h3>发起或加入</h3><p>创建会议拿到 9 位会议号，或输入别人的会议号加入房间。</p></article>
-        <article class="flow-step reveal"><h3>开会</h3><p>主持人开录后按人分轨、边录边传；字幕实时上屏，网络与设备状态可见。</p></article>
-        <article class="flow-step reveal"><h3>会后识别</h3><p>结束会议自动排队，在主持人电脑上补齐识别，进度与失败原因都能看到。</p></article>
-        <article class="flow-step reveal"><h3>校对与导出</h3><p>对着音频逐段改稿，定稿后导出 SRT、ASS 或字幕图片。</p></article>
-      </div>
-    </section>
-
-    <section id="download">
+    <section class="section" id="download">
       <div class="download reveal">
-        <div>
+        <div class="dl-main">
           <span class="section-kicker">DOWNLOAD</span>
           <h2>装好就能开会。</h2>
-          <p>桌面端负责录音、识别与校对，服务器只保存数据与编排任务。安装包来自同一台服务器，检查更新可直接下载新版本。</p>
-          <a class="btn btn-primary" href="https://dl.jshmztl.de5.net/jshmztl/voxnote/releases/download/v0.1.10/VoxNote-0.1.10-x64-setup.exe" download data-download>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 19h16" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            下载 Windows 安装包
-          </a>
-          <div class="download-meta">
+          <p>桌面端负责录音、识别与校对，服务器只保存数据与编排任务。安装包经由下载代理分发，启动后与每隔 4 小时自动检查更新；也可以直接在本页重新下载覆盖安装。</p>
+          <div class="dl-actions">
+            <a class="btn btn-primary btn-download" href="https://dl.jshmztl.de5.net/jshmztl/voxnote/releases/download/v0.1.10/VoxNote-0.1.10-x64-setup.exe" download data-download>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 19h16" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              下载 Windows 安装包
+            </a>
+          </div>
+          <div class="dl-meta">
             <span id="versionText">版本 0.1.10</span>
             <span id="sizeText">约 110 MB</span>
             <span>NSIS · x64</span>
           </div>
+          <div class="dl-checks">
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12.5 5 5L20 6.5"/></svg>自动检查更新</span>
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12.5 5 5L20 6.5"/></svg>识别在本机，语音不上传</span>
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12.5 5 5L20 6.5"/></svg>免费，无按分钟计费</span>
+          </div>
         </div>
-        <dl class="download-side">
-          <div><dt>系统</dt><dd>Windows 10 / 11（x64）</dd></div>
-          <div><dt>麦克风</dt><dd>任意输入设备，支持热插拔</dd></div>
-          <div><dt>联网</dt><dd>开会与同步需要，识别在本机</dd></div>
-          <div><dt>签名</dt><dd>未签名，安装时如遇提示选择「仍要运行」</dd></div>
-          <div><dt>费用</dt><dd>免费，无云端算力账单</dd></div>
-          <div><dt>数据</dt><dd>按保留策略自动清理，可手动删除</dd></div>
-        </dl>
+        <aside class="dl-side">
+          <h3>运行说明</h3>
+          <dl>
+            <div><dt>系统</dt><dd>Windows 10 / 11（x64）</dd></div>
+            <div><dt>麦克风</dt><dd>任意输入设备，支持热插拔</dd></div>
+            <div><dt>实时识别</dt><dd>优先 Vulkan GPU，自动回退 CPU</dd></div>
+            <div><dt>识别模型</dt><dd>Qwen3-ASR-0.6B · 约 0.8 GB · 应用内导入</dd></div>
+            <div><dt>更新</dt><dd>启动 / 每 4 小时自动检查，弹窗一键更新</dd></div>
+            <div><dt>签名</dt><dd>未签名，如遇提示选择「仍要运行」</dd></div>
+            <div><dt>费用</dt><dd>免费，无云端算力账单</dd></div>
+          </dl>
+        </aside>
       </div>
     </section>
 
-    <section id="faq">
+    <section class="section" id="faq">
       <div class="section-head reveal">
         <span class="section-kicker">FAQ</span>
-        <h2 class="title">常见问题。</h2>
+        <h2>常见问题。</h2>
       </div>
       <div class="faq reveal">
         <details>
@@ -613,7 +959,11 @@
         </details>
         <details>
           <summary>需要 GPU 吗？</summary>
-          <p>不需要。桌面端用 CPU 跑本地识别，普通轻薄本可用；会议越长，会后识别排队时间越长，进度会显示在详情页。</p>
+          <p>不需要。桌面端优先用 Vulkan（核显 / 独显均可）加速实时识别，没有可用的 Vulkan 设备时自动回退 CPU；会议越长，会后识别排队时间越长，进度会显示在详情页。</p>
+        </details>
+        <details>
+          <summary>实时字幕的模型怎么准备？</summary>
+          <p>首次开启实时字幕时，按弹窗提示从官方地址或国内镜像下载 Qwen3-ASR-0.6B 模型（约 0.8 GB），在应用内手动选择文件导入并校验即可。模型只在主持人电脑上加载，语音不会上传。</p>
         </details>
         <details>
           <summary>网页版还能开会吗？</summary>
@@ -625,7 +975,7 @@
         </details>
         <details>
           <summary>更新怎么装？</summary>
-          <p>在桌面端「设置 → 版本与更新」点检查更新，有新版本会下载并拉起安装程序；也可以直接在本页重新下载覆盖安装。</p>
+          <p>桌面端默认自动检查更新：启动后与每隔 4 小时各检查一次，发现新版本会弹窗提示并可一键下载安装（可在设置里关闭）。也可以在「设置 → 版本与更新」手动检查，或直接在本页重新下载覆盖安装。</p>
         </details>
       </div>
     </section>
@@ -634,13 +984,27 @@
 
 <footer class="site">
   <div class="wrap foot">
-    <span class="brand">声笺 VoxNote</span>
-    <span>桌面端语音会议 · 逐人分轨录音 · 本机字幕</span>
-    <span class="sep"></span>
-    <span>© <span id="year">2026</span> 声笺</span>
+    <span class="brand">
+      <svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16" fill="#0c1320"/><rect x="0.5" y="0.5" width="63" height="63" rx="15.5" fill="none" stroke="rgba(255,255,255,0.14)"/><g fill="#2e8bff"><rect x="15" y="26" width="6" height="12" rx="3"/><rect x="25" y="17" width="6" height="30" rx="3"/><rect x="35" y="21" width="6" height="22" rx="3"/><rect x="45" y="28" width="6" height="8" rx="3" fill="#35d6b0"/></g></svg>
+      <span>声笺 <small>VoxNote</small></span>
+    </span>
+    <p>桌面端语音会议 · 逐人分轨录音 · 本机字幕</p>
+    <nav class="foot-links" aria-label="页脚导航">
+      <a href="#features">功能</a>
+      <a href="#shots">界面</a>
+      <a href="#download">下载</a>
+      <a href="#faq">常见问题</a>
+    </nav>
+    <p class="foot-copy">© <span id="year">2026</span> 声笺 · 语音数据仅保存在你自己的服务器上</p>
   </div>
 </footer>
 
+<div class="lightbox" id="lightbox" aria-hidden="true" role="dialog" aria-modal="true" aria-label="截图预览">
+  <figure>
+    <img id="lightboxImg" alt="" />
+    <figcaption id="lightboxCap"></figcaption>
+  </figure>
+</div>
 <script>
   (function () {
     var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -776,7 +1140,46 @@
     }
     refreshSize(fallbackUrl);
     loadUpdateInfo(0);
+
+    /* 截图灯箱：点击或键盘回车放大，点击任意处 / Esc 关闭 */
+    var lightbox = document.getElementById('lightbox');
+    var lightboxImg = document.getElementById('lightboxImg');
+    var lightboxCap = document.getElementById('lightboxCap');
+    function closeLightbox() {
+      if (!lightbox) return;
+      lightbox.classList.remove('open');
+      lightbox.setAttribute('aria-hidden', 'true');
+      lightboxImg.removeAttribute('src');
+      document.body.style.overflow = '';
+    }
+    document.querySelectorAll('.shot').forEach(function (fig) {
+      fig.setAttribute('tabindex', '0');
+      fig.setAttribute('role', 'button');
+      fig.setAttribute('aria-label', '放大查看截图');
+      var open = function () {
+        var img = fig.querySelector('img');
+        if (!img || !lightbox) return;
+        var cap = fig.querySelector('figcaption');
+        lightboxImg.src = img.getAttribute('src');
+        lightboxImg.alt = img.getAttribute('alt') || '';
+        lightboxCap.textContent = (cap ? cap.textContent : '') + ' · 点击任意处或按 Esc 关闭';
+        lightbox.classList.add('open');
+        lightbox.setAttribute('aria-hidden', 'false');
+        document.body.style.overflow = 'hidden';
+      };
+      fig.addEventListener('click', open);
+      fig.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
+      });
+    });
+    if (lightbox) {
+      lightbox.addEventListener('click', closeLightbox);
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && lightbox.classList.contains('open')) closeLightbox();
+      });
+    }
   })();
 </script>
 </body>
 </html>
+
