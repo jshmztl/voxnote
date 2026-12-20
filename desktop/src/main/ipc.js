@@ -14,7 +14,17 @@ import { getMainWindow } from './window.js'
 import { handleApiRequest } from './api.js'
 import { getMediaStatus } from './permissions.js'
 import { getDatabase } from './db.js'
-import { startSpeechRecognition, stopSpeechRecognition, recognizeWaveFile } from './speech.js'
+import { recognizeWaveFile } from './speech.js'
+import {
+  cancelModelDownload,
+  isModelInstalled,
+  modelDir,
+  modelStatus,
+  removeModel,
+  startModelDownload
+} from './asr-model.js'
+import { AsrHost } from './asr-host.js'
+import { CaptionEngine } from './caption-engine.js'
 import {
   registerShortcuts,
   unregisterShortcuts,
@@ -109,6 +119,65 @@ function updateHost(url) {
     return new URL(url).host
   } catch {
     return String(url)
+  }
+}
+
+/* ---------- 会中实时字幕：识别宿主 + VAD 引擎（主持人端） ---------- */
+let captionSession = null
+
+function captionInfo(host) {
+  const ready = (host && host.ready) || {}
+  return {
+    backend: ready.backend || '',
+    device: ready.device || '',
+    loadMs: ready.loadMs || 0,
+    warmupMs: ready.warmupMs || 0
+  }
+}
+
+/* 停止识别引擎：先把正在说的句子定稿并等队列跑完，再关掉 sidecar 释放内存/显存 */
+export async function stopCaptionEngine() {
+  const current = captionSession
+  captionSession = null
+  if (!current) return
+  try {
+    if (current.engine) await current.engine.flushAndWait(3000)
+  } catch {
+    /* 收尾失败不阻塞停止 */
+  }
+  try {
+    if (current.engine) current.engine.stop()
+  } catch {
+    /* 忽略 */
+  }
+  try {
+    await current.host.stop()
+  } catch {
+    /* 忽略 */
+  }
+  try {
+    if (current.sender && !current.sender.isDestroyed()) {
+      current.sender.send('captions:event', { type: 'status', state: 'stopped' })
+    }
+  } catch {
+    /* 窗口已关闭时忽略 */
+  }
+}
+
+/* 退出应用时同步杀掉 sidecar（不等待定稿） */
+export function stopCaptionEngineSync() {
+  const current = captionSession
+  captionSession = null
+  if (!current) return
+  try {
+    if (current.engine) current.engine.stop()
+  } catch {
+    /* 忽略 */
+  }
+  try {
+    current.host.kill()
+  } catch {
+    /* 忽略 */
   }
 }
 
@@ -304,9 +373,89 @@ export function registerIpc() {
     return true
   })
 
-  /* 会中字幕：本地离线识别进程，结果通过 captions:result 事件推回渲染层 */
-  ipcMain.handle('captions:start', () => startSpeechRecognition())
-  ipcMain.handle('captions:stop', () => stopSpeechRecognition())
+  /* ---------- 会中实时字幕：Qwen3-ASR-0.6B 本地模型（按需下载，可删除） ---------- */
+  ipcMain.handle('captions:model-status', () => modelStatus())
+  ipcMain.handle('captions:model-download', () => startModelDownload())
+  ipcMain.handle('captions:model-cancel', () => cancelModelDownload())
+  ipcMain.handle('captions:model-remove', async () => {
+    await stopCaptionEngine()
+    return removeModel()
+  })
+
+  /* 启动识别引擎：校验模型已安装 → 起 sidecar（加载 + GPU 预热）→ 等 ready 后返回；
+   * 阶段与结果通过 captions:event（status/draft/final/discard）推回渲染层 */
+  ipcMain.handle('captions:start', async (event, options) => {
+    if (!isModelInstalled()) throw new Error('尚未下载语音识别模型，请先下载（约 0.9GB）')
+    if (captionSession && captionSession.host && captionSession.host.alive) {
+      return { ok: true, already: true, ...captionInfo(captionSession.host) }
+    }
+    await stopCaptionEngine()
+    const sender = event.sender
+    const send = (payload) => {
+      try {
+        if (sender && !sender.isDestroyed()) sender.send('captions:event', payload)
+      } catch {
+        /* 窗口关闭后忽略 */
+      }
+    }
+    const dir = modelDir()
+    const logPath = join(app.getPath('userData'), 'logs', 'asr-host.log')
+    const host = new AsrHost({ modelDir: dir, logPath, device: process.env.VOXNOTE_ASR_DEVICE || 'auto' })
+    send({ type: 'status', state: 'starting', message: '正在加载语音识别模型…' })
+    host.onExit = (code) => {
+      if (captionSession && captionSession.host === host) {
+        const current = captionSession
+        captionSession = null
+        try {
+          if (current.engine) current.engine.stop()
+        } catch {
+          /* 忽略 */
+        }
+        send({ type: 'status', state: 'error', message: `识别引擎意外退出（${code}），请重新开启字幕` })
+      }
+    }
+    let ready
+    try {
+      ready = await host.start((warming) => {
+        send({
+          type: 'status',
+          state: 'warming',
+          message: `首次启动正在预热识别引擎（${warming.step}/${warming.total}）…`,
+          step: warming.step,
+          total: warming.total
+        })
+      })
+    } catch (e) {
+      await host.stop().catch(() => {})
+      throw e
+    }
+    const vocabulary = options && Array.isArray(options.vocabulary) ? options.vocabulary : []
+    const engine = new CaptionEngine({
+      host,
+      vocabulary,
+      onEvent: (payload) => send(payload),
+      onLog: (line) => console.warn(line)
+    })
+    captionSession = { host, engine, sender }
+    const info = captionInfo(host)
+    send({ type: 'status', state: 'ready', ...info })
+    return { ok: true, ...info }
+  })
+
+  ipcMain.handle('captions:stop', async () => {
+    await stopCaptionEngine()
+    return { ok: true }
+  })
+
+  /* 渲染层按参会者分轨喂 16k PCM（约 320ms 一包）：{ pid, t } + Int16Array */
+  ipcMain.on('captions:feed', (_event, meta, pcm) => {
+    if (!captionSession || !captionSession.engine || !meta) return
+    try {
+      captionSession.engine.ingest(meta.pid, meta.t, pcm)
+    } catch (e) {
+      /* 个别坏包不影响整场字幕 */
+    }
+  })
 
   /* 会后识别：渲染层把重采样好的 16 kHz WAV 交过来，主进程调离线引擎逐句识别 */
   ipcMain.handle('asr:recognize', (_event, buffer, options) =>

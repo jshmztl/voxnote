@@ -36,13 +36,26 @@ contextBridge.exposeInMainWorld('voxnote', {
     show: (payload) => ipcRenderer.invoke('notify', payload || {})
   },
   captions: {
-    // 会中实时字幕：本地离线识别，结果由主进程按句推送
-    start: () => ipcRenderer.invoke('captions:start'),
-    stop: () => ipcRenderer.invoke('captions:stop'),
-    onResult: (handler) => {
+    // 会中实时字幕（主持人端）：Qwen3-ASR-0.6B 本地模型，按人分轨 VAD + 滚动草稿 + 句末定稿
+    // 模型包（约 0.9GB）首次开启时下载，可随时删除；删除后实时字幕不可用
+    modelStatus: () => ipcRenderer.invoke('captions:model-status'),
+    downloadModel: () => ipcRenderer.invoke('captions:model-download'),
+    cancelDownload: () => ipcRenderer.invoke('captions:model-cancel'),
+    removeModel: () => ipcRenderer.invoke('captions:model-remove'),
+    onModelProgress: (handler) => {
       const listener = (_event, payload) => handler(payload)
-      ipcRenderer.on('captions:result', listener)
-      return () => ipcRenderer.removeListener('captions:result', listener)
+      ipcRenderer.on('asrModel:progress', listener)
+      return () => ipcRenderer.removeListener('asrModel:progress', listener)
+    },
+    // options.vocabulary 传词表热词；ready 后主进程推送 captions:event（status/draft/final/discard）
+    start: (options) => ipcRenderer.invoke('captions:start', options || {}),
+    stop: () => ipcRenderer.invoke('captions:stop'),
+    // 喂一包 16k 单声道 Int16 PCM：pid 为该路参会者 userId，t 为该包末尾对应的会议进行秒数
+    feed: (pid, t, pcm) => ipcRenderer.send('captions:feed', { pid, t }, pcm),
+    onEvent: (handler) => {
+      const listener = (_event, payload) => handler(payload)
+      ipcRenderer.on('captions:event', listener)
+      return () => ipcRenderer.removeListener('captions:event', listener)
     }
   },
   asr: {

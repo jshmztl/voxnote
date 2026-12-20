@@ -16,7 +16,7 @@
 | 能力 | 说明 |
 |---|---|
 | 逐人分轨录音 | 一路音轨一个文件，分片直传、幂等追加、失败退避重传 |
-| 本机实时字幕 | 本地模型识别，SSE 推送给房内所有人，延迟可观测 |
+| 本机实时字幕 | 主持人端 Qwen3-ASR-0.6B 本地模型按人分轨识别：滚动草稿 + 句末定稿，SSE 实时推送给房内所有人（含发言人自己），带发言人姓名头像；模型包首次开启时按需下载（约 0.9GB），可删除 |
 | 合流回放 | 多轨按偏移对齐，支持逐人静音、音量、拖动定位 |
 | 时间轴校对 | 定稿锁定、时间微调、批量定稿、撤销重做、快捷键、说话人纠错、词表、修订历史 |
 | 多格式导出 | SRT / ASS / PNG，支持逐人拆分与仅导出当前段 |
@@ -40,7 +40,20 @@
 - 前端：Vue 3 + Vite，hash 路由；桌面壳 Electron（主进程负责更新、本机识别、窗口）
 - 服务端：Node 内置模块 + `node:sqlite`，单进程，无第三方运行时依赖
 - 实时音视频：TRTC（仅用免费额度，不启用云端录制 / 云端 ASR / TRTC 付费 AI 降噪；增强降噪走本地 WASM 模型）
-- 识别：本机模型（whisper.cpp / faster-whisper / System.Speech，按平台可用性选择）
+- 实时字幕识别：Qwen3-ASR-0.6B（GGUF Q8_0，Apache-2.0）+ transcribe.cpp v0.6.0 运行时（MIT，CPU / Vulkan GPU 自适应）；
+  sidecar `asr-host.exe` 源码在 `desktop/native/asr-host/`，模型包由 `scripts/package_asr_model.py` 打包
+  （`voxnote-asr-qwen3-0.6b-q8-v1.zip`，868,931,654 字节，sha256 `faeb7824e78697fbf828c38e58c2f2364e1e93f4d32ea12e61d699a118ec6aab`），
+  托管在 GitHub Release `asr-model-qwen3-0.6b-v1`（应用内经 Cloudflare 代理 `dl.jshmztl.de5.net` 下载到
+  `%APPDATA%/VoxNote/models/asr/qwen3-asr-0.6b`）
+- 会后识别：暂沿用 System.Speech（Windows，二期换本地大模型）
+
+### 会中实时字幕链路（v0.1.7 起）
+
+1. 主持人在会中打开「字幕」：若本机未安装模型，弹窗引导下载（进度/断点续传/sha256/解压），完成后自动开启；设置页「语音识别模型」可随时删除（删除后实时字幕不可用，再次开启重新下载）。
+2. 主持人端对每个参会者分一路 PCM（TRTC 远端音轨 + 本机麦克风，16 kHz 单声道，320ms 一包）送主进程。
+3. 主进程 `caption-engine.js` 每路独立能量 VAD 切句：说话过程中滚动解码草稿（GPU 约 0.6s 一次 / CPU 约 1.05s 一次），句末静音约 0.5s 或单句满 12s 定稿；`asr-host.exe` 常驻加载模型，GPU（Vulkan）启动时按多档长度预热。
+4. 主持人端串行调用 `POST /v1/meetings/:id/caption-stream`：草稿 → 服务端只广播 `caption_draft`（不落库）；定稿 → 落库并广播 `caption`（带 `draftId`）；空结果 → `caption_discard` 撤稿。
+5. 所有参会者（含发言人自己）通过 SSE 收到草稿并按 `draftId` 原地更新字幕行（带发言人姓名/头像/时间），定稿到达后原地替换为正式字幕；主持人端先把识别文本做简繁转换（OpenCC），词表（`voxnote-glossary` 的「正确词」）作为热词传给模型。
 
 ## 目录
 

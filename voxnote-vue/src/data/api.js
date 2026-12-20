@@ -254,6 +254,14 @@ export const API = {
     })
   },
 
+  /* POST /v1/meetings/:id/caption-stream —— 主持人端实时字幕事件（草稿只广播、定稿落库、discard 撤稿） */
+  postCaptionStream(id, event) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/caption-stream`, {
+      method: 'POST',
+      body: event
+    })
+  },
+
   /* POST /v1/meetings/:id/assets —— 上传一个录音分片（二进制流，同一 pid+part 顺序追加） */
   uploadAssetChunk(id, blob, meta) {
     const params = new URLSearchParams({
@@ -281,7 +289,7 @@ export const API = {
    * EventSource 不能带 Authorization，令牌走 query；断线重连时用 after 游标补齐 */
   subscribeEvents(
     id,
-    { after = 0, onCaption, onRecording, onMember, onMeeting, onAgenda, onMinutes, onChapters, onError, onOpen } = {}
+    { after = 0, onCaption, onCaptionDraft, onCaptionDiscard, onRecording, onMember, onMeeting, onAgenda, onMinutes, onChapters, onError, onOpen } = {}
   ) {
     const source = new EventSource(
       `${API_BASE}/v1/meetings/${encodeURIComponent(id)}/events?after=${after}&token=${encodeURIComponent(authToken())}`
@@ -296,6 +304,14 @@ export const API = {
     source.addEventListener('caption', (event) => {
       const item = parse(event)
       if (item && onCaption) onCaption(item)
+    })
+    source.addEventListener('caption_draft', (event) => {
+      const item = parse(event)
+      if (item && onCaptionDraft) onCaptionDraft(item)
+    })
+    source.addEventListener('caption_discard', (event) => {
+      const item = parse(event)
+      if (item && onCaptionDiscard) onCaptionDiscard(item)
     })
     source.addEventListener('recording', (event) => {
       const item = parse(event)

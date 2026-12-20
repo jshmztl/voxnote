@@ -1044,6 +1044,48 @@ async function handleMeetings(req, res, rest, url, user) {
       return methodNotAllowed(res)
     }
 
+    /* /v1/meetings/:id/caption-stream —— 主持人端实时字幕事件（按序）：
+     *   draft   → 只广播（SSE caption_draft）不落库，全员（含发言人自己）看到带姓名头像的草稿
+     *   final   → 落库 + 广播正式字幕（caption，带 draftId 供客户端原地替换草稿）
+     *   discard → 广播 caption_discard，让各端撤掉没有定稿的草稿（如定稿为空）
+     * 顺序由主持人端串行队列保证；单条或 { items: [...] } 批量均可 */
+    if (sub === 'caption-stream') {
+      if (method !== 'POST') return methodNotAllowed(res)
+      if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以推送实时字幕')
+      const body = await readBody(req)
+      if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+      const list = Array.isArray(body.items) ? body.items : [body]
+      if (list.length > MAX_SUBTITLE_BATCH) {
+        return sendError(res, 400, 40001, `一次最多推送 ${MAX_SUBTITLE_BATCH} 条字幕事件`)
+      }
+      let inserted = 0
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue
+        const kind = String(item.kind || '')
+        const pid = String(item.pid || '').slice(0, 64)
+        const draftId = String(item.draftId || '').slice(0, 64)
+        const tRaw = Number(item.t)
+        const t = Number.isFinite(tRaw) && tRaw > 0 ? Math.round(tRaw * 10) / 10 : 0
+        if (kind === 'draft') {
+          const text = String(item.text || '').trim()
+          if (!pid || !draftId || !text || text.length > MAX_SUBTITLE_TEXT) continue
+          const seq = Math.max(0, Math.floor(Number(item.seq) || 0))
+          publish(meeting.id, 'caption_draft', { pid, draftId, t, text, seq })
+        } else if (kind === 'final') {
+          const text = String(item.text || '').trim()
+          if (!pid || !text || text.length > MAX_SUBTITLE_TEXT) continue
+          const row = { pid, t, text, draft: false }
+          insertSubtitle(meeting.id, row)
+          inserted += 1
+          /* draftId 只随广播下发，不写库；客户端据此把对应草稿原地替换成正式字幕 */
+          publish(meeting.id, 'caption', { ...row, draftId })
+        } else if (kind === 'discard') {
+          if (pid && draftId) publish(meeting.id, 'caption_discard', { pid, draftId })
+        }
+      }
+      return sendJson(res, 201, { code: 0, data: { ok: true, inserted } })
+    }
+
     /* /v1/meetings/:id/assets
      * GET 列出逐人录音资产；POST 上传一个录音分片（主持人按人分轨，边录边传）。
      * 同一路音轨用 (pid, part) 定位同一份文件，seq 递增；重复 seq 直接丢弃，断网重传不会写重 */

@@ -123,6 +123,59 @@ try {
   const trtcId = (id) => 'u_' + String(id).replace(/-/g, '').slice(0, 16)
   const hostPid = trtcId(hostId)
   const memPid = trtcId(memId)
+
+  /* ---------- 实时字幕通道：草稿只广播、定稿入库并广播、discard 撤稿 ---------- */
+  const sseRaw = { text: '' }
+  const sseReq = http.get(
+    `${BASE}/v1/meetings/${midA}/events?after=0&token=${encodeURIComponent(memToken)}`,
+    (res) => {
+      res.setEncoding('utf8')
+      res.on('data', (chunk) => {
+        sseRaw.text += chunk
+      })
+    }
+  )
+  sseReq.on('error', () => {})
+  const waitFor = async (cond, ms = 1500) => {
+    const deadline = Date.now() + ms
+    while (Date.now() < deadline) {
+      if (cond()) return true
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    return cond()
+  }
+  await waitFor(() => sseRaw.text.includes(': connected'))
+  const draftEvt = { kind: 'draft', pid: memPid, draftId: 'draft-test-1', t: 12.3, text: '这是草稿', seq: 1 }
+  const draftByMember = await api('POST', `/v1/meetings/${midA}/caption-stream`, memToken, draftEvt)
+  check('caption-stream rejects non-host (403)', draftByMember.status === 403)
+  const draftByHost = await api('POST', `/v1/meetings/${midA}/caption-stream`, hostToken, draftEvt)
+  const gotDraft = await waitFor(() => sseRaw.text.includes('event: caption_draft') && sseRaw.text.includes('这是草稿'))
+  const subsBeforeFinal = await api('GET', `/v1/meetings/${midA}/subtitles?after=0`, hostToken)
+  check(
+    'caption draft broadcast over SSE, not persisted',
+    draftByHost.json?.code === 0 && gotDraft && subsBeforeFinal.json.data.items.length === 0
+  )
+  const finalEvt = { kind: 'final', pid: memPid, draftId: 'draft-test-1', t: 12.3, text: '这是定稿。' }
+  const finalByHost = await api('POST', `/v1/meetings/${midA}/caption-stream`, hostToken, finalEvt)
+  const gotFinal = await waitFor(
+    () => sseRaw.text.includes('event: caption') && sseRaw.text.includes('这是定稿') && sseRaw.text.includes('draft-test-1')
+  )
+  const subsAfter = await api('GET', `/v1/meetings/${midA}/subtitles?after=0`, hostToken)
+  check(
+    'caption final persisted & broadcast with draftId',
+    finalByHost.json?.data?.inserted === 1 &&
+      gotFinal &&
+      subsAfter.json.data.items.some((s) => s.text === '这是定稿。' && s.pid === memPid && s.t === 12.3)
+  )
+  await api('POST', `/v1/meetings/${midA}/caption-stream`, hostToken, { kind: 'discard', pid: memPid, draftId: 'draft-test-2' })
+  const gotDiscard = await waitFor(() => sseRaw.text.includes('event: caption_discard') && sseRaw.text.includes('draft-test-2'))
+  check('caption discard broadcast over SSE', gotDiscard)
+  try {
+    sseReq.destroy()
+  } catch (e) {
+    /* 已关闭时忽略 */
+  }
+
   const segsAdd = await api('POST', `/v1/meetings/${midA}/segments`, hostToken, {
     items: [
       { pid: hostPid, start: 0, end: 3, post: '主持人片段一', confidence: 0.9 },

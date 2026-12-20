@@ -2,12 +2,11 @@
 import { app, Menu, session } from 'electron'
 import { appendFileSync } from 'node:fs'
 import { createMainWindow, getMainWindow, isDevRuntimeMode } from './window.js'
-import { registerIpc } from './ipc.js'
+import { registerIpc, stopCaptionEngineSync } from './ipc.js'
 import { initDatabase, closeDatabase } from './db.js'
 import { registerAppScheme, serveAppProtocol } from './protocol.js'
 import { configurePermissions } from './permissions.js'
 import { ensureServer, stopServer } from './server.js'
-import { stopSpeechRecognition } from './speech.js'
 import { shutdownShell } from './shell.js'
 
 /* 诊断模式：Windows 下 electron.exe 是 GUI 子系统，重定向后拿不到 stdout，
@@ -91,7 +90,7 @@ if (!hasLock) {
 
   app.on('will-quit', () => {
     shutdownShell()
-    stopSpeechRecognition()
+    stopCaptionEngineSync()
     stopServer()
     closeDatabase()
   })

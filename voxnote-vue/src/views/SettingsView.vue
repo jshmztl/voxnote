@@ -244,6 +244,110 @@ onBeforeUnmount(() => {
   offUpdateProgress = null
 })
 
+/* ---------- 语音识别模型（Qwen3-ASR-0.6B，本地实时字幕用；按需下载，可删除） ---------- */
+const asrModel = ref({ installed: false, downloading: false, sizeBytes: 0, partialBytes: 0 })
+const asrProgress = ref(null)
+const asrModelBusy = ref(false)
+const asrModelError = ref('')
+let offAsrProgress = null
+
+const asrDownloading = computed(() => {
+  const p = asrProgress.value
+  if (asrModel.value.downloading) return true
+  return Boolean(p && ['connecting', 'downloading', 'verifying', 'extracting', 'retry'].includes(p.phase))
+})
+
+const asrPercent = computed(() => {
+  const p = asrProgress.value
+  if (!p) {
+    return asrModel.value.sizeBytes ? Math.round((asrModel.value.partialBytes / asrModel.value.sizeBytes) * 100) : 0
+  }
+  if (typeof p.percent === 'number' && Number.isFinite(p.percent)) return Math.max(0, Math.min(100, p.percent))
+  if (p.phase === 'verifying' || p.phase === 'extracting') return 100
+  return 0
+})
+
+const asrProgressText = computed(() => {
+  const p = asrProgress.value
+  if (!p) return ''
+  if (p.phase === 'connecting') return `正在连接下载源 ${p.source || ''}…`
+  if (p.phase === 'downloading') {
+    const parts = []
+    if (typeof p.percent === 'number') parts.push(`${p.percent.toFixed(1)}%`)
+    if (p.loaded) parts.push(`${formatBytes(p.loaded)}${p.total ? ` / ${formatBytes(p.total)}` : ''}`)
+    if (p.speed) parts.push(formatSpeed(p.speed))
+    return `正在下载语音识别模型：${parts.join(' · ')}`
+  }
+  if (p.phase === 'verifying') return '下载完成，正在校验模型包（SHA-256）…'
+  if (p.phase === 'extracting') return '正在解压模型包…'
+  if (p.phase === 'retry') return p.message || '下载源不可用，正在切换…'
+  if (p.phase === 'failed') return `下载失败：${p.message || ''}`
+  if (p.phase === 'cancelled') return p.message || '已取消下载，已下载部分已保留，可继续下载'
+  if (p.phase === 'done') return '语音识别模型已安装'
+  return p.message || ''
+})
+
+async function refreshAsrModel() {
+  if (!window.voxnote || !window.voxnote.captions) return
+  const status = await window.voxnote.captions.modelStatus().catch(() => null)
+  if (status) asrModel.value = { ...asrModel.value, ...status }
+}
+
+async function downloadAsrModel() {
+  if (!window.voxnote || !window.voxnote.captions || asrModelBusy.value) return
+  asrModelError.value = ''
+  asrModelBusy.value = true
+  try {
+    await window.voxnote.captions.downloadModel()
+    asrModel.value = { ...asrModel.value, downloading: true }
+  } catch (e) {
+    asrModelError.value = (e && e.message) || '下载失败'
+  } finally {
+    asrModelBusy.value = false
+  }
+}
+
+async function cancelAsrDownload() {
+  if (!window.voxnote || !window.voxnote.captions) return
+  await window.voxnote.captions.cancelDownload().catch(() => {})
+  asrProgress.value = null
+  await refreshAsrModel()
+}
+
+async function removeAsrModel() {
+  if (!window.voxnote || !window.voxnote.captions) return
+  asrModelBusy.value = true
+  asrModelError.value = ''
+  try {
+    const status = await window.voxnote.captions.removeModel()
+    asrModel.value = { ...asrModel.value, ...(status || { installed: false, partialBytes: 0 }) }
+    asrProgress.value = null
+    showToast({ message: '语音识别模型已删除，再次开启实时字幕时需要重新下载', tone: 'success' })
+  } catch (e) {
+    showToast({ message: `删除失败：${(e && e.message) || e}`, tone: 'error' })
+  } finally {
+    asrModelBusy.value = false
+  }
+}
+
+onMounted(() => {
+  refreshAsrModel()
+  if (window.voxnote && window.voxnote.captions && window.voxnote.captions.onModelProgress) {
+    offAsrProgress = window.voxnote.captions.onModelProgress((payload) => {
+      asrProgress.value = payload
+      if (payload && payload.phase === 'done') {
+        refreshAsrModel().then(() => showToast({ message: '语音识别模型已就绪', tone: 'success' }))
+      }
+      if (payload && (payload.phase === 'failed' || payload.phase === 'cancelled')) refreshAsrModel()
+    })
+  }
+})
+
+onBeforeUnmount(() => {
+  if (offAsrProgress) offAsrProgress()
+  offAsrProgress = null
+})
+
 async function checkUpdate() {
   if (!settings.autoUpdate) {
     showToast({ message: '自动更新已关闭，可手动到官网下载新版本', tone: 'info' })
@@ -481,6 +585,41 @@ function openPolicy(name) {
       <p v-if="settings.obsSync" class="obs-tip">
         OBS 只负责录画面，音频仍由声笺按人分轨、边录边传。OBS 28 及以上：工具 → WebSocket
         服务器设置 → 启用，端口默认 4455；点录制/暂停/停止会同步到会中录音。
+      </p>
+    </FpCard>
+
+    <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
+      <div class="card-head">
+        <h2>语音识别模型</h2>
+      </div>
+      <div class="settings-row">
+        <div class="settings-label">实时字幕模型（Qwen3-ASR-0.6B）</div>
+        <div class="settings-control">
+          <FpTag :type="asrModel.installed ? 'success' : asrDownloading ? 'warning' : undefined" size="sm">
+            {{ asrModel.installed ? '已安装' : asrDownloading ? `下载中 ${asrPercent.toFixed(0)}%` : '未安装' }}
+          </FpTag>
+        </div>
+      </div>
+      <div v-if="asrDownloading || asrProgress" class="update-progress">
+        <div class="update-progress-track">
+          <div class="update-progress-bar" :style="{ width: `${asrPercent}%` }" />
+        </div>
+        <div class="update-progress-text">{{ asrProgressText }}</div>
+      </div>
+      <p v-if="asrModelError" class="obs-test fail">{{ asrModelError }}</p>
+      <div class="settings-row">
+        <div class="settings-label">模型包（约 {{ formatBytes(asrModel.sizeBytes || 950 * 1024 * 1024) }}）</div>
+        <div class="settings-control">
+          <FpButton v-if="!asrModel.installed && !asrDownloading" size="sm" variant="primary" :loading="asrModelBusy" @click="downloadAsrModel">
+            {{ asrModel.partialBytes ? '继续下载' : '下载模型' }}
+          </FpButton>
+          <FpButton v-if="asrDownloading" size="sm" variant="glass" @click="cancelAsrDownload">取消下载</FpButton>
+          <FpButton v-if="asrModel.installed" size="sm" variant="glass" :loading="asrModelBusy" @click="removeAsrModel">删除模型</FpButton>
+        </div>
+      </div>
+      <p class="obs-tip">
+        实时字幕由主持人电脑的本地模型识别。首次开启字幕时才下载模型，保存在本机不占安装包体积；删除后可释放约
+        {{ formatBytes(asrModel.sizeBytes || 950 * 1024 * 1024) }} 空间，但实时字幕将不可用，再次开启需重新下载。
       </p>
     </FpCard>
 

@@ -15,6 +15,17 @@ import { avatarColor, fmtMeetingNo, inviteUrl } from '../utils/meeting'
 import { copyText } from '../utils/clipboard'
 import { playTestTone } from '../utils/audio'
 import { qrSvg } from '../utils/qrcode'
+import * as OpenCC from 'opencc-js'
+
+/* Qwen3-ASR 对部分口音/音频会输出繁体（如“開放時間”），统一转简体后再上屏与广播 */
+const toSimplified = (() => {
+  try {
+    const convert = OpenCC.Converter({ from: 't', to: 'cn' })
+    return (text) => convert(String(text || ''))
+  } catch (e) {
+    return (text) => String(text || '')
+  }
+})()
 
 const route = useRoute()
 const router = useRouter()
@@ -123,15 +134,30 @@ const captionLag = ref(0)
 const lagVisible = computed(() => captions.value && captionLag.value > 5)
 let lastCaptionAt = 0
 
-/* 草稿 → 落定：识别结果先本机草稿上屏，1.2 秒不再变化才落定并写入服务端 */
-const DRAFT_SETTLE_MS = 1200
-const settleTimers = new Map()
-
+/* 实时字幕（Qwen3-ASR 本地模型，主持人端统一识别）：
+ * 草稿经 SSE caption_draft 全员实时可见（只广播不落库），句末定稿经 caption 广播并入库；
+ * 客户端按 draftId 把对应草稿原地替换为正式字幕；定稿为空/失败时收到 caption_discard 撤稿 */
+const activeDrafts = new Map() // draftId -> { id, pid, seq }
+const settledDraftIds = new Set()
 let subCursor = 0
 let subSeq = 0
 /* 字幕指纹：本机写进去的那句会被事件流推回来，按指纹跳过；重连补历史也靠它去重 */
 const seenCaptions = new Set()
-let subPosting = Promise.resolve()
+let captionPostChain = Promise.resolve()
+let captionEventOff = null
+let captionModelOff = null
+/* 语音识别模型（Qwen3-ASR-0.6B，约 0.9GB）：首次开启实时字幕时下载，可在设置页删除 */
+const captionModelOpen = ref(false)
+const captionModel = ref({ installed: false, downloading: false, sizeBytes: 0, partialBytes: 0 })
+const captionModelProgress = ref(null)
+const captionModelError = ref('')
+const captionModelBusy = ref(false)
+const captionEngineState = ref({ state: 'idle', message: '' })
+/* 主持人端字幕音频采集：pid -> { ctx, source, processor, sink, stream, ... } */
+const captionTaps = new Map()
+let captionTapTimer = null
+const captionTapTimers = new Set()
+let captionOwnStream = null
 
 function captionKey(item) {
   return `${item.pid}|${item.t}|${item.text}`
@@ -156,7 +182,6 @@ function rememberCaption(item) {
 
 let trtc = null
 let localUserId = ''
-let captionUnsubscribe = null
 let eventStream = null
 let captionTimer = null
 let heartbeatTimer = null
@@ -430,20 +455,47 @@ function scrollSubs() {
 }
 
 function applySubtitles(items, replace) {
-  const mapped = items.map((item) => {
+  let next = replace ? [] : subs.value.slice()
+  if (replace) activeDrafts.clear()
+  for (const item of items) {
     /* 服务端的字幕可能来自还没进过 TRTC 事件的参会者，先把人补进列表 */
     if (item.pid && item.pid !== localUserId) upsertRemote(item.pid)
     updateLag(item)
-    return {
+    const row = {
       pid: item.pid,
       t: item.t,
       text: item.text,
       draft: !!item.draft,
       id: `sub-${subSeq++}`
     }
-  })
-  subs.value = replace ? mapped : subs.value.concat(mapped)
-  if (subs.value.length > 40) subs.value = subs.value.slice(-40)
+    let replaceIndex = -1
+    const draftId = item.draftId || ''
+    if (!replace && draftId) {
+      settledDraftIds.add(draftId)
+      const info = activeDrafts.get(draftId)
+      if (info) {
+        activeDrafts.delete(draftId)
+        replaceIndex = next.findIndex((sub) => sub.id === info.id)
+      }
+    }
+    if (!replace && replaceIndex < 0) {
+      /* 兼容不带 draftId 的定稿（旧版客户端 / 直接 POST /subtitles）：替换同一发言人最新的草稿 */
+      for (let i = next.length - 1; i >= 0; i -= 1) {
+        if (next[i].draft && next[i].pid === item.pid) {
+          replaceIndex = i
+          break
+        }
+      }
+      if (replaceIndex >= 0) {
+        for (const [key, info] of activeDrafts) {
+          if (info.id === next[replaceIndex].id) activeDrafts.delete(key)
+        }
+      }
+    }
+    if (replaceIndex >= 0) next[replaceIndex] = row
+    else next.push(row)
+  }
+  subs.value = next.slice(-40)
   scrollSubs()
 }
 
@@ -519,14 +571,16 @@ function attachTrtcEvents() {
     participants.value = participants.value.filter((item) => item.id !== userId)
     delete volumes.value[userId]
     playTone('leave')
-    /* 人走了就收掉他这一路录音，资产随即定格 */
+    /* 人走了就收掉他这一路录音与字幕采集，资产随即定格 */
     if (tracks.has(userId)) stopTrack(userId).catch(() => {})
+    disposeCaptionTap(userId)
   })
   trtc.on(EVT.REMOTE_AUDIO_AVAILABLE, ({ userId }) => {
     upsertRemote(userId)
-    /* 主持人这边一收到远端音轨就挂上独立录音器 */
+    /* 主持人这边一收到远端音轨就挂上独立录音器，字幕开启时同步挂一路 PCM 采集 */
     attachRemoteTrack(userId)
     scheduleRemoteAttach(userId)
+    attachCaptionTap(userId)
   })
   trtc.on(EVT.AUDIO_VOLUME, (payload) => {
     const list = payload && Array.isArray(payload.result) ? payload.result : []
@@ -935,7 +989,22 @@ async function load() {
       startObsSync()
     }
     scheduleMemberRefresh()
-    if (captions.value) await startCaptionFeed()
+    if (captions.value) {
+      if (isHost.value && window.voxnote && window.voxnote.captions) {
+        const modelInfo = await window.voxnote.captions.modelStatus().catch(() => null)
+        if (modelInfo) captionModel.value = { ...captionModel.value, ...modelInfo }
+        if (modelInfo && modelInfo.installed) {
+          await startCaptionFeed()
+        } else {
+          /* 会前勾选了字幕但本机还没有模型：引导下载，下载完成后自动开启 */
+          captions.value = false
+          captionModelError.value = ''
+          captionModelProgress.value = null
+          captionModelOpen.value = true
+        }
+      }
+      /* 成员端只显示字幕面板（由主持人电脑统一识别，经 SSE 实时广播），不需要模型 */
+    }
 
     const feed = await API.fetchSubtitles(current.id, 0).catch(() => ({ items: [], cursor: 0 }))
     subCursor = feed.cursor || 0
@@ -985,6 +1054,12 @@ function startEvents() {
       if (!rememberCaption(item)) return
       applySubtitles([item], false)
       subCursor += 1
+    },
+    onCaptionDraft(item) {
+      applyCaptionDraft(item)
+    },
+    onCaptionDiscard(item) {
+      applyCaptionDiscard(item)
     },
     onRecording(payload) {
       if (!payload) return
@@ -1866,54 +1941,358 @@ function togglePauseRecording() {
   }
 }
 
-/* 实时字幕：桌面端用本机离线识别，逐句落到字幕列表并同步给其他参会者
- * 识别结果先以草稿上屏（本机先看到），DRAFT_SETTLE_MS 内没有变化才落定并写入服务端，
- * 这样既能让本机逐句即时可见，也不会把中间结果一条条刷到服务端和别人的屏幕上 */
-function appendCaption(data) {
-  if (!data || !data.text) return
-  const text = String(data.text).trim()
-  if (!text) return
-  const item = {
-    id: `sub-${subSeq++}`,
-    pid: localUserId,
-    t: Math.round(elapsed.value * 10) / 10,
-    text,
-    /* 识别器给了低置信度也按草稿样式显示，方便说话人自己留意 */
-    draft: true,
-    confidence: Number(data.confidence)
-  }
-  subs.value = subs.value.concat([item]).slice(-40)
-  scrollSubs()
-  updateLag(item)
+/* ---------- 实时字幕：模型下载引导 + 主持人端识别（Qwen3-ASR-0.6B 本地模型） ---------- */
 
-  const timer = setTimeout(() => settleCaption(item), DRAFT_SETTLE_MS)
-  settleTimers.set(item.id, timer)
+function formatModelSize(bytes) {
+  const n = Number(bytes) || 0
+  if (n >= 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(0)} MB`
+  return `${Math.round(n / 1024)} KB`
 }
 
-/* 落定：草稿样式转正，串行写入服务端；写失败放开指纹，事件流补齐时还能再显示 */
-function settleCaption(item) {
-  settleTimers.delete(item.id)
-  const target = { pid: item.pid, t: item.t, text: item.text }
-  subs.value = subs.value.map((sub) =>
-    sub.id === item.id ? { ...sub, draft: Number(item.confidence) < 0.6 } : sub
-  )
+function formatModelSpeed(bytesPerSec) {
+  const n = Number(bytesPerSec) || 0
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB/s`
+  return `${Math.max(1, Math.round(n / 1024))} KB/s`
+}
 
-  const key = captionKey(target)
-  rememberCaption(target)
-  subPosting = subPosting
-    .then(() =>
-      API.appendSubtitles(meeting.value.id, [
-        { ...target, draft: Number(item.confidence) < 0.6 }
-      ])
+const captionModelDownloading = computed(() => {
+  const p = captionModelProgress.value
+  if (captionModel.value.downloading) return true
+  return Boolean(p && ['connecting', 'downloading', 'verifying', 'extracting', 'retry'].includes(p.phase))
+})
+
+const captionModelPercent = computed(() => {
+  const p = captionModelProgress.value
+  if (!p) return 0
+  if (typeof p.percent === 'number' && Number.isFinite(p.percent)) return Math.max(0, Math.min(100, p.percent))
+  if (p.phase === 'verifying' || p.phase === 'extracting') return 100
+  return 0
+})
+
+const captionModelStatusText = computed(() => {
+  const p = captionModelProgress.value
+  if (!p) return ''
+  if (p.phase === 'connecting') return `正在连接下载源 ${p.source || ''}…`
+  if (p.phase === 'downloading') {
+    const parts = []
+    if (typeof p.percent === 'number') parts.push(`${p.percent.toFixed(1)}%`)
+    if (p.loaded) parts.push(`${formatModelSize(p.loaded)}${p.total ? ` / ${formatModelSize(p.total)}` : ''}`)
+    if (p.speed) parts.push(formatModelSpeed(p.speed))
+    return `正在下载语音识别模型：${parts.join(' · ')}`
+  }
+  if (p.phase === 'verifying') return '下载完成，正在校验模型包（SHA-256）…'
+  if (p.phase === 'extracting') return '正在解压模型包…'
+  if (p.phase === 'retry') return p.message || '下载源不可用，正在切换…'
+  if (p.phase === 'cancelled') return p.message || '已取消下载'
+  return p.message || ''
+})
+
+async function refreshCaptionModel() {
+  if (!window.voxnote || !window.voxnote.captions) return
+  const status = await window.voxnote.captions.modelStatus().catch(() => null)
+  if (status) captionModel.value = { ...captionModel.value, ...status }
+}
+
+function bindCaptionModelEvents() {
+  if (captionModelOff || !window.voxnote || !window.voxnote.captions) return
+  captionModelOff = window.voxnote.captions.onModelProgress((payload) => {
+    if (!payload) return
+    captionModelProgress.value = payload
+    if (payload.phase === 'failed') captionModelError.value = payload.message || '下载失败'
+    if (payload.phase === 'done') {
+      captionModelError.value = ''
+      refreshCaptionModel().then(() => {
+        showToast({ message: '语音识别模型已就绪', tone: 'success' })
+        /* 是从“开启字幕”引导过来的：下载完自动把字幕打开 */
+        if (captionModelOpen.value && meeting.value && isHost.value) {
+          captionModelOpen.value = false
+          captions.value = true
+          startCaptionFeed()
+        }
+      })
+    }
+    if (payload.phase === 'cancelled' || payload.phase === 'failed') refreshCaptionModel()
+  })
+}
+
+async function downloadCaptionModel() {
+  if (!window.voxnote || !window.voxnote.captions || captionModelBusy.value) return
+  captionModelError.value = ''
+  captionModelBusy.value = true
+  bindCaptionModelEvents()
+  try {
+    await window.voxnote.captions.downloadModel()
+    captionModel.value = { ...captionModel.value, downloading: true }
+  } catch (e) {
+    captionModelError.value = (e && e.message) || '下载失败'
+  } finally {
+    captionModelBusy.value = false
+  }
+}
+
+async function cancelCaptionModelDownload() {
+  if (!window.voxnote || !window.voxnote.captions) return
+  await window.voxnote.captions.cancelDownload().catch(() => {})
+  captionModelProgress.value = null
+  await refreshCaptionModel()
+}
+
+/* ---------- 草稿 / 撤稿（SSE 广播与主持人本机事件共用） ---------- */
+
+function applyCaptionDraft(item) {
+  if (!item || !item.draftId || !item.text) return
+  if (settledDraftIds.has(item.draftId)) return
+  const seq = Number(item.seq) || 0
+  const existing = activeDrafts.get(item.draftId)
+  if (existing) {
+    if (seq && seq < existing.seq) return
+    existing.seq = seq
+    if (item.pid && item.pid !== localUserId) upsertRemote(item.pid)
+    subs.value = subs.value.map((sub) =>
+      sub.id === existing.id ? { ...sub, pid: item.pid, t: item.t, text: item.text, draft: true } : sub
     )
+    scrollSubs()
+    return
+  }
+  if (settledDraftIds.size > 800) settledDraftIds.clear()
+  if (item.pid && item.pid !== localUserId) upsertRemote(item.pid)
+  const id = `draft-${item.draftId}`
+  activeDrafts.set(item.draftId, { id, pid: item.pid, seq })
+  subs.value = subs.value.concat([{ id, pid: item.pid, t: item.t, text: item.text, draft: true }]).slice(-40)
+  scrollSubs()
+}
+
+function applyCaptionDiscard(item) {
+  if (!item || !item.draftId) return
+  settledDraftIds.add(item.draftId)
+  const info = activeDrafts.get(item.draftId)
+  if (!info) return
+  activeDrafts.delete(item.draftId)
+  subs.value = subs.value.filter((sub) => sub.id !== info.id)
+}
+
+/* 主持人端：主进程识别引擎的事件（草稿/定稿/撤稿/状态） */
+function handleCaptionEngineEvent(evt) {
+  if (!evt || !evt.type) return
+  if (evt.type === 'status') {
+    captionEngineState.value = { state: evt.state, message: evt.message || '' }
+    if (evt.state === 'error') {
+      showToast({ message: evt.message || '识别引擎异常', tone: 'error' })
+      captions.value = false
+      stopCaptionTaps()
+    }
+    return
+  }
+  if (evt.type === 'draft') {
+    const text = toSimplified(evt.text)
+    if (!text) return
+    applyCaptionDraft({ ...evt, text })
+    postCaptionEvent({ kind: 'draft', draftId: evt.draftId, pid: evt.pid, t: evt.t, text, seq: evt.seq })
+    return
+  }
+  if (evt.type === 'final') {
+    /* 本机先显示，SSE 推回时按指纹跳过；HTTP 发送与草稿共用一条串行队列保证顺序 */
+    const text = toSimplified(evt.text)
+    if (!text) return
+    const finalEvt = { ...evt, text }
+    if (rememberCaption(finalEvt)) applySubtitles([finalEvt], false)
+    postCaptionEvent({ kind: 'final', draftId: evt.draftId, pid: evt.pid, t: evt.t, text })
+    return
+  }
+  if (evt.type === 'discard') {
+    applyCaptionDiscard(evt)
+    postCaptionEvent({ kind: 'discard', draftId: evt.draftId, pid: evt.pid })
+  }
+}
+
+function postCaptionEvent(event) {
+  const meetingId = meeting.value && meeting.value.id
+  if (!meetingId) return
+  captionPostChain = captionPostChain
+    .then(() => API.postCaptionStream(meetingId, event))
     .catch(() => {
-      seenCaptions.delete(key)
+      /* 单条事件发送失败不阻塞后续；草稿/定稿丢失最多影响一句 */
     })
 }
 
-function clearSettleTimers() {
-  settleTimers.forEach((timer) => clearTimeout(timer))
-  settleTimers.clear()
+/* ---------- 主持人端音频采集：每个参会者一路 16k PCM，每 320ms 一包送给主进程 ---------- */
+
+const CAPTION_TARGET_RATE = 16000
+const CAPTION_CHUNK_SAMPLES = 5120
+
+function sendCaptionPcm(pid, pcm) {
+  if (!window.voxnote || !window.voxnote.captions) return
+  try {
+    window.voxnote.captions.feed(pid, Math.round(elapsed.value * 10) / 10, pcm)
+  } catch (e) {
+    /* 单包失败忽略 */
+  }
+}
+
+function appendTapSamples(tap, input) {
+  let position = tap.frac
+  while (position < input.length) {
+    const index = Math.floor(position)
+    const next = Math.min(index + 1, input.length - 1)
+    const sample = index + 1 < input.length ? input[index] + (input[next] - input[index]) * (position - index) : input[next]
+    tap.pending[tap.pendingLen] = sample
+    tap.pendingLen += 1
+    if (tap.pendingLen >= CAPTION_CHUNK_SAMPLES) {
+      const pcm = new Int16Array(CAPTION_CHUNK_SAMPLES)
+      for (let i = 0; i < CAPTION_CHUNK_SAMPLES; i += 1) {
+        const value = Math.max(-1, Math.min(1, tap.pending[i]))
+        pcm[i] = value < 0 ? Math.round(value * 0x8000) : Math.round(value * 0x7fff)
+      }
+      tap.pendingLen = 0
+      sendCaptionPcm(tap.pid, pcm)
+    }
+    position += tap.ratio
+  }
+  tap.frac = position - input.length
+}
+
+function createCaptionTap(pid, stream, { own = false } = {}) {
+  if (captionTaps.has(pid)) return
+  const Ctor = window.AudioContext || window.webkitAudioContext
+  if (!Ctor || !stream) return
+  let ctx
+  try {
+    ctx = new Ctor()
+  } catch (e) {
+    return
+  }
+  const source = ctx.createMediaStreamSource(stream)
+  const processor = ctx.createScriptProcessor(4096, 1, 1)
+  const sink = ctx.createGain()
+  sink.gain.value = 0
+  const tap = {
+    pid,
+    ctx,
+    source,
+    processor,
+    sink,
+    stream,
+    own,
+    ratio: ctx.sampleRate / CAPTION_TARGET_RATE,
+    pending: new Float32Array(CAPTION_CHUNK_SAMPLES),
+    pendingLen: 0,
+    frac: 0
+  }
+  processor.onaudioprocess = (event) => {
+    if (ctx.state !== 'running') return
+    appendTapSamples(tap, event.inputBuffer.getChannelData(0))
+  }
+  source.connect(processor)
+  processor.connect(sink)
+  sink.connect(ctx.destination)
+  if (ctx.state === 'suspended') ctx.resume().catch(() => {})
+  captionTaps.set(pid, tap)
+}
+
+function disposeCaptionTap(pid) {
+  const tap = captionTaps.get(pid)
+  if (!tap) return
+  captionTaps.delete(pid)
+  try {
+    tap.processor.disconnect()
+    tap.source.disconnect()
+    tap.sink.disconnect()
+  } catch (e) {
+    /* 已断开时忽略 */
+  }
+  try {
+    tap.ctx.close()
+  } catch (e) {
+    /* 忽略 */
+  }
+  /* 只为字幕单独打开的本机麦克风流要关掉；复用录音流的不动 */
+  if (tap.own && captionOwnStream && tap.stream === captionOwnStream) {
+    captionOwnStream.getTracks().forEach((track) => track.stop())
+    captionOwnStream = null
+  }
+}
+
+function stopCaptionTapTimer() {
+  if (captionTapTimer) {
+    clearInterval(captionTapTimer)
+    captionTapTimer = null
+  }
+  captionTapTimers.forEach((timer) => clearTimeout(timer))
+  captionTapTimers.clear()
+}
+
+function stopCaptionTaps() {
+  stopCaptionTapTimer()
+  for (const pid of Array.from(captionTaps.keys())) disposeCaptionTap(pid)
+}
+
+function attachCaptionTap(pid) {
+  if (!isHost.value || !captions.value) return
+  if (!pid || pid === localUserId || captionTaps.has(pid)) return
+  if (!trtc || !roomReady.value) return
+  const track = trtc.getAudioTrack(pid)
+  if (!track) return
+  createCaptionTap(pid, new MediaStream([track]))
+}
+
+async function attachOwnCaptionTap() {
+  if (!isHost.value || captionTaps.has(localUserId)) return
+  const own = tracks.get(localUserId)
+  if (own && own.stream) {
+    createCaptionTap(localUserId, own.stream, { own: true })
+    return
+  }
+  if (enhancedMic) {
+    createCaptionTap(localUserId, enhancedMic.stream, { own: true })
+    return
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, ...(micId.value ? { deviceId: { exact: micId.value } } : {}) }
+    })
+    captionOwnStream = stream
+    createCaptionTap(localUserId, stream, { own: true })
+  } catch (e) {
+    showToast({ message: '字幕无法采集麦克风音频，请检查麦克风权限', tone: 'warning' })
+  }
+}
+
+function startCaptionTaps() {
+  stopCaptionTapTimer()
+  if (!isHost.value) return
+  attachOwnCaptionTap()
+  participants.value.forEach((item) => {
+    if (item.id !== localUserId) attachCaptionTap(item.id)
+  })
+  /* 已经在房间里的远端用户不会补发 REMOTE_AUDIO_AVAILABLE，补挂几次；之后定时补齐新入会的人 */
+  ;[1200, 3000, 6000].forEach((delay) => {
+    const timer = setTimeout(() => {
+      captionTapTimers.delete(timer)
+      participants.value.forEach((item) => {
+        if (item.id !== localUserId) attachCaptionTap(item.id)
+      })
+    }, delay)
+    captionTapTimers.add(timer)
+  })
+  captionTapTimer = setInterval(() => {
+    participants.value.forEach((item) => {
+      if (item.id !== localUserId) attachCaptionTap(item.id)
+    })
+  }, 5000)
+}
+
+/* 实时字幕热词：把校对词表里的“正确词”喂给模型做上下文提示 */
+function captionVocabulary() {
+  try {
+    const rules = JSON.parse(localStorage.getItem('voxnote-glossary') || '[]')
+    return (Array.isArray(rules) ? rules : [])
+      .map((rule) => (rule && rule.to) || '')
+      .filter(Boolean)
+      .slice(0, 80)
+  } catch (e) {
+    return []
+  }
 }
 
 async function startCaptionFeed() {
@@ -1921,39 +2300,62 @@ async function startCaptionFeed() {
     showToast({ message: '当前环境不支持本地字幕识别', tone: 'warning' })
     return
   }
+  /* 只有主持人端跑识别（按人分轨）；其他参会者只需要显示字幕面板，不需要模型 */
+  if (!isHost.value) return
+  if (!captionEventOff) captionEventOff = window.voxnote.captions.onEvent(handleCaptionEngineEvent)
   try {
-    await window.voxnote.captions.start()
-    if (!captionUnsubscribe) captionUnsubscribe = window.voxnote.captions.onResult(appendCaption)
+    captionEngineState.value = { state: 'starting', message: '正在加载语音识别模型…' }
+    const info = await window.voxnote.captions.start({ vocabulary: captionVocabulary() })
+    startCaptionTaps()
+    const gpu = info && info.backend && info.backend !== 'cpu' && info.backend !== 'accel'
+    showToast({
+      message: gpu ? `实时字幕已开启（${info.device || info.backend} 加速）` : '实时字幕已开启（CPU 识别）',
+      tone: 'success'
+    })
   } catch (e) {
-    showToast({ message: `字幕开启失败：${e.message}`, tone: 'error' })
+    captionEngineState.value = { state: 'error', message: (e && e.message) || '启动失败' }
+    captions.value = false
+    showToast({ message: `字幕开启失败：${(e && e.message) || e}`, tone: 'error' })
   }
 }
 
 async function stopCaptionFeed() {
-  /* 关字幕前把还没落定的草稿立刻落定，别让最后一句丢掉 */
-  flushDrafts()
-  if (captionUnsubscribe) {
-    captionUnsubscribe()
-    captionUnsubscribe = null
-  }
+  stopCaptionTaps()
   if (window.voxnote && window.voxnote.captions) {
     await window.voxnote.captions.stop().catch(() => {})
   }
-}
-
-function flushDrafts() {
-  settleTimers.forEach((timer, id) => {
-    clearTimeout(timer)
-    const item = subs.value.find((sub) => sub.id === id)
-    if (item) settleCaption(item)
-  })
-  settleTimers.clear()
+  if (captionEventOff) {
+    captionEventOff()
+    captionEventOff = null
+  }
+  captionEngineState.value = { state: 'idle', message: '' }
+  /* 引擎停止时会先把正在说的句子定稿；还没定稿的草稿在这里清掉 */
+  for (const info of activeDrafts.values()) {
+    subs.value = subs.value.filter((sub) => sub.id !== info.id)
+  }
+  activeDrafts.clear()
 }
 
 async function setCaptions(next) {
+  next = Boolean(next)
   captions.value = next
-  if (next) await startCaptionFeed()
-  else await stopCaptionFeed()
+  if (!window.voxnote || !window.voxnote.captions) return
+  if (!isHost.value) return
+  if (next) {
+    const status = await window.voxnote.captions.modelStatus().catch(() => null)
+    if (status) captionModel.value = { ...captionModel.value, ...status }
+    if (!status || !status.installed) {
+      /* 首次开启/模型已被删除：先引导下载，下载完成后自动开启字幕 */
+      captions.value = false
+      captionModelError.value = ''
+      captionModelProgress.value = null
+      captionModelOpen.value = true
+      return
+    }
+    await startCaptionFeed()
+  } else {
+    await stopCaptionFeed()
+  }
 }
 
 async function copyLink() {
@@ -2107,7 +2509,8 @@ function teardown() {
   reconnectTimer = null
   reconnectStartedAt = 0
   reconnectAttempt = 0
-  clearSettleTimers()
+  captionModelOpen.value = false
+  stopCaptionTaps()
   remoteTimers.forEach((timer) => clearTimeout(timer))
   remoteTimers.clear()
   reportEvent('leave')
@@ -2178,6 +2581,8 @@ async function endMeeting() {
 
 let timers = []
 onMounted(() => {
+  bindCaptionModelEvents()
+  refreshCaptionModel()
   load()
   timers = [
     setInterval(() => {
@@ -2209,6 +2614,10 @@ onBeforeUnmount(() => {
   }
   if (tracks.size) stopRecording({ silent: true }).catch(() => {})
   disposeEnhancedMic().catch(() => {})
+  if (captionModelOff) {
+    captionModelOff()
+    captionModelOff = null
+  }
   teardown()
 })
 </script>
@@ -2339,6 +2748,13 @@ onBeforeUnmount(() => {
             <span class="text-dim">字幕</span>
             <FpSwitch :model-value="captions" size="sm" @update:model-value="setCaptions" />
           </div>
+        </div>
+
+        <div
+          v-if="isHost && captionEngineState.message && ['starting', 'warming'].includes(captionEngineState.state)"
+          class="caption-engine-tip"
+        >
+          <span class="spinner" />{{ captionEngineState.message }}
         </div>
 
         <div
@@ -2576,6 +2992,38 @@ onBeforeUnmount(() => {
       </FpButton>
     </template>
   </FpModal>
+
+  <FpModal v-model:visible="captionModelOpen" title="下载语音识别模型">
+    <template #header>
+      <h3 class="modal-title">开启实时字幕需要下载语音识别模型</h3>
+    </template>
+    <p class="modal-note">
+      实时字幕由主持人电脑上的本地模型 Qwen3-ASR-0.6B 识别，所有参会者都能实时看到带发言人姓名的字幕。
+      模型包约 {{ formatModelSize(captionModel.sizeBytes || 950 * 1024 * 1024) }}，只需下载一次并保存在本机，之后开启字幕不再重复下载；可在「设置 → 语音识别模型」中随时删除，删除后实时字幕不可用。
+    </p>
+    <div
+      v-if="captionModelProgress && ['connecting', 'downloading', 'verifying', 'extracting', 'retry'].includes(captionModelProgress.phase)"
+      class="caption-model-progress"
+    >
+      <div class="update-progress-track">
+        <div class="update-progress-bar" :style="{ width: `${captionModelPercent}%` }" />
+      </div>
+      <div class="update-progress-text">{{ captionModelStatusText }}</div>
+    </div>
+    <p v-if="captionModelError || (captionModelProgress && captionModelProgress.phase === 'failed')" class="caption-model-error">
+      {{ captionModelError || captionModelProgress.message }}
+    </p>
+    <p v-if="!captionModelDownloading && captionModel.partialBytes" class="modal-note">
+      上次已下载 {{ formatModelSize(captionModel.partialBytes) }}，点击「继续下载」接着下，不用重头来。
+    </p>
+    <template #footer>
+      <FpButton v-if="captionModelDownloading" variant="ghost" @click="cancelCaptionModelDownload">取消下载</FpButton>
+      <FpButton v-else variant="ghost" @click="captionModelOpen = false">暂不开启</FpButton>
+      <FpButton v-if="!captionModelDownloading" variant="primary" :loading="captionModelBusy" @click="downloadCaptionModel">
+        {{ captionModel.partialBytes ? '继续下载并开启' : '下载并开启' }}
+      </FpButton>
+    </template>
+  </FpModal>
 </template>
 
 <style scoped>
@@ -2655,5 +3103,45 @@ onBeforeUnmount(() => {
   width: 168px;
   height: 168px;
   display: block;
+}
+.caption-engine-tip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 2px 8px;
+  font-size: 12px;
+  color: var(--color-text-secondary, #666);
+}
+.caption-model-progress {
+  margin: 12px 0 4px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(127, 127, 127, 0.08);
+}
+.caption-model-progress .update-progress-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.2);
+  overflow: hidden;
+}
+.caption-model-progress .update-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #0a84ff, #5ac8fa);
+  transition: width 0.2s ease;
+}
+.caption-model-progress .update-progress-text {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-text-secondary, #666);
+  word-break: break-word;
+}
+.caption-model-error {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #c0392b;
+  word-break: break-word;
 }
 </style>
