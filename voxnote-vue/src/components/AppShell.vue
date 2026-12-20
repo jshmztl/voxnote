@@ -3,12 +3,15 @@ import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import { auth, displayName, logout } from '../data/auth'
+import HelpCenter from './HelpCenter.vue'
 import logoUrl from '../assets/logo.png'
 
 const route = useRoute()
 const router = useRouter()
 
 const logoutOpen = ref(false)
+/* 帮助中心抽屉：不跳转路由，会中打开也不会打断会议 */
+const helpOpen = ref(false)
 
 const userName = computed(() => displayName())
 const userInitial = computed(() => userName.value.charAt(0))
@@ -70,6 +73,17 @@ function isActive(item) {
     </nav>
 
     <div class="nav-foot">
+      <button
+        type="button"
+        class="nav-util nav-util-btn"
+        :class="{ active: helpOpen }"
+        title="帮助与特性"
+        aria-haspopup="dialog"
+        @click="helpOpen = true"
+      >
+        <span class="ico-slot"><Icon name="circle-help" :size="16" /></span>
+        <span>帮助</span>
+      </button>
       <RouterLink
         to="/settings"
         class="nav-util"
@@ -96,6 +110,8 @@ function isActive(item) {
   <main class="main" :class="{ 'main-room': route.name === 'room' }">
     <RouterView />
   </main>
+
+  <HelpCenter v-model:visible="helpOpen" />
 
   <FpModal v-model:visible="logoutOpen" title="退出登录">
     <template #header>

@@ -124,6 +124,10 @@ body::after {
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: var(--color-border-strong); border-radius: 4px; }
 ::-webkit-scrollbar-track { background: transparent; }
+/* 整页（根滚动）不显示滚动条：主窗口是自绘标题栏，原生滚动条会沿窗口最右缘一直顶到窗口关闭按钮旁。
+ * 页面仍可正常滚轮 / 键盘滚动，滚动条只在面板内部出现。 */
+html { scrollbar-width: none; -ms-overflow-style: none; }
+html::-webkit-scrollbar { width: 0; height: 0; display: none; }
 
 :focus { outline: none; }
 :focus-visible {
@@ -1113,6 +1117,16 @@ html[data-theme="dark"] .modal-mask { background: rgba(0, 0, 0, 0.55); }
 }
 .nav-util:hover { background: var(--surface-3); color: var(--color-text-primary); }
 .nav-util.active { background: var(--color-accent-soft); color: var(--color-accent); font-weight: 600; }
+/* 导航底部按钮型入口（帮助中心）：与 RouterLink 入口保持同一外观 */
+button.nav-util {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+button.nav-util.active { background: var(--color-accent-soft); }
 
 .meeting-toolbar { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
 .meeting-toolbar .spacer { flex: 1; }
