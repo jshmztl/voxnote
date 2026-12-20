@@ -1,6 +1,8 @@
 /* 把安装包与 update.json 发布到腾讯 CNB 的公开仓库 Release（国内 CDN 直链）：
  *   https://cnb.cool/<repo>/-/releases/download/<tag>/<文件名>
  * 走 CNB OpenAPI 两阶段上传：POST asset-upload-url → PUT 预签名地址 → POST verify_url 确认。
+ * 网络层用 node:https / node:http 而不是 fetch：上传 120MB+ 安装包时不受 undici 默认 5 分钟响应头超时限制，
+ * 并且实时打印上传进度与速度，便于在 CI 日志里观察。
  *
  * 环境变量：
  *   CNB_TOKEN     必填，CNB 访问令牌（Authorization: Bearer）
@@ -12,7 +14,9 @@
  *   NOTES_FILE    可选，Release 正文文件；缺省用 update.json 里的 notes
  *   CNB_API_BASE  可选，默认 https://api.cnb.cool
  * 幂等：Release 已存在则 PATCH 标题/说明并置为最新；附件 overwrite=true 覆盖同名文件。 */
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import http from 'node:http'
+import https from 'node:https'
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
 import { basename } from 'node:path'
 
 const API = String(process.env.CNB_API_BASE || 'https://api.cnb.cool').replace(/\/+$/, '')
@@ -35,17 +39,35 @@ const baseHeaders = {
   'User-Agent': 'voxnote-publish'
 }
 
+function rawRequest(method, url, { headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url)
+    const mod = target.protocol === 'http:' ? http : https
+    const req = mod.request(target, { method, headers }, (res) => {
+      const chunks = []
+      res.on('data', (chunk) => chunks.push(chunk))
+      res.on('end', () => resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks) }))
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    req.setTimeout(0)
+    if (body !== null) req.end(body)
+    else req.end()
+  })
+}
+
 async function request(method, pathOrUrl, body) {
   const url = /^https?:\/\//i.test(pathOrUrl) ? pathOrUrl : `${API}${pathOrUrl}`
   const headers = { ...baseHeaders }
-  let payload
+  let payload = null
   if (body !== undefined) {
+    payload = Buffer.from(JSON.stringify(body), 'utf8')
     headers['Content-Type'] = 'application/json'
-    payload = JSON.stringify(body)
+    headers['Content-Length'] = String(payload.length)
   }
-  const res = await fetch(url, { method, headers, body: payload })
-  const text = await res.text()
-  if (!res.ok) throw new Error(`${method} ${url.startsWith(API) ? url.slice(API.length) : url.split('?')[0]} -> HTTP ${res.status} ${text.slice(0, 300)}`)
+  const res = await rawRequest(method, url, { headers, body: payload })
+  const text = res.body.toString('utf8')
+  if (res.status < 200 || res.status >= 300) throw new Error(`${method} ${url.startsWith(API) ? url.slice(API.length) : url.split('?')[0]} -> HTTP ${res.status} ${text.slice(0, 300)}`)
   if (!text) return null
   try {
     return JSON.parse(text)
@@ -89,6 +111,42 @@ async function ensureRelease() {
   return release
 }
 
+/* 把本地文件流式 PUT 到预签名上传地址（不能带 CNB 的 Authorization 头），每 10 秒打印一次进度 */
+function putFile(uploadUrl, filePath, size) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(uploadUrl)
+    const mod = target.protocol === 'http:' ? http : https
+    const req = mod.request(target, { method: 'PUT', headers: { 'Content-Length': String(size), 'User-Agent': 'voxnote-publish' } }, (res) => {
+      const chunks = []
+      res.on('data', (chunk) => chunks.push(chunk))
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+        if ((res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300) resolve()
+        else reject(new Error(`上传 ${basename(filePath)} 失败：HTTP ${res.statusCode} ${text.slice(0, 200)}`))
+      })
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    req.setTimeout(0)
+    let sent = 0
+    let lastAt = Date.now()
+    let lastSent = 0
+    const stream = createReadStream(filePath)
+    stream.on('data', (chunk) => {
+      sent += chunk.length
+      const now = Date.now()
+      if (now - lastAt >= 10000) {
+        const speed = (sent - lastSent) / 1024 / ((now - lastAt) / 1000)
+        console.log(`  ${basename(filePath)}：${(sent / 1048576).toFixed(1)} / ${(size / 1048576).toFixed(1)} MB（${speed.toFixed(0)} KB/s）`)
+        lastAt = now
+        lastSent = sent
+      }
+    })
+    stream.on('error', reject)
+    stream.pipe(req)
+  })
+}
+
 async function uploadAsset(releaseId, filePath) {
   const name = basename(filePath)
   const size = statSync(filePath).size
@@ -98,35 +156,52 @@ async function uploadAsset(releaseId, filePath) {
     overwrite: true
   })
   if (!info || !info.upload_url || !info.verify_url) throw new Error(`获取上传地址失败（${name}）`)
-  const data = readFileSync(filePath)
-  /* 预签名上传地址不能带 CNB 的 Authorization 头 */
-  const put = await fetch(info.upload_url, {
-    method: 'PUT',
-    headers: { 'Content-Length': String(size) },
-    body: data
-  })
-  if (!put.ok) throw new Error(`上传 ${name} 失败：HTTP ${put.status} ${(await put.text()).slice(0, 200)}`)
+  console.log(`开始上传 ${name}（${(size / 1048576).toFixed(1)} MB）`)
+  await putFile(info.upload_url, filePath, size)
   await request('POST', info.verify_url)
   console.log(`已上传 ${name}（${size} 字节）`)
+}
+
+function getStream(url) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url)
+    const mod = target.protocol === 'http:' ? http : https
+    const req = mod.request(target, { method: 'GET', headers: { Range: 'bytes=0-1023', 'User-Agent': 'voxnote-publish' } }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode || 0) && res.headers.location) {
+        res.resume()
+        const next = new URL(res.headers.location, target).toString()
+        resolve(getStream(next))
+        return
+      }
+      resolve(res)
+    })
+    req.on('error', reject)
+    req.setTimeout(0)
+    req.end()
+  })
 }
 
 async function verifyDownload(filePath) {
   const name = basename(filePath)
   const url = `https://cnb.cool/${repo}/-/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`
-  const res = await fetch(url, { redirect: 'follow', headers: { Range: 'bytes=0-1023' } })
-  if (!res.ok || !res.body) throw new Error(`直链校验失败 ${name}：HTTP ${res.status}`)
-  const reader = res.body.getReader()
+  const res = await getStream(url)
+  const status = res.statusCode || 0
+  if (status < 200 || status >= 300) {
+    res.resume()
+    throw new Error(`直链校验失败 ${name}：HTTP ${status}`)
+  }
   let bytes = 0
-  while (bytes < 1024) {
-    const { done, value } = await reader.read()
-    if (done) break
-    bytes += value ? value.length : 0
-  }
-  try {
-    await reader.cancel()
-  } catch {
-    /* 忽略取消异常 */
-  }
+  await new Promise((resolve) => {
+    res.on('data', (chunk) => {
+      bytes += chunk.length
+      if (bytes >= 1024) {
+        res.destroy()
+        resolve()
+      }
+    })
+    res.on('end', resolve)
+    res.on('error', () => resolve())
+  })
   if (bytes <= 0) throw new Error(`直链校验失败 ${name}：没有收到数据`)
   console.log(`直链可用：${url}（探测 ${bytes} 字节）`)
 }
