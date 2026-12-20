@@ -1,14 +1,16 @@
 /* 主进程 · 本地识别宿主进程（asr-host.exe）管理
- * 负责启动/停止随模型包分发的 sidecar：模型（Qwen3-ASR-0.6B GGUF）只加载与预热一次，
+ * 负责启动/停止 sidecar：exe 与 transcribe.cpp 运行时 DLL 随安装包分发（resources/asr-runtime），
+ * 模型（Qwen3-ASR-0.6B GGUF）由用户导入到 userData/models/asr/qwen3-asr-0.6b；只加载与预热一次，
  * 之后通过 stdin/stdout 的 JSON 行协议发送 PCM、接收文本。stdout 只读协议，stderr 写日志文件。 */
 import { spawn } from 'node:child_process'
 import { createWriteStream, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 
 export class AsrHost {
-  constructor({ modelDir, logPath, device = 'auto' }) {
+  constructor({ runtimeDir, modelDir, logPath, device = 'auto' }) {
+    this.runtimeDir = runtimeDir
     this.modelDir = modelDir
-    this.exePath = join(modelDir, 'asr-host.exe')
+    this.exePath = join(runtimeDir, 'asr-host.exe')
     this.modelPath = join(modelDir, 'Qwen3-ASR-0.6B-Q8_0.gguf')
     this.logPath = logPath
     this.device = device
@@ -38,7 +40,7 @@ export class AsrHost {
     this.buffer = ''
     this.stderrTail = ''
     const child = spawn(this.exePath, ['--model', this.modelPath, '--device', this.device], {
-      cwd: this.modelDir,
+      cwd: this.runtimeDir,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe']
     })

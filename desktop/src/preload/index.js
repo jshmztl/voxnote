@@ -28,20 +28,22 @@ contextBridge.exposeInMainWorld('voxnote', {
     }
   },
   clipboard: {
-    // 走系统剪贴板，窗口未聚焦时也能复制
+    // 写系统剪贴板，窗口未聚焦时也能复制
     write: (text) => ipcRenderer.invoke('clipboard:write', text)
   },
+  // 用系统默认浏览器打开外部链接（http/https）
+  openExternal: (url) => ipcRenderer.invoke('system:open-external', url),
   notify: {
     // 系统通知：应用最小化或失焦时提示会后识别结果，点击聚焦主窗口
     show: (payload) => ipcRenderer.invoke('notify', payload || {})
   },
   captions: {
     // 会中实时字幕（主持人端）：Qwen3-ASR-0.6B 本地模型，按人分轨 VAD + 滚动草稿 + 句末定稿
-    // 模型包（约 0.9GB）首次开启时下载，可随时删除；删除后实时字幕不可用
+    // 应用不下载模型：界面展示官方/国内下载地址，用户自行下载后 importModel 选择文件导入（.gguf 或整包 .zip，自动校验并放到模型目录）
     modelStatus: () => ipcRenderer.invoke('captions:model-status'),
-    downloadModel: () => ipcRenderer.invoke('captions:model-download'),
-    cancelDownload: () => ipcRenderer.invoke('captions:model-cancel'),
+    importModel: (filePath) => ipcRenderer.invoke('captions:model-import', filePath),
     removeModel: () => ipcRenderer.invoke('captions:model-remove'),
+    // 导入进度：{ phase: preparing/extracting/importing/verifying/done/failed, loaded, total, percent, speed, message }
     onModelProgress: (handler) => {
       const listener = (_event, payload) => handler(payload)
       ipcRenderer.on('asrModel:progress', listener)
@@ -74,7 +76,8 @@ contextBridge.exposeInMainWorld('voxnote', {
     reveal: (filePath) => ipcRenderer.invoke('recording:reveal', filePath)
   },
   window: {
-    minimize: () => ipcRenderer.send('window:minimize'),
+    // 最小化到托盘（会中同时自动呼出悬浮窗）；托盘不可用时主进程会退回系统最小化并返回 ok:false
+    minimize: () => ipcRenderer.invoke('window:minimize'),
     toggleMaximize: () => ipcRenderer.send('window:toggle-maximize'),
     close: () => ipcRenderer.send('window:close'),
     isMaximized: () => ipcRenderer.invoke('window:is-maximized'),

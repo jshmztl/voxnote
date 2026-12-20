@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import TRTC from 'trtc-sdk-v5'
 import PageHeader from '../components/PageHeader.vue'
+import AsrModelSources from '../components/AsrModelSources.vue'
 import { API } from '../data/api'
 import { activeMeeting, armedMeeting } from '../data/session'
 import { displayName, fetchRtcCredential } from '../data/auth'
@@ -147,7 +148,7 @@ let captionEventOff = null
 let captionModelOff = null
 /* 语音识别模型（Qwen3-ASR-0.6B，约 0.9GB）：首次开启实时字幕时下载，可在设置页删除 */
 const captionModelOpen = ref(false)
-const captionModel = ref({ installed: false, downloading: false, sizeBytes: 0, partialBytes: 0 })
+const captionModel = ref({ installed: false, importing: false, sizeBytes: 0, sources: [] })
 const captionModelProgress = ref(null)
 const captionModelError = ref('')
 const captionModelBusy = ref(false)
@@ -1976,35 +1977,34 @@ function formatModelSpeed(bytesPerSec) {
   return `${Math.max(1, Math.round(n / 1024))} KB/s`
 }
 
-const captionModelDownloading = computed(() => {
+const captionModelImporting = computed(() => {
   const p = captionModelProgress.value
-  if (captionModel.value.downloading) return true
-  return Boolean(p && ['connecting', 'downloading', 'verifying', 'extracting', 'retry'].includes(p.phase))
+  if (captionModel.value.importing) return true
+  return Boolean(p && ['preparing', 'extracting', 'importing', 'verifying'].includes(p.phase))
 })
 
 const captionModelPercent = computed(() => {
   const p = captionModelProgress.value
   if (!p) return 0
   if (typeof p.percent === 'number' && Number.isFinite(p.percent)) return Math.max(0, Math.min(100, p.percent))
-  if (p.phase === 'verifying' || p.phase === 'extracting') return 100
+  if (p.phase === 'verifying' || p.phase === 'extracting' || p.phase === 'done') return 100
   return 0
 })
 
 const captionModelStatusText = computed(() => {
   const p = captionModelProgress.value
   if (!p) return ''
-  if (p.phase === 'connecting') return `正在连接下载源 ${p.source || ''}…`
-  if (p.phase === 'downloading') {
+  if (p.phase === 'preparing') return '正在准备导入…'
+  if (p.phase === 'extracting') return '正在从压缩包中提取模型文件…'
+  if (p.phase === 'importing') {
     const parts = []
     if (typeof p.percent === 'number') parts.push(`${p.percent.toFixed(1)}%`)
     if (p.loaded) parts.push(`${formatModelSize(p.loaded)}${p.total ? ` / ${formatModelSize(p.total)}` : ''}`)
     if (p.speed) parts.push(formatModelSpeed(p.speed))
-    return `正在下载语音识别模型：${parts.join(' · ')}`
+    return `正在导入模型文件：${parts.join(' · ')}`
   }
-  if (p.phase === 'verifying') return '下载完成，正在校验模型包（SHA-256）…'
-  if (p.phase === 'extracting') return '正在解压模型包…'
-  if (p.phase === 'retry') return p.message || '下载源不可用，正在切换…'
-  if (p.phase === 'cancelled') return p.message || '已取消下载'
+  if (p.phase === 'verifying') return '正在校验模型文件（SHA-256）…'
+  if (p.phase === 'done') return '模型已导入'
   return p.message || ''
 })
 
@@ -2019,12 +2019,12 @@ function bindCaptionModelEvents() {
   captionModelOff = window.voxnote.captions.onModelProgress((payload) => {
     if (!payload) return
     captionModelProgress.value = payload
-    if (payload.phase === 'failed') captionModelError.value = payload.message || '下载失败'
+    if (payload.phase === 'failed') captionModelError.value = payload.message || '导入失败'
     if (payload.phase === 'done') {
       captionModelError.value = ''
       refreshCaptionModel().then(() => {
         showToast({ message: '语音识别模型已就绪', tone: 'success' })
-        /* 是从“开启字幕”引导过来的：下载完自动把字幕打开 */
+        /* 是从“开启字幕”引导过来的：导入完自动把字幕打开 */
         if (captionModelOpen.value && meeting.value && isHost.value) {
           captionModelOpen.value = false
           captions.value = true
@@ -2032,30 +2032,26 @@ function bindCaptionModelEvents() {
         }
       })
     }
-    if (payload.phase === 'cancelled' || payload.phase === 'failed') refreshCaptionModel()
+    if (payload.phase === 'failed') refreshCaptionModel()
   })
 }
 
-async function downloadCaptionModel() {
+/* 选择用户自行下载的模型文件（.gguf 单文件，或整包 .zip）导入；导入完成由 onModelProgress('done') 自动开启字幕 */
+async function importCaptionModel() {
   if (!window.voxnote || !window.voxnote.captions || captionModelBusy.value) return
   captionModelError.value = ''
   captionModelBusy.value = true
   bindCaptionModelEvents()
   try {
-    await window.voxnote.captions.downloadModel()
-    captionModel.value = { ...captionModel.value, downloading: true }
+    const result = await window.voxnote.captions.importModel()
+    if (!result || result.canceled) return
+    if (result.status) captionModel.value = { ...captionModel.value, ...result.status }
+    if (result.ok === false) captionModelError.value = result.error || '导入失败'
   } catch (e) {
-    captionModelError.value = (e && e.message) || '下载失败'
+    captionModelError.value = (e && e.message) || '导入失败'
   } finally {
     captionModelBusy.value = false
   }
-}
-
-async function cancelCaptionModelDownload() {
-  if (!window.voxnote || !window.voxnote.captions) return
-  await window.voxnote.captions.cancelDownload().catch(() => {})
-  captionModelProgress.value = null
-  await refreshCaptionModel()
 }
 
 /* ---------- 草稿 / 撤稿（SSE 广播与主持人本机事件共用） ---------- */
@@ -3013,18 +3009,17 @@ onBeforeUnmount(() => {
     </template>
   </FpModal>
 
-  <FpModal v-model:visible="captionModelOpen" title="下载语音识别模型">
+  <FpModal v-model:visible="captionModelOpen" title="导入语音识别模型">
     <template #header>
-      <h3 class="modal-title">开启实时字幕需要下载语音识别模型</h3>
+      <h3 class="modal-title">开启实时字幕需要先导入语音识别模型</h3>
     </template>
     <p class="modal-note">
       实时字幕由主持人电脑上的本地模型 Qwen3-ASR-0.6B 识别，所有参会者都能实时看到带发言人姓名的字幕。
-      模型包约 {{ formatModelSize(captionModel.sizeBytes || 950 * 1024 * 1024) }}，只需下载一次并保存在本机，之后开启字幕不再重复下载；可在「设置 → 语音识别模型」中随时删除，删除后实时字幕不可用。
+      模型文件约 {{ formatModelSize(captionModel.sizeBytes || 850423456) }}（{{ captionModel.fileName || 'Qwen3-ASR-0.6B-Q8_0.gguf' }}）。
+      应用不再内置下载：请复制下面任一地址到浏览器下载（推荐第一个国内加速地址），下载后点「选择模型文件」导入，应用会自动校验并放到模型目录，导入成功后自动开启字幕。
     </p>
-    <div
-      v-if="captionModelProgress && ['connecting', 'downloading', 'verifying', 'extracting', 'retry'].includes(captionModelProgress.phase)"
-      class="caption-model-progress"
-    >
+    <AsrModelSources :sources="captionModel.sources || []" />
+    <div v-if="captionModelImporting" class="caption-model-progress">
       <div class="update-progress-track">
         <div class="update-progress-bar" :style="{ width: `${captionModelPercent}%` }" />
       </div>
@@ -3033,14 +3028,10 @@ onBeforeUnmount(() => {
     <p v-if="captionModelError || (captionModelProgress && captionModelProgress.phase === 'failed')" class="caption-model-error">
       {{ captionModelError || captionModelProgress.message }}
     </p>
-    <p v-if="!captionModelDownloading && captionModel.partialBytes" class="modal-note">
-      上次已下载 {{ formatModelSize(captionModel.partialBytes) }}，点击「继续下载」接着下，不用重头来。
-    </p>
     <template #footer>
-      <FpButton v-if="captionModelDownloading" variant="ghost" @click="cancelCaptionModelDownload">取消下载</FpButton>
-      <FpButton v-else variant="ghost" @click="captionModelOpen = false">暂不开启</FpButton>
-      <FpButton v-if="!captionModelDownloading" variant="primary" :loading="captionModelBusy" @click="downloadCaptionModel">
-        {{ captionModel.partialBytes ? '继续下载并开启' : '下载并开启' }}
+      <FpButton variant="ghost" @click="captionModelOpen = false">暂不开启</FpButton>
+      <FpButton variant="primary" :loading="captionModelImporting || captionModelBusy" @click="importCaptionModel">
+        <Icon name="upload" :size="15" />选择模型文件并开启
       </FpButton>
     </template>
   </FpModal>

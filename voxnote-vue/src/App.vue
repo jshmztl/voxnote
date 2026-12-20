@@ -3,6 +3,7 @@ import { computed, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import AppShell from './components/AppShell.vue'
 import WindowChrome from './components/WindowChrome.vue'
+import UpdateNotifier from './components/UpdateNotifier.vue'
 import { startAsrWorker, stopAsrWorker } from './data/asrWorker'
 
 const route = useRoute()
@@ -41,5 +42,6 @@ watch(
   <WindowChrome />
   <RouterView v-if="bare" />
   <AppShell v-else />
+  <UpdateNotifier />
   <FpToastHost />
 </template>

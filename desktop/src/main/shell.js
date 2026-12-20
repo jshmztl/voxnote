@@ -9,7 +9,11 @@ import { APP_ORIGIN } from './protocol.js'
 import { getMainWindow, isDevRuntimeMode, setForceQuit, setMeetingActive } from './window.js'
 
 const DEV_SERVER_URL = process.env.ELECTRON_RENDERER_URL
-const ICON_PATH = join(__dirname, '../../build/icon.png')
+/* 打包后图标由 electron-builder 的 extraResources 放到 resources/icon.png（见 electron-builder.yml），
+ * 开发态（含 electron . 启动）直接用源码目录 desktop/build/icon.png；托盘与悬浮窗都必须用软件自己的 logo，
+ * 避免退回 Electron 默认图标 / 托盘因找不到图标而创建失败 */
+const SHELL_DEV_RUNTIME = process.defaultApp === true || !app.isPackaged
+const ICON_PATH = SHELL_DEV_RUNTIME ? join(__dirname, '../../build/icon.png') : join(process.resourcesPath, 'icon.png')
 
 const SHORTCUT_DEFS = [
   { id: 'mute', accelerator: 'CommandOrControl+Shift+M' },
@@ -31,6 +35,8 @@ let floatWindow = null
 let floatState = {}
 let floatPinned = true
 let floatAutoShown = false
+/* 托盘不可用、退回系统最小化时抑制 minimize 事件重入 */
+let suppressMinimizeHook = false
 
 function sendToMain(channel, payload) {
   const win = getMainWindow()
@@ -214,13 +220,34 @@ function showFloatAuto() {
   return false
 }
 
-/* 主窗口创建后调用一次：挂上“最小化自动呼出悬浮窗 / 恢复自动收起”的监听 */
+/* 最小化到托盘（标题栏最小化按钮 / 系统最小化统一走这里）：
+ * 窗口隐藏进托盘而不留在任务栏；会中同时自动呼出悬浮窗，主窗口与悬浮窗互斥。
+ * 托盘不可用（极少数环境）时退回系统最小化到任务栏，避免窗口“消失”又无处恢复。 */
+function minimizeMainToTray() {
+  const win = getMainWindow()
+  if (!win || win.isDestroyed()) return { ok: false, error: '窗口不存在' }
+  if (!ensureIdleTray()) {
+    suppressMinimizeHook = true
+    win.minimize()
+    setTimeout(() => {
+      suppressMinimizeHook = false
+    }, 300)
+    return { ok: false, error: '系统托盘不可用，已最小化到任务栏' }
+  }
+  win.hide()
+  showFloatAuto()
+  return { ok: true }
+}
+
+/* 主窗口创建后调用一次：挂上“最小化到托盘 + 自动呼出悬浮窗 / 恢复自动收起”的监听 */
 function attachMainWindowHooks() {
   const win = getMainWindow()
   if (!win || win.__shellHooks) return
   win.__shellHooks = true
   win.on('minimize', () => {
-    showFloatAuto()
+    /* 系统级最小化（任务栏右键最小化 / Win+↓ 等）也收进托盘；退回任务栏的最小化会被 suppress 标记跳过 */
+    if (suppressMinimizeHook) return
+    minimizeMainToTray()
   })
   win.on('restore', () => {
     if (floatAutoShown) closeFloat()
@@ -379,6 +406,7 @@ export {
   ensureIdleTray,
   disableTray,
   attachMainWindowHooks,
+  minimizeMainToTray,
   showFloatAuto,
   quitApp,
   shutdownShell

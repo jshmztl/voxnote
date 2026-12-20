@@ -27,8 +27,11 @@ function syncTitlebarClass() {
   document.documentElement.classList.toggle('has-titlebar', showBar.value)
 }
 
-function minimize() {
-  window.voxnote.window.minimize()
+async function minimize() {
+  const result = await window.voxnote.window.minimize().catch((e) => ({ ok: false, error: (e && e.message) || String(e) }))
+  if (result && result.ok === false) {
+    showToast({ message: result.error || '系统托盘不可用，已最小化到任务栏', tone: 'warning' })
+  }
 }
 
 function toggleMaximize() {

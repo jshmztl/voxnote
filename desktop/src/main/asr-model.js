@@ -1,14 +1,14 @@
-/* 主进程 · 语音识别模型包管理（Qwen3-ASR-0.6B，按需下载）
- * 首次开启实时字幕时下载模型包（约 0.9GB，内含 transcribe.cpp 运行时 DLL、asr-host.exe、GGUF 与预热片段），
- * 保存到 userData/models/asr/qwen3-asr-0.6b；用户可在设置页随时删除，删除后实时字幕不可用（再次开启会引导重新下载）。
- * 下载走 Cloudflare 代理（dl.jshmztl.de5.net）并回退 GitHub Release，支持 Range 断点续传与 sha256 校验。 */
-import { app, BrowserWindow, net } from 'electron'
+/* 主进程 · 语音识别模型文件管理（Qwen3-ASR-0.6B GGUF，用户自行下载后导入）
+ * 应用内不再下载模型：界面展示官方 / 国内下载地址，用户用浏览器下载后点「选择模型文件」导入
+ * （支持单文件 .gguf，也支持整包 .zip —— 会自动取出里面的 Qwen3-ASR-0.6B-Q8_0.gguf），
+ * 校验文件大小与 SHA-256 后放到 userData/models/asr/qwen3-asr-0.6b/；可随时删除，删除后实时字幕不可用。
+ * 推理运行时（asr-host.exe + transcribe.cpp DLL + warmup.pcm，约 55MB）随安装包一起分发，用户只需准备 GGUF 一个文件。 */
+import { app, BrowserWindow } from 'electron'
 import {
   createReadStream,
   createWriteStream,
   existsSync,
   mkdirSync,
-  readFileSync,
   readdirSync,
   renameSync,
   rmSync,
@@ -16,30 +16,50 @@ import {
   unlinkSync,
   writeFileSync
 } from 'node:fs'
-import { join } from 'node:path'
+import { join, extname } from 'node:path'
 import { createHash } from 'node:crypto'
-import { Readable, Transform } from 'node:stream'
+import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { tmpdir } from 'node:os'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 
-/* 打包脚本（scripts/package-asr-model.mjs）产出 zip 后回填 sizeBytes / sha256 */
 export const ASR_MODEL = {
   id: 'qwen3-asr-0.6b',
-  packageVersion: 'v1',
   displayName: 'Qwen3-ASR-0.6B',
   dirName: 'qwen3-asr-0.6b',
-  fileName: 'voxnote-asr-qwen3-0.6b-q8-v1.zip',
-  /* 由 scripts/package_asr_model.py 打包后回填（含 asr-host.exe + transcribe.cpp Vulkan/CPU 运行时 + Q8_0 模型 + 预热片段） */
-  sizeBytes: 868931654,
-  sha256: 'faeb7824e78697fbf828c38e58c2f2364e1e93f4d32ea12e61d699a118ec6aab',
-  urls: [
-    'https://dl.jshmztl.de5.net/jshmztl/voxnote/releases/download/asr-model-qwen3-0.6b-v1/voxnote-asr-qwen3-0.6b-q8-v1.zip',
-    'https://github.com/jshmztl/voxnote/releases/download/asr-model-qwen3-0.6b-v1/voxnote-asr-qwen3-0.6b-q8-v1.zip'
-  ],
-  requiredFiles: ['asr-host.exe', 'transcribe.dll', 'Qwen3-ASR-0.6B-Q8_0.gguf', 'warmup.pcm']
+  fileName: 'Qwen3-ASR-0.6B-Q8_0.gguf',
+  /* handy-computer/Qwen3-ASR-0.6B-gguf 的 Q8_0（transcribe.cpp 专用转换格式，不能换成 llama.cpp 版 GGUF） */
+  sizeBytes: 850423456,
+  sha256: 'f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8',
+  /* 给用户自行下载的地址（按推荐顺序）：应用内不发起下载，复制到浏览器下载后回来导入 */
+  sources: [
+    {
+      id: 'cloudflare',
+      label: '国内加速（Cloudflare 代理 · 完整包 zip）',
+      url: 'https://dl.jshmztl.de5.net/jshmztl/voxnote/releases/download/asr-model-qwen3-0.6b-v1/voxnote-asr-qwen3-0.6b-q8-v1.zip',
+      hint: '浏览器打开下载，下载好的 zip 可直接导入（包内含模型与运行时，应用只取其中的 GGUF）'
+    },
+    {
+      id: 'hf-mirror',
+      label: '国内镜像（hf-mirror · 单文件 GGUF）',
+      url: 'https://hf-mirror.com/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf'
+    },
+    {
+      id: 'huggingface',
+      label: '官方源（HuggingFace · 单文件 GGUF）',
+      url: 'https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf'
+    }
+  ]
+}
+
+/* 推理运行时目录：打包后在 resources/asr-runtime（electron-builder extraResources），
+ * 开发态（含 electron . 启动，Electron 45 下 app.isPackaged 不可靠）在源码 desktop/resources/asr-runtime */
+export function runtimeDir() {
+  const dev = process.defaultApp === true || !app.isPackaged
+  return dev ? join(__dirname, '../../resources/asr-runtime') : join(process.resourcesPath, 'asr-runtime')
 }
 
 function modelRoot() {
@@ -50,34 +70,16 @@ export function modelDir() {
   return join(modelRoot(), ASR_MODEL.dirName)
 }
 
-function markerFile() {
-  return join(modelDir(), 'installed.json')
+export function modelFilePath() {
+  return join(modelDir(), ASR_MODEL.fileName)
 }
 
-function zipPartFile() {
-  return join(modelRoot(), `${ASR_MODEL.fileName}.part`)
-}
-
-/* 是否已安装：版本标记 + 关键文件齐全且非空 */
+/* 是否已安装：模型文件存在且大小与官方 Q8_0 完全一致 */
 export function isModelInstalled() {
   try {
-    const marker = JSON.parse(readFileSync(markerFile(), 'utf8'))
-    if (!marker || marker.version !== ASR_MODEL.packageVersion) return false
-    return ASR_MODEL.requiredFiles.every((name) => {
-      const file = join(modelDir(), name)
-      return existsSync(file) && statSync(file).size > 0
-    })
+    return existsSync(modelFilePath()) && statSync(modelFilePath()).size === ASR_MODEL.sizeBytes
   } catch {
     return false
-  }
-}
-
-/* 已下载但尚未完整/解压的断点大小（用于设置页提示“继续下载”） */
-function partialSize() {
-  try {
-    return statSync(zipPartFile()).size
-  } catch {
-    return 0
   }
 }
 
@@ -102,14 +104,14 @@ export function modelStatus() {
   return {
     id: ASR_MODEL.id,
     displayName: ASR_MODEL.displayName,
-    version: ASR_MODEL.packageVersion,
     installed,
-    downloading: Boolean(job),
-    cancelling: Boolean(job && job.cancelRequested),
+    importing: Boolean(job),
     phase: job ? job.phase : '',
     sizeBytes: ASR_MODEL.sizeBytes,
-    partialBytes: installed ? 0 : partialSize(),
-    path: modelDir(),
+    sha256: ASR_MODEL.sha256,
+    fileName: ASR_MODEL.fileName,
+    path: modelFilePath(),
+    sources: ASR_MODEL.sources,
     error: job && job.phase === 'failed' ? job.error : ''
   }
 }
@@ -124,213 +126,167 @@ function sha256File(path) {
   })
 }
 
-/* Windows 自带 bsdtar（System32\tar.exe）可直接解压 zip；失败时退回 PowerShell Expand-Archive */
+function formatSize(bytes) {
+  return `${(Number(bytes) / 1024 / 1024).toFixed(1)} MB`
+}
+
+function findModelFile(dir, depth = 0) {
+  if (depth > 3) return ''
+  let entries = []
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return ''
+  }
+  /* 优先精确匹配官方文件名，其次任意 .gguf */
+  for (const entry of entries) {
+    if (entry.isFile() && entry.name === ASR_MODEL.fileName) return join(dir, entry.name)
+  }
+  for (const entry of entries) {
+    if (entry.isFile() && entry.name.toLowerCase().endsWith('.gguf')) return join(dir, entry.name)
+  }
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      const found = findModelFile(join(dir, entry.name), depth + 1)
+      if (found) return found
+    }
+  }
+  return ''
+}
+
+/* 解压整包 zip 到临时目录：优先 Windows 自带 tar.exe（bsdtar，约 1 秒），失败退回 PowerShell Expand-Archive */
 async function extractZip(zipPath, targetDir) {
-  mkdirSync(targetDir, { recursive: true })
   const tarExe = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
-  try {
-    if (!existsSync(tarExe)) throw new Error('tar.exe 不存在')
-    await execFileAsync(tarExe, ['-xf', zipPath, '-C', targetDir], { windowsHide: true, maxBuffer: 4 * 1024 * 1024 })
-    return
-  } catch (e) {
-    /* 退回 PowerShell；路径里的单引号转义成两个单引号 */
-    const quote = (value) => String(value).replace(/'/g, "''")
-    const script = `Expand-Archive -LiteralPath '${quote(zipPath)}' -DestinationPath '${quote(targetDir)}' -Force`
-    await execFileAsync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
-      { windowsHide: true, maxBuffer: 4 * 1024 * 1024 }
-    )
-  }
-}
-
-/* 单个源下载到 .part（支持续传）；返回完成的 part 文件路径 */
-async function downloadFrom(url, signal, onProgress) {
-  const partPath = zipPartFile()
-  let existing = partialSize()
-  const total = ASR_MODEL.sizeBytes
-  if (existing > total) {
-    unlinkSync(partPath)
-    existing = 0
-  }
-  if (existing >= total && total > 0) return partPath
-
-  const headers = { 'User-Agent': 'VoxNote-ASR-Model' }
-  if (existing > 0) headers.Range = `bytes=${existing}-`
-  const res = await net.fetch(url, { headers, redirect: 'follow', signal })
-  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`)
-  /* 服务器忽略 Range 返回 200：从头写；返回 206：追加续传 */
-  let startAt = existing
-  if (existing > 0 && res.status !== 206) {
-    startAt = 0
-  }
-  let loaded = startAt
-  const startedAt = Date.now()
-  let lastReport = 0
-  const report = (force) => {
-    const now = Date.now()
-    if (!force && now - lastReport < 250) return
-    lastReport = now
-    const elapsed = Math.max(0.2, (now - startedAt) / 1000)
-    const speed = ((loaded - startAt) || loaded) / elapsed
-    onProgress({
-      loaded,
-      total: total || loaded,
-      percent: total ? Math.min(100, Math.round((loaded / total) * 1000) / 10) : null,
-      speed
-    })
-  }
-  report(true)
-  const counter = new Transform({
-    transform(chunk, _encoding, callback) {
-      loaded += chunk.length
-      report(false)
-      callback(null, chunk)
-    }
-  })
-  const body = typeof res.body.getReader === 'function' ? Readable.fromWeb(res.body) : res.body
-  await pipeline(body, counter, createWriteStream(partPath, { flags: startAt > 0 ? 'a' : 'w' }))
-  report(true)
-  const finalSize = statSync(partPath).size
-  if (total > 0 && finalSize !== total) {
-    throw new Error(`下载不完整（${finalSize}/${total} 字节）`)
-  }
-  return partPath
-}
-
-async function runDownload() {
-  const partPath = zipPartFile()
-  const errors = []
-  let lastError = null
-  for (let index = 0; index < ASR_MODEL.urls.length; index += 1) {
-    if (job.cancelRequested) break
-    const url = ASR_MODEL.urls[index]
-    const source = (() => {
-      try {
-        return new URL(url).host
-      } catch {
-        return url
-      }
-    })()
-    const controller = new AbortController()
-    job.controller = controller
-    job.phase = 'downloading'
-    emitProgress({ phase: 'connecting', source, attempt: index + 1, attempts: ASR_MODEL.urls.length, percent: 0, loaded: partialSize(), total: ASR_MODEL.sizeBytes, speed: 0 })
+  let tarFailed = false
+  if (existsSync(tarExe)) {
     try {
-      await downloadFrom(url, controller.signal, (p) => {
-        job.phase = 'downloading'
-        emitProgress({ phase: 'downloading', source, attempt: index + 1, attempts: ASR_MODEL.urls.length, ...p })
-      })
-      lastError = null
-      break
+      await execFileAsync(tarExe, ['-xf', zipPath, '-C', targetDir], { windowsHide: true, maxBuffer: 4 * 1024 * 1024 })
     } catch (e) {
-      if (job.cancelRequested || (e && e.name === 'AbortError')) {
-        emitProgress({ phase: 'cancelled', message: '已取消下载，已下载部分会保留，下次可继续' })
-        return
-      }
-      lastError = e
-      errors.push(`${source}: ${(e && e.message) || e}`)
-      if (index < ASR_MODEL.urls.length - 1) {
-        emitProgress({
-          phase: 'retry',
-          source,
-          message: `${source} 下载失败（${(e && e.message) || e}），正在切换下一个下载源…`
-        })
-      }
+      tarFailed = true
     }
+  } else {
+    tarFailed = true
   }
-  if (job.cancelRequested) {
-    emitProgress({ phase: 'cancelled', message: '已取消下载，已下载部分会保留，下次可继续' })
-    return
-  }
-  if (lastError) throw lastError
-
-  /* 校验整包 sha256，防止代理/镜像被替换或下载损坏 */
-  job.phase = 'verifying'
-  emitProgress({ phase: 'verifying', loaded: ASR_MODEL.sizeBytes, total: ASR_MODEL.sizeBytes, percent: 100, speed: 0 })
-  const actual = await sha256File(partPath)
-  if (ASR_MODEL.sha256 && actual !== ASR_MODEL.sha256) {
-    unlinkSync(partPath)
-    throw new Error('模型包校验失败（SHA-256 不一致），已删除损坏文件，请重新下载')
-  }
-
-  /* 解压到目标目录：先清空旧目录，避免残留旧版本文件 */
-  job.phase = 'extracting'
-  emitProgress({ phase: 'extracting', loaded: ASR_MODEL.sizeBytes, total: ASR_MODEL.sizeBytes, percent: 100, speed: 0 })
-  const dir = modelDir()
-  rmSync(dir, { recursive: true, force: true })
-  await extractZip(partPath, dir)
-
-  /* 兼容 zip 里多包一层目录的情况：把文件提到根目录 */
-  const missing = ASR_MODEL.requiredFiles.filter((name) => !existsSync(join(dir, name)))
-  if (missing.length) {
-    const entries = readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory())
-    if (entries.length === 1) {
-      const inner = join(dir, entries[0].name)
-      if (ASR_MODEL.requiredFiles.every((name) => existsSync(join(inner, name)))) {
-        for (const name of readdirSync(inner)) renameSync(join(inner, name), join(dir, name))
-        rmSync(inner, { recursive: true, force: true })
-      }
-    }
-  }
-  const stillMissing = ASR_MODEL.requiredFiles.filter((name) => !existsSync(join(dir, name)))
-  if (stillMissing.length) {
-    throw new Error(`模型包内容不完整（缺少 ${stillMissing.join('、')}）`)
-  }
-  writeFileSync(
-    markerFile(),
-    JSON.stringify(
-      { id: ASR_MODEL.id, version: ASR_MODEL.packageVersion, sha256: actual, installedAt: new Date().toISOString() },
-      null,
-      2
-    )
+  if (!tarFailed && findModelFile(targetDir)) return
+  /* PowerShell 兜底；路径里的单引号转义成两个单引号 */
+  const quote = (value) => String(value).replace(/'/g, "''")
+  const script = `Expand-Archive -LiteralPath '${quote(zipPath)}' -DestinationPath '${quote(targetDir)}' -Force`
+  await execFileAsync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+    { windowsHide: true, maxBuffer: 4 * 1024 * 1024 }
   )
-  try {
-    unlinkSync(partPath)
-  } catch {
-    /* 清理失败不影响使用 */
-  }
-  emitProgress({ phase: 'done', loaded: ASR_MODEL.sizeBytes, total: ASR_MODEL.sizeBytes, percent: 100, speed: 0 })
 }
 
-/* 开始下载（幂等）：立即返回，进度通过 asrModel:progress 事件广播，完成后 isModelInstalled() 为 true */
-export function startModelDownload() {
-  if (isModelInstalled()) return { started: false, installed: true }
-  if (job) return { started: false, alreadyRunning: true }
-  mkdirSync(modelRoot(), { recursive: true })
-  job = { phase: 'downloading', cancelRequested: false, controller: null, error: '' }
-  runDownload()
-    .catch((e) => {
-      if (!job) return
+/* 导入用户自行下载的模型文件（.gguf 单文件，或含模型的整包 .zip）：
+ * 1) zip 先解压到临时目录并找到 GGUF；2) 校验大小；3) 带进度复制到模型目录；4) 校验 SHA-256 后原子替换；5) 写安装标记。
+ * 进度通过 asrModel:progress 广播（phase: preparing/extracting/importing/verifying/done/failed）。 */
+export async function importModelFile(filePath) {
+  if (job) throw new Error('正在导入模型，请稍候')
+  const ext = extname(String(filePath || '')).toLowerCase()
+  if (!['.gguf', '.zip'].includes(ext)) throw new Error('请选择 .gguf 模型文件，或包含模型的整包 .zip')
+  if (!existsSync(filePath)) throw new Error('找不到所选文件')
+
+  job = { phase: 'preparing', error: '' }
+  const tempDir = join(tmpdir(), `voxnote-asr-import-${Date.now()}`)
+  const target = modelFilePath()
+  const tempTarget = `${target}.importing`
+  let createdTempDir = false
+  try {
+    let source = filePath
+    if (ext === '.zip') {
+      job.phase = 'extracting'
+      emitProgress({ phase: 'extracting', percent: 0 })
+      mkdirSync(tempDir, { recursive: true })
+      createdTempDir = true
+      await extractZip(filePath, tempDir)
+      source = findModelFile(tempDir)
+      if (!source) throw new Error(`压缩包里没有找到模型文件（${ASR_MODEL.fileName}）`)
+    }
+
+    /* 先校验大小，避免把下载不完整或选错的文件复制进来 */
+    const sourceSize = statSync(source).size
+    if (sourceSize !== ASR_MODEL.sizeBytes) {
+      throw new Error(
+        `模型文件大小不正确：应为 ${formatSize(ASR_MODEL.sizeBytes)}（${ASR_MODEL.sizeBytes} 字节），当前 ${formatSize(sourceSize)}，请确认已完整下载 Qwen3-ASR-0.6B-Q8_0.gguf`
+      )
+    }
+
+    mkdirSync(modelDir(), { recursive: true })
+    job.phase = 'importing'
+    const total = ASR_MODEL.sizeBytes
+    const startedAt = Date.now()
+    let loaded = 0
+    let lastReport = 0
+    emitProgress({ phase: 'importing', loaded: 0, total, percent: 0, speed: 0 })
+    const counter = new Transform({
+      transform(chunk, _encoding, callback) {
+        loaded += chunk.length
+        const now = Date.now()
+        if (now - lastReport >= 200 || loaded >= total) {
+          lastReport = now
+          const elapsed = Math.max(0.2, (now - startedAt) / 1000)
+          emitProgress({
+            phase: 'importing',
+            loaded,
+            total,
+            percent: Math.min(100, Math.round((loaded / total) * 1000) / 10),
+            speed: loaded / elapsed
+          })
+        }
+        callback(null, chunk)
+      }
+    })
+    try {
+      await pipeline(createReadStream(source), counter, createWriteStream(tempTarget))
+    } catch (e) {
+      rmSync(tempTarget, { force: true })
+      throw new Error(`写入模型文件失败：${(e && e.message) || e}`)
+    }
+
+    /* 完整性校验：SHA-256 必须与官方 Qwen3-ASR-0.6B-Q8_0.gguf 一致 */
+    job.phase = 'verifying'
+    emitProgress({ phase: 'verifying', loaded: total, total, percent: 100, speed: 0 })
+    const actual = await sha256File(tempTarget)
+    if (actual !== ASR_MODEL.sha256) {
+      rmSync(tempTarget, { force: true })
+      throw new Error('模型文件校验失败（SHA-256 不一致），文件可能损坏或不是 Qwen3-ASR-0.6B-Q8_0.gguf')
+    }
+    try {
+      if (existsSync(target)) unlinkSync(target)
+    } catch (e) {
+      /* 旧文件删除失败时下面的 rename 会报错并提示 */
+    }
+    renameSync(tempTarget, target)
+    writeFileSync(
+      join(modelDir(), 'installed.json'),
+      JSON.stringify(
+        { id: ASR_MODEL.id, sha256: actual, source: filePath, importedAt: new Date().toISOString() },
+        null,
+        2
+      )
+    )
+    job = null
+    emitProgress({ phase: 'done', loaded: total, total, percent: 100, speed: 0 })
+    return { ok: true, status: modelStatus() }
+  } catch (e) {
+    const message = (e && e.message) || String(e)
+    rmSync(tempTarget, { force: true })
+    if (job) {
       job.phase = 'failed'
-      job.error = (e && e.message) || String(e)
-      emitProgress({ phase: 'failed', message: job.error })
-    })
-    .finally(() => {
-      job = null
-    })
-  return { started: true }
-}
-
-export function cancelModelDownload() {
-  if (!job) return { cancelled: false }
-  job.cancelRequested = true
-  try {
-    if (job.controller) job.controller.abort()
-  } catch {
-    /* 已结束时忽略 */
+      job.error = message
+    }
+    emitProgress({ phase: 'failed', message })
+    throw new Error(message)
+  } finally {
+    job = null
+    if (createdTempDir) rmSync(tempDir, { recursive: true, force: true })
   }
-  return { cancelled: true }
 }
 
-/* 删除已下载的模型包（同时清掉未完成的 .part），由调用方保证先停掉识别引擎 */
+/* 删除已导入的模型文件和所在目录（调用方保证先停掉识别引擎） */
 export function removeModel() {
-  if (job) throw new Error('模型正在下载中，请先取消下载再删除')
+  if (job) throw new Error('模型正在导入中，请稍候再删除')
   rmSync(modelDir(), { recursive: true, force: true })
-  try {
-    rmSync(zipPartFile(), { force: true })
-  } catch {
-    /* 忽略 */
-  }
   return modelStatus()
 }

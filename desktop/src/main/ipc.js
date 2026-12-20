@@ -2,7 +2,7 @@
  * 桌面壳契约：应用信息 + 窗口控制 + 数据接口（voxnote:api）+ 媒体权限状态 + POC 配置。
  * 数据接口按请求路径复用 server 的 REST 契约，渲染层无需感知 HTTP。
  */
-import { app, BrowserWindow, clipboard, ipcMain, net, Notification, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, net, Notification, shell } from 'electron'
 import { createReadStream, createWriteStream, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { unlink } from 'node:fs/promises'
 import { basename, join } from 'node:path'
@@ -15,14 +15,7 @@ import { handleApiRequest } from './api.js'
 import { getMediaStatus } from './permissions.js'
 import { getDatabase } from './db.js'
 import { recognizeWaveFile } from './speech.js'
-import {
-  cancelModelDownload,
-  isModelInstalled,
-  modelDir,
-  modelStatus,
-  removeModel,
-  startModelDownload
-} from './asr-model.js'
+import { importModelFile, isModelInstalled, modelDir, modelStatus, removeModel, runtimeDir } from './asr-model.js'
 import { AsrHost } from './asr-host.js'
 import { CaptionEngine } from './caption-engine.js'
 import {
@@ -39,6 +32,7 @@ import {
   ensureIdleTray,
   disableTray,
   showFloatAuto,
+  minimizeMainToTray,
   quitApp
 } from './shell.js'
 
@@ -376,10 +370,34 @@ export function registerIpc() {
     return true
   })
 
-  /* ---------- 会中实时字幕：Qwen3-ASR-0.6B 本地模型（按需下载，可删除） ---------- */
+  /* ---------- 会中实时字幕：Qwen3-ASR-0.6B 本地模型（应用不下载；界面给官方/国内地址，用户下载后自行导入，可删除） ---------- */
   ipcMain.handle('captions:model-status', () => modelStatus())
-  ipcMain.handle('captions:model-download', () => startModelDownload())
-  ipcMain.handle('captions:model-cancel', () => cancelModelDownload())
+
+  /* 选择并导入模型文件（.gguf 或整包 .zip：自动取出其中的 GGUF，校验大小与 SHA-256 后放进用户模型目录）；
+   * presetPath 仅供自动化测试直接传文件路径，界面调用时不传参、弹系统文件选择框 */
+  ipcMain.handle('captions:model-import', async (_event, presetPath) => {
+    let filePath = typeof presetPath === 'string' && presetPath ? presetPath : ''
+    if (!filePath) {
+      const win = getMainWindow()
+      const result = await dialog.showOpenDialog(win, {
+        title: '选择语音识别模型文件',
+        buttonLabel: '导入',
+        properties: ['openFile'],
+        filters: [{ name: '模型文件 (*.gguf; *.zip)', extensions: ['gguf', 'zip'] }]
+      })
+      if (result.canceled || !result.filePaths || !result.filePaths.length) return { canceled: true }
+      filePath = result.filePaths[0]
+    }
+    /* 导入前停掉正在运行的识别引擎，避免替换它正在加载的模型 */
+    await stopCaptionEngine()
+    try {
+      const res = await importModelFile(filePath)
+      return { canceled: false, ...res, status: modelStatus() }
+    } catch (e) {
+      return { canceled: false, ok: false, error: (e && e.message) || String(e), status: modelStatus() }
+    }
+  })
+
   ipcMain.handle('captions:model-remove', async () => {
     await stopCaptionEngine()
     return removeModel()
@@ -401,9 +419,13 @@ export function registerIpc() {
         /* 窗口关闭后忽略 */
       }
     }
-    const dir = modelDir()
     const logPath = join(app.getPath('userData'), 'logs', 'asr-host.log')
-    const host = new AsrHost({ modelDir: dir, logPath, device: process.env.VOXNOTE_ASR_DEVICE || 'auto' })
+    const host = new AsrHost({
+      runtimeDir: runtimeDir(),
+      modelDir: modelDir(),
+      logPath,
+      device: process.env.VOXNOTE_ASR_DEVICE || 'auto'
+    })
     send({ type: 'status', state: 'starting', message: '正在加载语音识别模型…' })
     host.onExit = (code) => {
       if (captionSession && captionSession.host === host) {
@@ -510,7 +532,8 @@ export function registerIpc() {
   ipcMain.handle('tray:update', (_event, state) => updateTray(state))
   ipcMain.handle('tray:disable', () => disableTray())
 
-  handleWindow('window:minimize', (win) => win.minimize())
+  /* 最小化 = 最小化到托盘（会中同时自动呼出悬浮窗；托盘不可用才退回系统最小化） */
+  ipcMain.handle('window:minimize', () => minimizeMainToTray())
 
   handleWindow('window:toggle-maximize', (win) => {
     if (win.isMaximized()) win.unmaximize()
@@ -518,6 +541,13 @@ export function registerIpc() {
   })
 
   handleWindow('window:close', (win) => win.close())
+
+  /* 用系统默认浏览器打开外部链接（模型下载地址等），只允许 http/https */
+  ipcMain.handle('system:open-external', (_event, url) => {
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return false
+    shell.openExternal(url).catch(() => {})
+    return true
+  })
 
   ipcMain.handle('window:is-maximized', (event) => {
     const win = getMainWindow() || BrowserWindow.fromWebContents(event.sender)

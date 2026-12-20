@@ -13,6 +13,14 @@ files:
   - '!**/*.map'
 
 asar: true
+# 运行时资源：
+# - icon.png：窗口/任务栏/托盘图标（软件 logo），由 window.js / shell.js 读取
+# - asr-runtime/：本地语音识别运行时（asr-host.exe + transcribe.cpp DLL + warmup.pcm），模型 GGUF 由用户自行下载后导入
+extraResources:
+  - from: build/icon.png
+    to: icon.png
+  - from: resources/asr-runtime
+    to: asr-runtime
 # 中文用户只需要两套语言资源；maximum 让 NSIS 用 LZMA 压到最小，减少下载体积
 compression: maximum
 electronLanguages:

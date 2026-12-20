@@ -3,6 +3,7 @@ import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
+import AsrModelSources from '../components/AsrModelSources.vue'
 import { themeModel, themeItems } from '../composables/useAppTheme'
 import { listAudioInputs, deviceLabel } from '../utils/audio'
 import { displayName } from '../data/auth'
@@ -250,46 +251,42 @@ onBeforeUnmount(() => {
   offUpdateProgress = null
 })
 
-/* ---------- 语音识别模型（Qwen3-ASR-0.6B，本地实时字幕用；按需下载，可删除） ---------- */
-const asrModel = ref({ installed: false, downloading: false, sizeBytes: 0, partialBytes: 0 })
+/* ---------- 语音识别模型（Qwen3-ASR-0.6B，本地实时字幕用；应用不下载，给官方/国内地址自行下载后导入，可删除） ---------- */
+const asrModel = ref({ installed: false, importing: false, sizeBytes: 0, sources: [] })
 const asrProgress = ref(null)
 const asrModelBusy = ref(false)
 const asrModelError = ref('')
 let offAsrProgress = null
 
-const asrDownloading = computed(() => {
+const asrImporting = computed(() => {
   const p = asrProgress.value
-  if (asrModel.value.downloading) return true
-  return Boolean(p && ['connecting', 'downloading', 'verifying', 'extracting', 'retry'].includes(p.phase))
+  if (asrModel.value.importing) return true
+  return Boolean(p && ['preparing', 'extracting', 'importing', 'verifying'].includes(p.phase))
 })
 
 const asrPercent = computed(() => {
   const p = asrProgress.value
-  if (!p) {
-    return asrModel.value.sizeBytes ? Math.round((asrModel.value.partialBytes / asrModel.value.sizeBytes) * 100) : 0
-  }
+  if (!p) return 0
   if (typeof p.percent === 'number' && Number.isFinite(p.percent)) return Math.max(0, Math.min(100, p.percent))
-  if (p.phase === 'verifying' || p.phase === 'extracting') return 100
+  if (p.phase === 'verifying' || p.phase === 'extracting' || p.phase === 'done') return 100
   return 0
 })
 
 const asrProgressText = computed(() => {
   const p = asrProgress.value
   if (!p) return ''
-  if (p.phase === 'connecting') return `正在连接下载源 ${p.source || ''}…`
-  if (p.phase === 'downloading') {
+  if (p.phase === 'preparing') return '正在准备导入…'
+  if (p.phase === 'extracting') return '正在从压缩包中提取模型文件…'
+  if (p.phase === 'importing') {
     const parts = []
     if (typeof p.percent === 'number') parts.push(`${p.percent.toFixed(1)}%`)
     if (p.loaded) parts.push(`${formatBytes(p.loaded)}${p.total ? ` / ${formatBytes(p.total)}` : ''}`)
     if (p.speed) parts.push(formatSpeed(p.speed))
-    return `正在下载语音识别模型：${parts.join(' · ')}`
+    return `正在导入模型文件：${parts.join(' · ')}`
   }
-  if (p.phase === 'verifying') return '下载完成，正在校验模型包（SHA-256）…'
-  if (p.phase === 'extracting') return '正在解压模型包…'
-  if (p.phase === 'retry') return p.message || '下载源不可用，正在切换…'
-  if (p.phase === 'failed') return `下载失败：${p.message || ''}`
-  if (p.phase === 'cancelled') return p.message || '已取消下载，已下载部分已保留，可继续下载'
-  if (p.phase === 'done') return '语音识别模型已安装'
+  if (p.phase === 'verifying') return '正在校验模型文件（SHA-256）…'
+  if (p.phase === 'failed') return `导入失败：${p.message || ''}`
+  if (p.phase === 'done') return '语音识别模型已导入'
   return p.message || ''
 })
 
@@ -299,25 +296,21 @@ async function refreshAsrModel() {
   if (status) asrModel.value = { ...asrModel.value, ...status }
 }
 
-async function downloadAsrModel() {
+/* 选择用户自行下载的模型文件（.gguf 单文件，或整包 .zip）导入 */
+async function importAsrModel() {
   if (!window.voxnote || !window.voxnote.captions || asrModelBusy.value) return
   asrModelError.value = ''
   asrModelBusy.value = true
   try {
-    await window.voxnote.captions.downloadModel()
-    asrModel.value = { ...asrModel.value, downloading: true }
+    const result = await window.voxnote.captions.importModel()
+    if (!result || result.canceled) return
+    if (result.status) asrModel.value = { ...asrModel.value, ...result.status }
+    if (result.ok === false) asrModelError.value = result.error || '导入失败'
   } catch (e) {
-    asrModelError.value = (e && e.message) || '下载失败'
+    asrModelError.value = (e && e.message) || '导入失败'
   } finally {
     asrModelBusy.value = false
   }
-}
-
-async function cancelAsrDownload() {
-  if (!window.voxnote || !window.voxnote.captions) return
-  await window.voxnote.captions.cancelDownload().catch(() => {})
-  asrProgress.value = null
-  await refreshAsrModel()
 }
 
 async function removeAsrModel() {
@@ -326,9 +319,9 @@ async function removeAsrModel() {
   asrModelError.value = ''
   try {
     const status = await window.voxnote.captions.removeModel()
-    asrModel.value = { ...asrModel.value, ...(status || { installed: false, partialBytes: 0 }) }
+    asrModel.value = { ...asrModel.value, ...(status || { installed: false }) }
     asrProgress.value = null
-    showToast({ message: '语音识别模型已删除，再次开启实时字幕时需要重新下载', tone: 'success' })
+    showToast({ message: '语音识别模型已删除，再次开启实时字幕时需要重新导入', tone: 'success' })
   } catch (e) {
     showToast({ message: `删除失败：${(e && e.message) || e}`, tone: 'error' })
   } finally {
@@ -344,7 +337,7 @@ onMounted(() => {
       if (payload && payload.phase === 'done') {
         refreshAsrModel().then(() => showToast({ message: '语音识别模型已就绪', tone: 'success' }))
       }
-      if (payload && (payload.phase === 'failed' || payload.phase === 'cancelled')) refreshAsrModel()
+      if (payload && payload.phase === 'failed') refreshAsrModel()
     })
   }
 })
@@ -354,11 +347,8 @@ onBeforeUnmount(() => {
   offAsrProgress = null
 })
 
+/* 手动检查更新不受「自动检查更新」开关限制（开关只控制启动/定时/聚焦时的后台自动检查） */
 async function checkUpdate() {
-  if (!settings.autoUpdate) {
-    showToast({ message: '自动更新已关闭，可手动到官网下载新版本', tone: 'info' })
-    return
-  }
   try {
     const info = window.voxnote && window.voxnote.getAppInfo
       ? await window.voxnote.getAppInfo()
@@ -583,7 +573,7 @@ function openPolicy(name) {
       <div v-if="settings.obsSync" class="settings-row">
         <div class="settings-label">WebSocket 密码</div>
         <div class="settings-control">
-          <FpInput v-model="settings.obsPassword" size="sm" placeholder="OBS 里设置的密码" />
+          <FpInput v-model="settings.obsPassword" size="sm" type="password" show-password placeholder="OBS 里设置的密码" />
         </div>
       </div>
       <div v-if="settings.obsSync" class="settings-row">
@@ -610,31 +600,37 @@ function openPolicy(name) {
       <div class="settings-row">
         <div class="settings-label">实时字幕模型（Qwen3-ASR-0.6B）</div>
         <div class="settings-control">
-          <FpTag :type="asrModel.installed ? 'success' : asrDownloading ? 'warning' : undefined" size="sm">
-            {{ asrModel.installed ? '已安装' : asrDownloading ? `下载中 ${asrPercent.toFixed(0)}%` : '未安装' }}
+          <FpTag :type="asrModel.installed ? 'success' : asrImporting ? 'warning' : undefined" size="sm">
+            {{ asrModel.installed ? '已安装' : asrImporting ? `导入中 ${asrPercent.toFixed(0)}%` : '未安装' }}
           </FpTag>
         </div>
       </div>
-      <div v-if="asrDownloading || asrProgress" class="update-progress">
+      <div v-if="asrImporting" class="update-progress">
         <div class="update-progress-track">
           <div class="update-progress-bar" :style="{ width: `${asrPercent}%` }" />
         </div>
         <div class="update-progress-text">{{ asrProgressText }}</div>
       </div>
       <p v-if="asrModelError" class="obs-test fail">{{ asrModelError }}</p>
+      <template v-if="!asrModel.installed">
+        <p class="obs-tip">
+          应用不再内置下载模型（约 {{ formatBytes(asrModel.sizeBytes || 850423456) }}，{{ asrModel.fileName || 'Qwen3-ASR-0.6B-Q8_0.gguf' }}）。
+          复制下面任一地址到浏览器下载（推荐国内加速地址），下载完成后点「选择模型文件」导入，应用会自动校验并放到模型目录；整包 zip 可直接导入。
+        </p>
+        <AsrModelSources :sources="asrModel.sources || []" />
+      </template>
       <div class="settings-row">
-        <div class="settings-label">模型包（约 {{ formatBytes(asrModel.sizeBytes || 950 * 1024 * 1024) }}）</div>
+        <div class="settings-label">模型文件（约 {{ formatBytes(asrModel.sizeBytes || 850423456) }}）</div>
         <div class="settings-control">
-          <FpButton v-if="!asrModel.installed && !asrDownloading" size="sm" variant="primary" :loading="asrModelBusy" @click="downloadAsrModel">
-            {{ asrModel.partialBytes ? '继续下载' : '下载模型' }}
+          <FpButton v-if="!asrModel.installed" size="sm" variant="primary" :loading="asrImporting || asrModelBusy" @click="importAsrModel">
+            <Icon name="upload" :size="14" />选择模型文件
           </FpButton>
-          <FpButton v-if="asrDownloading" size="sm" variant="glass" @click="cancelAsrDownload">取消下载</FpButton>
           <FpButton v-if="asrModel.installed" size="sm" variant="glass" :loading="asrModelBusy" @click="removeAsrModel">删除模型</FpButton>
         </div>
       </div>
       <p class="obs-tip">
-        实时字幕由主持人电脑的本地模型识别。首次开启字幕时才下载模型，保存在本机不占安装包体积；删除后可释放约
-        {{ formatBytes(asrModel.sizeBytes || 950 * 1024 * 1024) }} 空间，但实时字幕将不可用，再次开启需重新下载。
+        实时字幕由主持人电脑的本地模型识别；也可在会中首次开启实时字幕时按弹窗引导导入。删除后可释放约
+        {{ formatBytes(asrModel.sizeBytes || 850423456) }} 空间，但实时字幕将不可用，再次开启需重新导入。
       </p>
     </FpCard>
 
@@ -661,7 +657,10 @@ function openPolicy(name) {
         </div>
       </div>
       <div class="settings-row">
-        <div class="settings-label">自动更新</div>
+        <div class="settings-label">
+          自动检查更新
+          <span class="settings-hint">启动后自动检查，之后每 4 小时检查一次；发现新版本弹窗提示，可立即更新、稍后或忽略此版本</span>
+        </div>
         <div class="settings-control">
           <FpSwitch v-model="settings.autoUpdate" size="sm" />
         </div>

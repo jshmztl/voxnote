@@ -69,8 +69,9 @@ function showTrayHintOnce() {
   }
 }
 
-/* 开发态任务栏 / 窗口图标；打包后的图标由 electron-builder 写进 exe */
-const WINDOW_ICON = join(__dirname, '../../build/icon.png')
+/* 任务栏 / 窗口图标：打包后由 electron-builder 的 extraResources 放在 resources/icon.png，
+ * 开发态用源码目录 desktop/build/icon.png（避免打包后路径失效退回 Electron 默认图标） */
+const WINDOW_ICON = isDevRuntime ? join(__dirname, '../../build/icon.png') : join(process.resourcesPath, 'icon.png')
 
 function isExternal(url) {
   return /^https?:\/\//i.test(url)

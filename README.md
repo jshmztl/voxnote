@@ -41,15 +41,16 @@
 - 服务端：Node 内置模块 + `node:sqlite`，单进程，无第三方运行时依赖
 - 实时音视频：TRTC（仅用免费额度，不启用云端录制 / 云端 ASR / TRTC 付费 AI 降噪；增强降噪走本地 WASM 模型）
 - 实时字幕识别：Qwen3-ASR-0.6B（GGUF Q8_0，Apache-2.0）+ transcribe.cpp v0.6.0 运行时（MIT，CPU / Vulkan GPU 自适应）；
-  sidecar `asr-host.exe` 源码在 `desktop/native/asr-host/`，模型包由 `scripts/package_asr_model.py` 打包
-  （`voxnote-asr-qwen3-0.6b-q8-v1.zip`，868,931,654 字节，sha256 `faeb7824e78697fbf828c38e58c2f2364e1e93f4d32ea12e61d699a118ec6aab`），
-  托管在 GitHub Release `asr-model-qwen3-0.6b-v1`（应用内经 Cloudflare 代理 `dl.jshmztl.de5.net` 下载到
-  `%APPDATA%/VoxNote/models/asr/qwen3-asr-0.6b`）
+  sidecar `asr-host.exe` 与运行时 DLL/预热片段随安装包分发（`desktop/resources/asr-runtime/` → 安装包 `resources/asr-runtime/`，约 55MB）；
+  模型文件（`Qwen3-ASR-0.6B-Q8_0.gguf`，850,423,456 字节，sha256 `f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8`）**不再由应用下载**：
+  界面提供官方 / 国内地址（Cloudflare 代理整包 zip `dl.jshmztl.de5.net`、hf-mirror 单文件 GGUF、HuggingFace 官方源），
+  用户浏览器下载后在应用内点「选择模型文件」导入（支持 `.gguf` 或整包 `.zip`），校验大小与 SHA-256 后放到
+  `%APPDATA%/VoxNote/models/asr/qwen3-asr-0.6b/`；历史整包 `voxnote-asr-qwen3-0.6b-q8-v1.zip` 仍托管在 GitHub Release `asr-model-qwen3-0.6b-v1`
 - 会后识别：暂沿用 System.Speech（Windows，二期换本地大模型）
 
-### 会中实时字幕链路（v0.1.8 起）
+### 会中实时字幕链路（v0.1.8 起，v0.1.11 起改为「手动下载 + 导入模型」）
 
-1. 主持人在会中打开「字幕」：若本机未安装模型，弹窗引导下载（进度/断点续传/sha256/解压），完成后自动开启；设置页「语音识别模型」可随时删除（删除后实时字幕不可用，再次开启重新下载）。
+1. 主持人在会中打开「字幕」：若本机还没有模型，弹窗展示三个下载地址（国内加速 Cloudflare 代理整包 zip / 国内镜像 hf-mirror / 官方 HuggingFace），用户自行用浏览器下载后点「选择模型文件并开启」导入（进度：从 zip 提取 / 复制 / SHA-256 校验），完成后自动开启；设置页「语音识别模型」同样可复制地址、导入或删除模型（删除后实时字幕不可用，再次开启需重新导入）。
 2. 主持人端对每个参会者分一路 PCM（TRTC 远端音轨 + 本机麦克风，16 kHz 单声道，320ms 一包）送主进程。
 3. 主进程 `caption-engine.js` 每路独立能量 VAD 切句：说话过程中滚动解码草稿（GPU 约 0.6s 一次 / CPU 约 1.05s 一次），句末静音约 0.5s 或单句满 12s 定稿；`asr-host.exe` 常驻加载模型，GPU（Vulkan）启动时按多档长度预热。
 4. 主持人端串行调用 `POST /v1/meetings/:id/caption-stream`：草稿 → 服务端只广播 `caption_draft`（不落库）；定稿 → 落库并广播 `caption`（带 `draftId`）；空结果 → `caption_discard` 撤稿。
