@@ -1,0 +1,11 @@
+# 声笺 VoxNote 下载代理 Worker
+# 部署：npx wrangler deploy（需要已登录 Cloudflare 且账号下有 jshmztl.de5.net 这个 zone）
+# 路由：https://dl.jshmztl.de5.net/  （同时保留 https://voxnote-cdn.jshmztl.workers.dev/）
+name = "voxnote-cdn"
+main = "src/index.js"
+compatibility_date = "2026-12-20"
+workers_dev = true
+
+routes = [
+  { pattern = "dl.jshmztl.de5.net", custom_domain = true }
+]

@@ -1,7 +1,10 @@
-/* 检查更新：优先 GitHub Releases（公开仓库无需 API 鉴权，直接读最新 Release 的 update.json 资产），
- * GitHub 不可达或版本更旧时回退到自建接口服务的 /update.json。
+/* 检查更新：并发读取 GitHub Releases、Cloudflare 下载代理（dl.jshmztl.de5.net）与自建接口服务的 update.json，
+ * 取版本号最高者（相同版本优先 GitHub）。
+ * 下载走多源测速择优：GitHub 原地址 / Cloudflare 代理 / GitHub 规范地址（不再使用 ECS 镜像）。
  * 下载安装前仍由主进程按 update.json 里的 sha256 校验安装包，这里只负责找到「最新且可信的元数据」。 */
 export const UPDATE_REPO = 'jshmztl/voxnote'
+/* Cloudflare Worker 下载代理（代码见 cloudflare/voxnote-cdn），可用 VOXNOTE_UPDATE_CDN 覆盖 */
+export const UPDATE_CDN_BASE = 'https://dl.jshmztl.de5.net'
 
 /* 语义化版本比较：a>b 返回正数，相等返回 0 */
 export function compareVersions(a, b) {
@@ -26,9 +29,10 @@ function parseUpdateInfo(info, source, base) {
   return { version, url, sha256, notes: String((info && info.notes) || ''), source }
 }
 
-/* 候选下载地址：主地址 + GitHub 规范地址（按版本拼）+ 自建服务镜像（同文件名放 /update/ 下）。
- * 下载端会测速择优并最终按 update.json 的 sha256 校验，镜像只影响速度、不影响完整性。 */
-export function buildDownloadCandidates({ url, version, baseUrl = '', repo = UPDATE_REPO }) {
+/* 候选下载地址：主地址 + GitHub 规范地址（按版本拼）+ Cloudflare 代理
+ * （${cdnBase}/${repo}/releases/download/v${version}/<文件>，由 Worker 透传到 GitHub）。
+ * 下载端会测速择优并最终按 update.json 的 sha256 校验，代理只影响速度、不影响完整性。 */
+export function buildDownloadCandidates({ url, version, repo = UPDATE_REPO, cdnBase = '' }) {
   const list = []
   const push = (value) => {
     if (value && !list.includes(value)) list.push(value)
@@ -41,11 +45,14 @@ export function buildDownloadCandidates({ url, version, baseUrl = '', repo = UPD
     /* 地址异常时只保留主地址 */
   }
   if (!fileName) return list
-  if (version && /^[\w.-]+\/[\w.-]+$/.test(String(repo || ''))) {
+  const repoOk = /^[\w.-]+\/[\w.-]+$/.test(String(repo || ''))
+  if (version && repoOk) {
     push(`https://github.com/${repo}/releases/download/v${version}/${encodeURIComponent(fileName)}`)
   }
-  const base = String(baseUrl || '').replace(/\/$/, '')
-  if (base) push(`${base}/update/${encodeURIComponent(fileName)}`)
+  const cdn = String(cdnBase || '').replace(/\/$/, '')
+  if (cdn && version && repoOk) {
+    push(`${cdn}/${repo}/releases/download/v${version}/${encodeURIComponent(fileName)}`)
+  }
   return list
 }
 
@@ -88,10 +95,11 @@ export async function rankDownloadCandidates(candidates, { fetchImpl = fetch, pr
     .map((item) => item.url)
 }
 
-/* 同时请求 GitHub 与自建服务两个来源，取版本号最高者（版本相同优先 GitHub）。
+/* 同时请求 GitHub / Cloudflare 代理 / 自建服务三个来源，取版本号最高者（版本相同优先 GitHub）。
  * fetchImpl / timeoutMs 可注入，便于不启动 Electron 做单元验证。 */
-export async function resolveUpdate({ current, baseUrl = '', repo = UPDATE_REPO, fetchImpl = fetch, timeoutMs = 8000 }) {
+export async function resolveUpdate({ current, baseUrl = '', repo = UPDATE_REPO, cdnBase = UPDATE_CDN_BASE, fetchImpl = fetch, timeoutMs = 8000 }) {
   const base = String(baseUrl || '').replace(/\/$/, '')
+  const cdn = String(cdnBase || '').replace(/\/$/, '')
   const sources = []
   if (/^[\w.-]+\/[\w.-]+$/.test(String(repo || ''))) {
     sources.push({
@@ -99,6 +107,9 @@ export async function resolveUpdate({ current, baseUrl = '', repo = UPDATE_REPO,
       updateUrl: `https://github.com/${repo}/releases/latest/download/update.json`,
       base: `https://github.com/${repo}/releases/latest/download`
     })
+  }
+  if (/^https?:\/\//i.test(cdn)) {
+    sources.push({ name: 'cdn', updateUrl: `${cdn}/update.json`, base: cdn })
   }
   if (base) sources.push({ name: 'server', updateUrl: `${base}/update.json`, base })
   if (!sources.length) throw new Error('缺少更新服务地址')
@@ -134,8 +145,8 @@ export async function resolveUpdate({ current, baseUrl = '', repo = UPDATE_REPO,
     sha256: best.sha256,
     notes: best.notes,
     source: best.source,
-    /* 安装包的多源候选（主地址 / GitHub 规范地址 / 自建服务镜像），由 update:install 测速择优 */
-    mirrors: buildDownloadCandidates({ url: best.url, version: best.version, baseUrl: base, repo }),
+    /* 安装包的多源候选（主地址 / GitHub 规范地址 / Cloudflare 代理），由 update:install 测速择优 */
+    mirrors: buildDownloadCandidates({ url: best.url, version: best.version, repo, cdnBase: cdn }),
     available: compareVersions(best.version, current) > 0
   }
 }

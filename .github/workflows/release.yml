@@ -187,8 +187,6 @@ jobs:
           const exeName = `VoxNote-${version}-x64-setup.exe`
           const downloadUrl = `https://github.com/${repo}/releases/download/v${version}/${exeName}`
           fs.writeFileSync('update.json', JSON.stringify({ version, url: downloadUrl, sha256: sha, notes }, null, 2) + '\n')
-          /* ECS 回退/镜像用：下载地址用同域相对路径，国内直连 ECS 比直连 GitHub 快得多 */
-          fs.writeFileSync('update-ecs.json', JSON.stringify({ version, url: `/update/${exeName}`, sha256: sha, notes }, null, 2) + '\n')
           fs.writeFileSync('release-body.md', [
             `## 声笺 VoxNote v${version}`,
             '',
@@ -199,8 +197,9 @@ jobs:
             `- 安装包：\`${exeName}\`（${size} 字节）`,
             `- SHA-256：\`${sha}\``,
             `- 自动更新源：\`https://github.com/${repo}/releases/latest/download/update.json\``,
+            `- 国内加速下载（Cloudflare 代理）：\`https://dl.jshmztl.de5.net/${repo}/releases/download/v${version}/${exeName}\``,
             '',
-            '> 安装包未签名，Windows 如提示「未知发布者」请选择仍要运行；应用内「检查更新」会优先从本 Release 下载并校验 SHA-256。',
+            '> 安装包未签名，Windows 如提示「未知发布者」请选择仍要运行；应用内「检查更新」会从 GitHub / Cloudflare 代理中自动选择最快的源下载并校验 SHA-256。',
             ''
           ].join('\n'))
           console.log(`update.json: ${version} ${sha.slice(0, 12)}… ${size} bytes`)
@@ -222,32 +221,3 @@ jobs:
           draft: false
           prerelease: false
           make_latest: true
-
-      # 可选：仓库 Secrets 配置 ECS_HOST / ECS_SSH_KEY（可选 ECS_USER、ECS_PUBLIC_DIR）后，
-      # 每次发布自动把安装包与回退 update.json 同步到 ECS 镜像（国内直连下载比 GitHub 快）
-      - name: Sync installer to ECS mirror (optional)
-        continue-on-error: true
-        shell: bash
-        env:
-          ECS_HOST: ${{ secrets.ECS_HOST }}
-          ECS_USER: ${{ secrets.ECS_USER }}
-          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
-          ECS_PUBLIC_DIR: ${{ secrets.ECS_PUBLIC_DIR }}
-          VERSION: ${{ steps.meta.outputs.version }}
-          EXE: ${{ steps.upd.outputs.exe }}
-        run: |
-          set -euo pipefail
-          if [ -z "$ECS_HOST" ] || [ -z "$ECS_SSH_KEY" ]; then
-            echo "未配置 ECS_HOST / ECS_SSH_KEY，跳过 ECS 镜像同步（配置 Secrets 后每次发布会自动同步国内镜像）"
-            exit 0
-          fi
-          USER_NAME="${ECS_USER:-root}"
-          REMOTE_DIR="${ECS_PUBLIC_DIR:-/opt/voxnote-server/public}"
-          KEY_FILE="$RUNNER_TEMP/ecs_mirror_key"
-          printf '%s\n' "$ECS_SSH_KEY" > "$KEY_FILE"
-          chmod 600 "$KEY_FILE"
-          SSH_OPTS=(-i "$KEY_FILE" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20)
-          ssh "${SSH_OPTS[@]}" "$USER_NAME@$ECS_HOST" "mkdir -p '$REMOTE_DIR/update'"
-          scp "${SSH_OPTS[@]}" "$(cygpath -w "$EXE")" "$USER_NAME@$ECS_HOST:$REMOTE_DIR/update/VoxNote-${VERSION}-x64-setup.exe"
-          scp "${SSH_OPTS[@]}" "$(cygpath -w update-ecs.json)" "$USER_NAME@$ECS_HOST:$REMOTE_DIR/update.json"
-          echo "ECS 镜像已同步：$REMOTE_DIR/update/VoxNote-${VERSION}-x64-setup.exe"

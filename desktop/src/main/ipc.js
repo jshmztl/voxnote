@@ -9,7 +9,7 @@ import { basename, join } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createHash, randomUUID } from 'node:crypto'
-import { rankDownloadCandidates, resolveUpdate, UPDATE_REPO } from './update.js'
+import { rankDownloadCandidates, resolveUpdate, UPDATE_CDN_BASE, UPDATE_REPO } from './update.js'
 import { getMainWindow } from './window.js'
 import { handleApiRequest } from './api.js'
 import { getMediaStatus } from './permissions.js'
@@ -157,13 +157,14 @@ export function registerIpc() {
 
   ipcMain.handle('media:status', () => getMediaStatus())
 
-  /* 检查更新：优先 GitHub Releases 的 update.json，失败或版本较旧时回退到自建接口服务；
-   * 结果里的 url / sha256 缓存为 pendingUpdate，下面的安装只认这一份记录 */
+  /* 检查更新：并发读取 GitHub / Cloudflare 下载代理 / 自建接口服务的 update.json，取版本最高者；
+   * 结果里的 url / sha256 / 候选下载源缓存为 pendingUpdate，下面的安装只认这一份记录 */
   ipcMain.handle('update:check', async (_event, baseUrl) => {
     const result = await resolveUpdate({
       current: app.getVersion(),
       baseUrl,
       repo: process.env.VOXNOTE_UPDATE_REPO || UPDATE_REPO,
+      cdnBase: process.env.VOXNOTE_UPDATE_CDN || UPDATE_CDN_BASE,
       fetchImpl: updateFetch
     })
     /* url / sha256 / 候选下载源都缓存在主进程，安装时只认这一份记录 */

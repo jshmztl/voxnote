@@ -120,7 +120,7 @@ cd server && npm test
 
 ## 发布与自动更新（GitHub Actions）
 
-发布流程在 `.github/workflows/release.yml`，产物与自动更新都托管在 GitHub Releases（仓库为 public，下载无需令牌）。
+发布流程在 `.github/workflows/release.yml`，产物与自动更新元数据托管在 GitHub Releases（仓库为 public，下载无需令牌）；国内下载走 Cloudflare Worker 代理 `https://dl.jshmztl.de5.net`（源码见 `cloudflare/voxnote-cdn/`，`npx wrangler deploy` 部署，只代理本仓库 Release 下载路径并提供 `/update.json`）。
 
 **发起一次发布**
 
@@ -130,19 +130,19 @@ cd server && npm test
 **工作流做了什么**
 
 1. `tag` 任务（仅手动触发）：跑 `server` 冒烟测试（`npm test`）→ 计算新版本 → 更新 `desktop/package.json` 与 lock → 提交 `chore(release): vX.Y.Z` → 打附注 tag `vX.Y.Z` 并推送。
-2. `release` 任务（`windows-latest`）：检出 tag → 校验 `package.json` 版本与 tag 一致 → `npm ci`（`voxnote-vue`、`desktop`）→ `electron-vite build` + `electron-builder --win --publish never` → 计算安装包 SHA-256 → 生成 `update.json`（GitHub 绝对下载地址）与 `update-ecs.json`（同域相对下载地址，供 ECS 镜像用）→ `softprops/action-gh-release` 创建 GitHub Release，附件为 `VoxNote-<version>-x64-setup.exe` 与 `update.json`。
-3. 可选 ECS 镜像同步：仓库 Secrets 配置 `ECS_HOST`、`ECS_SSH_KEY`（可选 `ECS_USER`，默认 `root`；`ECS_PUBLIC_DIR`，默认 `/opt/voxnote-server/public`）后，每次发布会自动用 scp 把安装包传到 `$ECS_PUBLIC_DIR/update/`，并把 `update-ecs.json` 写到 `$ECS_PUBLIC_DIR/update.json`（指向 ECS 镜像的相对地址）。没配置这两个 Secret 时该步骤打印提示并跳过，不影响 GitHub Release。
+2. `release` 任务（`windows-latest`）：检出 tag → 校验 `package.json` 版本与 tag 一致 → `npm ci`（`voxnote-vue`、`desktop`）→ `electron-vite build` + `electron-builder --win --publish never` → 计算安装包 SHA-256 → 生成 `update.json`（GitHub 绝对下载地址）→ `softprops/action-gh-release` 创建 GitHub Release，附件为 `VoxNote-<version>-x64-setup.exe` 与 `update.json`。
+3. Cloudflare 下载代理（独立部署）：`cloudflare/voxnote-cdn/` 下是 Worker 源码与 `wrangler.toml`，`npx wrangler deploy` 后绑定自定义域 `dl.jshmztl.de5.net`。Worker 只代理 `/jshmztl/voxnote/releases/...` 下载路径（透传 Range/HEAD，流式返回）并提供 `/update.json`（读取 GitHub 最新 Release 并把安装包地址改写为代理地址）；每次发版无需改它，自动跟随最新 Release。
 
 **前置设置**：仓库 Settings → Actions → General → Workflow permissions 需要选择 **Read and write permissions**（`GITHUB_TOKEN` 要能提交版本号、推 tag、创建 Release）。
 
 **桌面端如何更新（多源测速择优）**（`desktop/src/main/update.js` + `ipc.js`）
 
-- `update:check` 并发读取两个来源：`https://github.com/jshmztl/voxnote/releases/latest/download/update.json`（GitHub 最新 Release 的 `update.json` 资产，不走 API、无速率限制）与自建接口服务的 `/update.json`；取版本号更高者，版本相同优先 GitHub。单个来源超时 8 秒，GitHub 不可达时自动回退到自建服务。
-- 每次检查会返回安装包的候选下载列表 `mirrors`：主地址、GitHub 规范下载地址、自建服务镜像 `${API_BASE}/update/<安装包文件名>`。更新请求统一走 Electron `net.fetch`，会自动遵循系统代理（开着代理时 GitHub 下载明显更快）。
-- `update:install` 先对每个候选发 256 KB 的 Range 探测、按吞吐排序，优先从最快的源下载；下载中若 15 秒后平均速度仍低于 60 KB/s 会自动中止并切到下一个候选源；每个源下载完成后都校验 `sha256`，全部候选都失败才报错。`update.json` 缺失或格式不符的哈希会被拒绝安装。
-- 仓库地址可用环境变量 `VOXNOTE_UPDATE_REPO=owner/repo` 覆盖，默认 `jshmztl/voxnote`。
-- 落地页 `landing/index.html` 的下载按钮先读同域 `/update.json`（安装包在 ECS 上，国内直连更快），失败再回退 GitHub 最新 Release 的 `update.json`。
-- 实测（国内家用宽带）：GitHub 直连约 23 KB/s、走系统代理约 0.5–2.4 MB/s、ECS 镜像约 440–650 KB/s（ECS 为总带宽限速，多连接不叠加）；因此没开代理的用户会自动落到 ECS 镜像，开了代理则可能优先走 GitHub。
+- `update:check` 并发读取三个来源的 `update.json`：GitHub 最新 Release（`https://github.com/jshmztl/voxnote/releases/latest/download/update.json`）、Cloudflare 下载代理（`https://dl.jshmztl.de5.net/update.json`）与自建接口服务 `/update.json`；取版本号更高者，版本相同优先 GitHub。单个来源超时 8 秒。
+- 每次检查返回安装包候选下载列表 `mirrors`：主地址、GitHub 规范下载地址、Cloudflare 代理地址（`${UPDATE_CDN_BASE}/jshmztl/voxnote/releases/download/v<版本>/<文件名>`）。更新请求统一走 Electron `net.fetch`，会自动遵循系统代理（开着代理时 GitHub 下载明显更快）。
+- `update:install` 先对每个候选发 256 KB 的 Range 探测、按吞吐排序，优先从最快的源下载；下载中若 15 秒后平均速度仍低于 60 KB/s 会自动中止并切到下一个候选源；每个源下载完成后都校验 `sha256`，全部候选都失败才报错。`update.json` 缺失或格式不符的哈希会被拒绝安装。**不再使用 ECS 作为安装包镜像**（ECS 对 `/update/` 按 IP 限 20 次/小时，容易被探测/重试打满 429；现已把默认限流放宽到 120 次/小时，仅保留少量历史安装包）。
+- 仓库地址可用环境变量 `VOXNOTE_UPDATE_REPO=owner/repo` 覆盖，默认 `jshmztl/voxnote`；代理地址可用 `VOXNOTE_UPDATE_CDN` 覆盖，默认 `https://dl.jshmztl.de5.net`。
+- 落地页 `landing/index.html` 的下载按钮依次读 Cloudflare 代理的 `/update.json`（6 秒超时）、同域 `/update.json`、GitHub 最新 Release 的 `update.json`，下载地址自动落到最快的源。
+- 实测（国内家用宽带直连）：GitHub 约 23 KB/s；Cloudflare 代理约 260 KB/s；走系统代理的 GitHub 约 0.5–2.4 MB/s。没开代理的用户会落到 Cloudflare 代理，开了代理的用户可能在 GitHub 与 Cloudflare 之间择优。
 
 ## 已知限制
 

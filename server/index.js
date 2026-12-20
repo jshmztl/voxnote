@@ -133,7 +133,8 @@ const SECURITY_HEADERS = {
 const RATE_READ = Number(process.env.RATE_READ_MAX) || 240
 const RATE_WRITE = Number(process.env.RATE_WRITE_MAX) || 60
 const RATE_MEDIA = Number(process.env.RATE_MEDIA_MAX) || 120
-const RATE_UPDATE = Number(process.env.RATE_UPDATE_MAX) || 20
+/* 安装包下载按小时限流：20 次/小时在多人共用出口 IP 或反复重试时太紧，放宽到 120 次/小时 */
+const RATE_UPDATE = Number(process.env.RATE_UPDATE_MAX) || 120
 const RATE_WINDOW_MS = 60 * 1000
 const RATE_UPDATE_WINDOW_MS = 60 * 60 * 1000
 /* 登录失败：同一账号 5 次、同一 IP 累计 20 次，防止换账号撞库 */
