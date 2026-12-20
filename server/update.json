@@ -1,6 +1,6 @@
 {
-  "version": "0.1.3",
-  "url": "/update/VoxNote-0.1.3-x64-setup.exe",
-  "sha256": "0baef6ed95f694b9310a93e07ced22fa0205207698bc9a0757d03dfddb00cd0a",
-  "notes": "版本 v0.1.3：下载加速。自动更新支持多源测速择优（GitHub / ECS 镜像），更新请求遵循系统代理，下载过慢自动切换到更快的源，并始终校验 SHA-256。"
+  "version": "0.1.4",
+  "url": "/update/VoxNote-0.1.4-x64-setup.exe",
+  "sha256": "a64ecc334f800cb6a1338994b023550dd0b007f98ec761539c333d088f9f43cd",
+  "notes": "版本 v0.1.4：设置页新增「测试 OBS 连接」，可检测 OBS WebSocket 服务器是否启用、密码是否正确，并显示 OBS 版本与当前录制状态；OBS 联动失败提示更明确。"
 }
