@@ -61,13 +61,25 @@ function updateFetch(url, init) {
   return net.fetch(url, init)
 }
 
-/* 下载单个候选源到 filePath；15 秒后平均速度仍低于 60 KB/s 直接中止，交给下一个候选源 */
-async function downloadUpdateFile(url, filePath) {
+/* 下载单个候选源到 filePath；15 秒后平均速度仍低于 60 KB/s 直接中止，交给下一个候选源。
+ * onProgress({ loaded, total, speed }) 节流回调（约 200ms 一次），供设置页显示下载进度与速度。 */
+async function downloadUpdateFile(url, filePath, onProgress) {
   const controller = new AbortController()
   const res = await updateFetch(url, { redirect: 'follow', signal: controller.signal })
   if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`)
+  const total = Number(res.headers.get('content-length')) || 0
   const started = Date.now()
   let loaded = 0
+  let lastReport = 0
+  const report = (force) => {
+    if (!onProgress) return
+    const now = Date.now()
+    if (!force && now - lastReport < 200) return
+    lastReport = now
+    const elapsed = Math.max(0.2, (now - started) / 1000)
+    onProgress({ loaded, total, speed: loaded / elapsed })
+  }
+  report(true)
   const watchdog = setInterval(() => {
     const elapsed = Date.now() - started
     if (elapsed > 15000 && loaded / (elapsed / 1000) < 60 * 1024) controller.abort()
@@ -75,6 +87,7 @@ async function downloadUpdateFile(url, filePath) {
   const counter = new Transform({
     transform(chunk, _encoding, callback) {
       loaded += chunk.length
+      report(false)
       callback(null, chunk)
     }
   })
@@ -82,6 +95,7 @@ async function downloadUpdateFile(url, filePath) {
     /* Electron net.fetch 的 body 是 Web ReadableStream；兼容 Node 流以便本地单测替换 */
     const body = typeof res.body.getReader === 'function' ? Readable.fromWeb(res.body) : res.body
     await pipeline(body, counter, createWriteStream(filePath))
+    report(true)
   } catch (e) {
     if (controller.signal.aborted) throw new Error('下载速度过慢，已切换其他下载源')
     throw e
@@ -174,8 +188,8 @@ export function registerIpc() {
     return result
   })
 
-  /* 下载安装包：先测速选出最快的候选源（GitHub / 自建镜像），逐个尝试并在每个源下载后校验 SHA-256，
-   * 校验通过才交给系统安装；全部失败时删除临时文件并报错 */
+  /* 下载安装包：先测速选出最快的候选源（GitHub / Cloudflare 代理），逐个尝试并在每个源下载后校验 SHA-256，
+   * 校验通过才交给系统安装；全程通过 update:progress 向设置页推送阶段、进度与速度；全部失败时删除临时文件并报错 */
   ipcMain.handle('update:install', async (event, url) => {
     const target = String(url || '')
     if (!/^https?:/i.test(target)) throw new Error('安装包地址不合法')
@@ -185,6 +199,16 @@ export function registerIpc() {
     const candidates = Array.isArray(pending.candidates) && pending.candidates.includes(pending.url)
       ? pending.candidates.filter((item) => /^https?:/i.test(item))
       : [pending.url]
+    const sender = event.sender
+    const progress = (payload) => {
+      try {
+        if (sender && !sender.isDestroyed()) sender.send('update:progress', payload)
+      } catch {
+        /* 窗口关闭后忽略 */
+      }
+    }
+
+    progress({ phase: 'probing', message: '正在选择最快的下载源…' })
     const ordered = await rankDownloadCandidates(candidates, { fetchImpl: updateFetch })
 
     const dir = join(app.getPath('userData'), 'updates')
@@ -194,32 +218,67 @@ export function registerIpc() {
 
     const failures = []
     let downloaded = false
-    for (const source of ordered) {
+    for (let index = 0; index < ordered.length; index += 1) {
+      const source = ordered[index]
+      const sourceHost = updateHost(source)
       try {
-        await downloadUpdateFile(source, filePath)
+        progress({
+          phase: 'connecting',
+          source: sourceHost,
+          attempt: index + 1,
+          attempts: ordered.length,
+          loaded: 0,
+          totalBytes: 0,
+          percent: 0,
+          speed: 0
+        })
+        await downloadUpdateFile(source, filePath, (p) => {
+          progress({
+            phase: 'downloading',
+            source: sourceHost,
+            attempt: index + 1,
+            attempts: ordered.length,
+            loaded: p.loaded,
+            totalBytes: p.total,
+            percent: p.total ? Math.min(100, Math.round((p.loaded / p.total) * 1000) / 10) : null,
+            speed: p.speed
+          })
+        })
         const size = statSync(filePath).size
         if (!size) throw new Error('下载为空')
         /* 静态目录对不存在的路径会回退到 index.html，这里用体积兜底，避免装成网页 */
         if (size < 5 * 1024 * 1024) throw new Error('安装包大小异常')
-        /* 完整性校验：下载内容必须与 update.json 声明的 SHA-256 一致，防止镜像被替换或损坏 */
+        /* 完整性校验：下载内容必须与 update.json 声明的 SHA-256 一致，防止代理/镜像被替换或损坏 */
+        progress({ phase: 'verifying', source: sourceHost, loaded: size, totalBytes: size, percent: 100, speed: 0 })
         const actualSha = await sha256File(filePath)
         if (actualSha !== pending.sha256) throw new Error('SHA-256 不一致')
         downloaded = true
         break
       } catch (e) {
-        failures.push(`${updateHost(source)}: ${(e && e.message) || e}`)
+        failures.push(`${sourceHost}: ${(e && e.message) || e}`)
         await unlink(filePath).catch(() => {})
+        if (index < ordered.length - 1) {
+          progress({
+            phase: 'retry',
+            message: `${sourceHost} 下载失败或过慢（${(e && e.message) || e}），正在换下一个下载源…`
+          })
+        }
       }
     }
-    if (!downloaded) throw new Error(`安装包下载或校验失败（${failures.join('；')}）`)
+    if (!downloaded) {
+      progress({ phase: 'failed', message: failures.join('；') })
+      throw new Error(`安装包下载或校验失败（${failures.join('；')}）`)
+    }
 
     pendingUpdate = null
+    const finalSize = statSync(filePath).size
+    progress({ phase: 'launching', loaded: finalSize, totalBytes: finalSize, percent: 100, speed: 0, message: '下载完成，正在启动安装程序…' })
     const win = BrowserWindow.fromWebContents(event.sender)
     if (win && !win.isDestroyed()) win.hide()
     /* 安装程序起来后退出当前版本，避免文件被占用 */
     await shell.openPath(filePath)
     setTimeout(() => app.quit(), 1200)
-    return { filePath, size: statSync(filePath).size, sha256: pending.sha256 }
+    return { filePath, size: finalSize, sha256: pending.sha256 }
   })
 
   /* 剪贴板走主进程：窗口失焦时渲染层的 Clipboard API 会直接拒绝 */

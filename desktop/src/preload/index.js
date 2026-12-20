@@ -16,9 +16,16 @@ contextBridge.exposeInMainWorld('voxnote', {
     getStatus: () => ipcRenderer.invoke('media:status')
   },
   update: {
-    // 检查更新：读服务端 update.json 并与当前版本比较；install 下载安装包并拉起安装程序
+    // 检查更新：并发读取 GitHub / Cloudflare 代理 / 自建服务的 update.json 并与当前版本比较
     check: (baseUrl) => ipcRenderer.invoke('update:check', baseUrl),
-    install: (url) => ipcRenderer.invoke('update:install', url)
+    // 下载安装包并拉起安装程序：先测速择优、低速自动换源、下载后校验 sha256
+    install: (url) => ipcRenderer.invoke('update:install', url),
+    // 下载进度：主进程推送 { phase, loaded, totalBytes, percent, speed, source, message }
+    onProgress: (handler) => {
+      const listener = (_event, payload) => handler(payload)
+      ipcRenderer.on('update:progress', listener)
+      return () => ipcRenderer.removeListener('update:progress', listener)
+    }
   },
   clipboard: {
     // 走系统剪贴板，窗口未聚焦时也能复制

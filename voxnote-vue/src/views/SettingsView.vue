@@ -1,5 +1,5 @@
 <script setup>
-import { ref, reactive, computed, watch, onMounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
@@ -180,9 +180,69 @@ function clearCache() {
   showToast({ message: '已清理 128 MB 本地缓存', tone: 'success' })
 }
 
-/* 检查更新：桌面端读服务端 update.json，有新版可下载安装；网页版随服务端发布 */
+/* 检查更新：桌面端并发读取 GitHub / Cloudflare 代理 / 自建服务的 update.json，有新版可下载安装；网页版随服务端发布 */
 const updateInfo = ref(null)
 const installing = ref(false)
+/* 安装包下载进度：主进程通过 update:progress 推送 { phase, loaded, totalBytes, percent, speed, source, message } */
+const updateProgress = ref(null)
+let offUpdateProgress = null
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0
+  if (n >= 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`
+  return `${n} B`
+}
+
+function formatSpeed(bytesPerSec) {
+  const n = Number(bytesPerSec) || 0
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB/s`
+  return `${Math.max(1, Math.round(n / 1024))} KB/s`
+}
+
+const updatePercent = computed(() => {
+  const p = updateProgress.value
+  if (!p) return 0
+  if (typeof p.percent === 'number' && Number.isFinite(p.percent)) return Math.max(0, Math.min(100, p.percent))
+  if (p.phase === 'verifying' || p.phase === 'launching') return 100
+  return 0
+})
+
+const updateStatusText = computed(() => {
+  const p = updateProgress.value
+  if (!p) return ''
+  if (p.phase === 'probing') return '正在探测最快的下载源…'
+  if (p.phase === 'connecting') {
+    const attempts = p.attempts > 1 ? `（${p.attempt}/${p.attempts}）` : ''
+    return `正在连接 ${p.source || '下载源'}${attempts}…`
+  }
+  if (p.phase === 'downloading') {
+    const parts = []
+    if (typeof p.percent === 'number') parts.push(`${p.percent.toFixed(1)}%`)
+    if (p.loaded) parts.push(`${formatBytes(p.loaded)}${p.totalBytes ? ` / ${formatBytes(p.totalBytes)}` : ''}`)
+    if (p.speed) parts.push(formatSpeed(p.speed))
+    return `正在从 ${p.source || '下载源'} 下载：${parts.join(' · ')}`
+  }
+  if (p.phase === 'verifying') return '下载完成，正在校验安装包（SHA-256）…'
+  if (p.phase === 'retry') return p.message || '当前下载源不可用，正在切换…'
+  if (p.phase === 'launching') return '下载完成，正在启动安装程序…'
+  if (p.phase === 'failed') return `下载失败：${p.message || ''}`
+  return p.message || ''
+})
+
+onMounted(() => {
+  if (window.voxnote && window.voxnote.update && window.voxnote.update.onProgress) {
+    offUpdateProgress = window.voxnote.update.onProgress((payload) => {
+      updateProgress.value = payload
+    })
+  }
+})
+
+onBeforeUnmount(() => {
+  if (offUpdateProgress) offUpdateProgress()
+  offUpdateProgress = null
+})
 
 async function checkUpdate() {
   if (!settings.autoUpdate) {
@@ -198,15 +258,17 @@ async function checkUpdate() {
       showToast({ message: '网页版随服务端更新，刷新页面即为最新', tone: 'info' })
       return
     }
+    updateInfo.value = null
+    updateProgress.value = null
     const result = await window.voxnote.update.check(API_BASE)
     if (!result || !result.available) {
-      updateInfo.value = null
       showToast({ message: `当前版本 ${info.version}，已是最新`, tone: 'info' })
       return
     }
     updateInfo.value = result
+    const sourceName = result.source === 'github' ? 'GitHub' : result.source === 'cdn' ? 'Cloudflare 代理' : '自建服务'
     showToast({
-      message: `发现新版本 ${result.version}${result.source === 'github' ? '（来自 GitHub）' : ''}，可下载安装`,
+      message: `发现新版本 ${result.version}（${sourceName}），可下载安装`,
       tone: 'success'
     })
   } catch (e) {
@@ -217,10 +279,12 @@ async function checkUpdate() {
 async function installUpdate() {
   if (!updateInfo.value || installing.value) return
   installing.value = true
+  updateProgress.value = { phase: 'probing', message: '正在选择最快的下载源…' }
   try {
     await window.voxnote.update.install(updateInfo.value.url)
-    showToast({ message: '安装包已下载，正在启动安装程序…', tone: 'success' })
+    showToast({ message: '安装包已下载并校验通过，正在启动安装程序…', tone: 'success' })
   } catch (e) {
+    updateProgress.value = null
     showToast({ message: `下载安装包失败：${e.message}`, tone: 'error' })
   } finally {
     installing.value = false
@@ -464,11 +528,18 @@ function openPolicy(name) {
             size="sm"
             variant="primary"
             :loading="installing"
+            :disabled="installing"
             @click="installUpdate"
           >
-            下载 {{ updateInfo.version }}
+            {{ installing ? (updatePercent > 0 ? `下载中 ${updatePercent.toFixed(0)}%` : '准备下载…') : `下载 ${updateInfo.version}` }}
           </FpButton>
         </div>
+      </div>
+      <div v-if="installing && updateProgress" class="update-progress">
+        <div class="update-progress-track">
+          <div class="update-progress-bar" :style="{ width: `${updatePercent}%` }"></div>
+        </div>
+        <div class="update-progress-text">{{ updateStatusText }}</div>
       </div>
       <div class="settings-row">
         <div class="settings-label">诊断日志</div>
@@ -524,5 +595,30 @@ function openPolicy(name) {
 .obs-test.fail {
   background: rgba(255, 59, 48, 0.1);
   color: #c0392b;
+}
+.update-progress {
+  margin: 4px 0 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(127, 127, 127, 0.08);
+}
+.update-progress-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.2);
+  overflow: hidden;
+}
+.update-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #0a84ff, #5ac8fa);
+  transition: width 0.2s ease;
+}
+.update-progress-text {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fp-text-2, #666);
+  word-break: break-word;
 }
 </style>
