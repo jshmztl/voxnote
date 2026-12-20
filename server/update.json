@@ -1,6 +1,6 @@
 {
-  "version": "0.1.8",
-  "url": "https://dl.jshmztl.de5.net/jshmztl/voxnote/releases/download/v0.1.8/VoxNote-0.1.8-x64-setup.exe",
-  "sha256": "3a0572c2866ddb87615bcee1c7cb34a414715446ba090ab5e8164aba63ebeec6",
-  "notes": "版本 v0.1.8：会中实时字幕改用 Qwen3-ASR-0.6B 本地模型，主持人端按人分轨识别，滚动草稿 + 句末定稿实时广播给全员（含发言人），带发言人姓名头像；首次开启需下载约 830MB 模型包，可在设置页删除。"
+  "version": "0.1.9",
+  "url": "https://dl.jshmztl.de5.net/jshmztl/voxnote/releases/download/v0.1.9/VoxNote-0.1.9-x64-setup.exe",
+  "sha256": "2c17a2e8ac6b85112be7d11ac07fbb456f2d2bcfbd7ef0fdaec353e849d21cc6",
+  "notes": "版本 v0.1.9：顶部窗口栏改为与整体玻璃 UI 一致的自绘标题栏；关闭主窗口可选最小化到托盘（可记住选择，会中退出有警示）；会中最小化/隐藏自动呼出悬浮窗（固定 240×74，只展示优先级最高的发言人 + 美化音量条，发言时蓝绿流光边框高亮随音量呼吸，可切换置顶、返回主窗口收起）。"
 }
