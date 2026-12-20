@@ -76,7 +76,20 @@ contextBridge.exposeInMainWorld('voxnote', {
   window: {
     minimize: () => ipcRenderer.send('window:minimize'),
     toggleMaximize: () => ipcRenderer.send('window:toggle-maximize'),
-    close: () => ipcRenderer.send('window:close')
+    close: () => ipcRenderer.send('window:close'),
+    isMaximized: () => ipcRenderer.invoke('window:is-maximized'),
+    // 关闭主窗口时主进程先拦截，弹出自绘确认框（最小化到托盘 / 退出程序）；这里回传用户选择
+    resolveClose: (action) => ipcRenderer.invoke('window:resolve-close', action),
+    onMaximizeChange: (handler) => {
+      const listener = (_event, maximized) => handler(Boolean(maximized))
+      ipcRenderer.on('window:maximized', listener)
+      return () => ipcRenderer.removeListener('window:maximized', listener)
+    },
+    onCloseRequest: (handler) => {
+      const listener = () => handler()
+      ipcRenderer.on('window:close-requested', listener)
+      return () => ipcRenderer.removeListener('window:close-requested', listener)
+    }
   },
   shortcuts: {
     // 全局快捷键：仅会议中注册，触发后主进程推回渲染层执行动作

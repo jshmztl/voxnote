@@ -2,25 +2,43 @@
 import { computed, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import AppShell from './components/AppShell.vue'
+import WindowChrome from './components/WindowChrome.vue'
 import { startAsrWorker, stopAsrWorker } from './data/asrWorker'
 
 const route = useRoute()
 const bare = computed(() => route.meta.bare === true)
+const isFloat = computed(() => route.name === 'float')
+
+/* 悬浮窗是独立透明圆角窗口：给 html 加 is-float 去掉全局背景与标题栏留白 */
+function syncFloatClass() {
+  if (typeof document === 'undefined') return
+  document.documentElement.classList.toggle('is-float', isFloat.value)
+}
 
 /* 桌面端登录后自动开始会后识别 worker：空闲时 5 秒问一次任务，浏览器里是空操作。
  * 悬浮窗（#/float）是独立轻量窗口，不能重复启动 worker 去抢会后识别任务 */
 function syncWorker() {
-  if (route.name === 'float') {
+  if (isFloat.value) {
     stopAsrWorker()
     return
   }
   startAsrWorker()
 }
-onMounted(syncWorker)
-watch(() => route.name, syncWorker)
+onMounted(() => {
+  syncFloatClass()
+  syncWorker()
+})
+watch(
+  () => route.name,
+  () => {
+    syncFloatClass()
+    syncWorker()
+  }
+)
 </script>
 
 <template>
+  <WindowChrome />
   <RouterView v-if="bare" />
   <AppShell v-else />
   <FpToastHost />

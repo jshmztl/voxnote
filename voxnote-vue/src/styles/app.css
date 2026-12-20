@@ -1437,3 +1437,120 @@ html[data-theme="dark"] .main-room::before { opacity: 0.22; }
 }
 .main-room .room-grid { margin-bottom: var(--s3); }
 .main-room .ctrlbar { margin-top: auto; }
+
+/* ---- 桌面端自绘标题栏（无边框窗口，与整体玻璃 UI 一致） ---- */
+:root { --titlebar-h: 0px; }
+html.has-titlebar { --titlebar-h: 36px; }
+html.has-titlebar #app { padding-top: var(--titlebar-h); }
+html.has-titlebar .nav { top: calc(var(--titlebar-h) + var(--nav-gap)); }
+html.has-titlebar .main-room { min-height: calc(100vh - var(--titlebar-h)); }
+html.has-titlebar .auth-page { min-height: calc(100vh - var(--titlebar-h)); }
+
+.win-titlebar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--titlebar-h);
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: 12px;
+  background-color: var(--glass-bg);
+  background-image: var(--glass-sheen);
+  border-bottom: 1px solid var(--glass-border);
+  box-shadow: 0 1px 0 rgba(127, 127, 127, 0.06);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(180%);
+  backdrop-filter: blur(var(--glass-blur)) saturate(180%);
+  -webkit-app-region: drag;
+  user-select: none;
+  transition: background-color 300ms var(--ease-out-quint), border-color 300ms var(--ease-out-quint);
+}
+.win-title-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  pointer-events: none;
+}
+.win-logo {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  display: block;
+  box-shadow: 0 2px 6px rgba(0, 122, 255, 0.28);
+}
+.win-title-text {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+}
+.win-title-text span {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  color: var(--color-text-tertiary);
+}
+.win-controls {
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  -webkit-app-region: no-drag;
+}
+.win-ctrl {
+  width: 46px;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.win-ctrl:hover { background: var(--surface-3); color: var(--color-text-primary); }
+.win-ctrl:active { background: rgba(127, 127, 127, 0.2); }
+.win-ctrl.close:hover { background: #e81123; color: #fff; }
+.win-ctrl.close:active { background: #c50f1f; color: #fff; }
+.win-close-remember {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+.win-close-remember input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--color-accent);
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+/* ---- 悬浮窗（#/float）：独立透明圆角窗口，去掉主窗口背景与留白 ---- */
+html.is-float,
+html.is-float body {
+  background: transparent !important;
+  min-height: 0 !important;
+  overflow: hidden;
+}
+html.is-float body::before,
+html.is-float body::after {
+  display: none !important;
+}
+html.is-float #app {
+  padding-top: 0 !important;
+}

@@ -19,7 +19,7 @@ const isDev = isDevRuntime && Boolean(DEV_SERVER_URL)
 const isPocMode = isDevRuntime && process.env.VOXNOTE_POC === '1'
 
 let mainWindow = null
-/* 会中标记：会议进行中关闭主窗口改为最小化到托盘，会议结束后恢复默认关闭行为 */
+/* 会中标记：会议进行中隐藏到托盘时弹一次“会议仍在继续”提示 */
 let meetingActive = false
 let forceQuit = false
 let trayHintShown = false
@@ -31,6 +31,20 @@ export function setMeetingActive(active) {
 
 export function setForceQuit(flag) {
   forceQuit = Boolean(flag)
+}
+
+/* 隐藏主窗口到托盘：由渲染层的关闭确认弹窗（选“最小化到托盘”）或托盘逻辑调用 */
+export function hideMainWindowToTray() {
+  const win = getMainWindow()
+  if (!win || win.isDestroyed()) return false
+  win.hide()
+  showTrayHintOnce()
+  return true
+}
+
+function sendMaximizedState() {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  mainWindow.webContents.send('window:maximized', mainWindow.isMaximized())
 }
 
 function showTrayHintOnce() {
@@ -80,6 +94,9 @@ export function createMainWindow() {
     minWidth: 1180,
     minHeight: 720,
     show: false,
+    /* 去掉原生标题栏：由渲染层自绘与整体 UI 一致的标题栏（最小化/最大化/关闭在右上角）；
+     * POC 诊断页保留原生窗口框便于开发调试 */
+    frame: isPocMode,
     backgroundColor: isPocMode ? '#0b0d12' : '#f5f7fb',
     title: isPocMode ? 'TRTC 兼容性 POC' : '声笺 VOXNOTE',
     icon: existsSync(WINDOW_ICON) ? WINDOW_ICON : undefined,
@@ -111,13 +128,17 @@ export function createMainWindow() {
     })
   }
 
-  /* 会中关闭主窗口：隐藏到托盘而不是退出，会议、录音与字幕继续运行 */
+  /* 关闭主窗口：一律先拦截，交给渲染层弹“最小化到托盘 / 退出程序 / 取消”确认框
+   * （渲染层按用户设置直接回传选择；确认退出时先 setForceQuit(true) 再 app.quit，放行本次 close） */
   mainWindow.on('close', (event) => {
-    if (forceQuit || !meetingActive) return
+    if (forceQuit) return
     event.preventDefault()
-    mainWindow.hide()
-    showTrayHintOnce()
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    mainWindow.webContents.send('window:close-requested')
   })
+
+  mainWindow.on('maximize', sendMaximizedState)
+  mainWindow.on('unmaximize', sendMaximizedState)
 
   mainWindow.on('closed', () => {
     mainWindow = null

@@ -1,8 +1,8 @@
 /* 主进程 · 会中桌面能力
- * 全局快捷键（仅会议中注册）、置顶悬浮窗、托盘常驻。
- * 渲染层只负责把会中状态经 IPC 推过来，动作经 IPC 回传渲染层执行。
+ * 全局快捷键（仅会议中注册）、置顶/可取消置顶的会中悬浮窗、托盘常驻（会中模式 / 临时隐藏模式）。
+ * 渲染层负责把会中状态（含当前发言人）经 IPC 推过来，动作经 IPC 回传渲染层执行。
  */
-import { app, BrowserWindow, globalShortcut, Menu, Tray, nativeImage } from 'electron'
+import { app, BrowserWindow, globalShortcut, Menu, Tray, nativeImage, screen } from 'electron'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { APP_ORIGIN } from './protocol.js'
@@ -17,11 +17,20 @@ const SHORTCUT_DEFS = [
   { id: 'recording', accelerator: 'CommandOrControl+Shift+R' }
 ]
 
+/* 悬浮窗固定尺寸：只展示优先级最高的第一位发言人，避免遮挡桌面 */
+const FLOAT_WIDTH = 240
+const FLOAT_HEIGHT = 74
+
 let shortcutStatus = SHORTCUT_DEFS.map((item) => ({ ...item, ok: false }))
 let tray = null
+/* 托盘模式：meeting = 会议中常驻（带静音/离开菜单）；idle = 非会议期间“关闭时最小化到托盘”的临时托盘 */
+let trayMode = ''
 let trayState = {}
+let trayMenuKey = ''
 let floatWindow = null
 let floatState = {}
+let floatPinned = true
+let floatAutoShown = false
 
 function sendToMain(channel, payload) {
   const win = getMainWindow()
@@ -34,6 +43,13 @@ function showMainWindow() {
   if (win.isMinimized()) win.restore()
   win.show()
   win.focus()
+  /* 最小化/隐藏时自动呼出的悬浮窗：主窗口回来后收起 */
+  if (floatAutoShown) closeFloat()
+  /* 非会议期间的临时托盘只是隐藏窗口用的，窗口回来后撤掉托盘图标 */
+  if (trayMode === 'idle') {
+    destroyTray()
+    trayMode = ''
+  }
 }
 
 /* ---------- 全局快捷键 ---------- */
@@ -78,11 +94,12 @@ function floatUrl() {
 
 function pushFloatState() {
   if (!floatWindow || floatWindow.isDestroyed()) return
-  floatWindow.webContents.send('float:state', floatState)
+  floatWindow.webContents.send('float:state', { ...floatState, pinned: floatPinned })
 }
 
-function openFloat(state) {
+function openFloat(state, options = {}) {
   floatState = state && typeof state === 'object' ? { ...state } : {}
+  floatAutoShown = Boolean(options.auto)
   const existing = floatWindow && !floatWindow.isDestroyed() ? floatWindow : null
   if (existing) {
     pushFloatState()
@@ -90,21 +107,27 @@ function openFloat(state) {
     return { opened: true }
   }
   try {
+    /* 默认贴近主屏工作区右下角（任务栏上方） */
+    const area = screen.getPrimaryDisplay().workArea
+    const x = Math.round(area.x + area.width - FLOAT_WIDTH - 18)
+    const y = Math.round(area.y + area.height - FLOAT_HEIGHT - 18)
     floatWindow = new BrowserWindow({
-      width: 340,
-      height: 156,
-      minWidth: 320,
-      minHeight: 140,
+      width: FLOAT_WIDTH,
+      height: FLOAT_HEIGHT,
+      x,
+      y,
       frame: false,
+      transparent: true,
+      backgroundColor: '#00000000',
+      hasShadow: false,
       resizable: false,
       movable: true,
       minimizable: false,
       maximizable: false,
       fullscreenable: false,
       skipTaskbar: true,
-      alwaysOnTop: true,
+      alwaysOnTop: floatPinned,
       show: false,
-      backgroundColor: '#12151c',
       title: '声笺 · 会中悬浮窗',
       icon: existsSync(ICON_PATH) ? ICON_PATH : undefined,
       webPreferences: {
@@ -116,7 +139,7 @@ function openFloat(state) {
         backgroundThrottling: false
       }
     })
-    floatWindow.setAlwaysOnTop(true, 'floating')
+    floatWindow.setAlwaysOnTop(floatPinned, floatPinned ? 'floating' : 'normal')
     floatWindow.once('ready-to-show', () => {
       if (!floatWindow || floatWindow.isDestroyed()) return
       floatWindow.showInactive()
@@ -124,6 +147,7 @@ function openFloat(state) {
     })
     floatWindow.on('closed', () => {
       floatWindow = null
+      floatAutoShown = false
       sendToMain('room:float-action', { action: 'closed' })
     })
     floatWindow.webContents.on('did-finish-load', pushFloatState)
@@ -131,11 +155,13 @@ function openFloat(state) {
     return { opened: true }
   } catch (e) {
     floatWindow = null
+    floatAutoShown = false
     return { opened: false, error: String((e && e.message) || e) }
   }
 }
 
 function closeFloat() {
+  floatAutoShown = false
   if (floatWindow && !floatWindow.isDestroyed()) floatWindow.close()
   floatWindow = null
   return true
@@ -148,14 +174,23 @@ function updateFloat(state) {
 }
 
 function getFloatState() {
-  return { ...floatState }
+  return { ...floatState, pinned: floatPinned }
 }
 
 function handleFloatAction(payload) {
   const action = String((payload && payload.action) || '')
   if (action === 'mute') {
     sendToMain('room:float-action', { action: 'mute' })
+  } else if (action === 'pin') {
+    /* 悬浮窗“是否置顶”切换：即时生效并把新状态推回悬浮窗更新图标 */
+    floatPinned = !floatPinned
+    if (floatWindow && !floatWindow.isDestroyed()) {
+      floatWindow.setAlwaysOnTop(floatPinned, floatPinned ? 'floating' : 'normal')
+    }
+    pushFloatState()
+    return { pinned: floatPinned }
   } else if (action === 'back') {
+    closeFloat()
     showMainWindow()
   } else if (action === 'close') {
     closeFloat()
@@ -163,7 +198,40 @@ function handleFloatAction(payload) {
   return true
 }
 
+/* 会议中主窗口最小化 / 隐藏到托盘：自动呼出悬浮窗（内容取最近一次渲染层推来的 trayState） */
+function showFloatAuto() {
+  if (trayMode !== 'meeting') return false
+  /* 用户已经手动打开过悬浮窗：保持原样（不标记为自动呼出，恢复主窗口时也不会被自动收起） */
+  if (floatWindow && !floatWindow.isDestroyed()) {
+    pushFloatState()
+    return true
+  }
+  const result = openFloat(trayState, { auto: true })
+  if (result && result.opened) {
+    sendToMain('room:float-action', { action: 'opened' })
+    return true
+  }
+  return false
+}
+
+/* 主窗口创建后调用一次：挂上“最小化自动呼出悬浮窗 / 恢复自动收起”的监听 */
+function attachMainWindowHooks() {
+  const win = getMainWindow()
+  if (!win || win.__shellHooks) return
+  win.__shellHooks = true
+  win.on('minimize', () => {
+    showFloatAuto()
+  })
+  win.on('restore', () => {
+    if (floatAutoShown) closeFloat()
+  })
+}
+
 /* ---------- 托盘常驻 ---------- */
+
+function trayKeyOf(state) {
+  return [state.title || '', Boolean(state.muted), Boolean(state.isHost), Boolean(state.recordingPaused), Boolean(state.recording)].join('|')
+}
 
 function handleTrayLeave() {
   const host = Boolean(trayState && trayState.isHost)
@@ -183,11 +251,23 @@ function quitApp() {
   closeFloat()
   unregisterShortcuts()
   setMeetingActive(false)
+  trayMode = ''
   app.quit()
 }
 
 function refreshTrayMenu() {
   if (!tray || tray.isDestroyed()) return
+  if (trayMode === 'idle') {
+    tray.setToolTip('声笺 VOXNOTE')
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: '显示主窗口', click: showMainWindow },
+        { type: 'separator' },
+        { label: '退出', click: quitApp }
+      ])
+    )
+    return
+  }
   const muted = Boolean(trayState && trayState.muted)
   const host = Boolean(trayState && trayState.isHost)
   const menu = Menu.buildFromTemplate([
@@ -222,32 +302,57 @@ function createTray() {
 
 function enableTray(state) {
   trayState = state && typeof state === 'object' ? { ...state } : {}
+  trayMode = 'meeting'
+  trayMenuKey = trayKeyOf(trayState)
   const created = createTray()
   if (created) {
     refreshTrayMenu()
-    /* 只有托盘真正创建成功才拦截主窗口关闭，否则关闭后用户将无处恢复窗口 */
+    /* 只有托盘真正创建成功才启用会中托盘逻辑，否则隐藏后用户将无处恢复窗口 */
     setMeetingActive(true)
   } else {
+    trayMode = ''
     setMeetingActive(false)
   }
   return { enabled: Boolean(created) }
 }
 
+/* 非会议期间“最小化到托盘”用的临时托盘：会中托盘已存在时直接复用 */
+function ensureIdleTray() {
+  if (tray && !tray.isDestroyed()) return true
+  if (trayMode) return false
+  trayMode = 'idle'
+  const created = createTray()
+  if (!created) {
+    trayMode = ''
+    return false
+  }
+  return true
+}
+
 function updateTray(state) {
   trayState = state && typeof state === 'object' ? { ...state } : {}
-  if (tray && !tray.isDestroyed()) refreshTrayMenu()
+  if (tray && !tray.isDestroyed() && trayMode === 'meeting') {
+    /* 菜单只在关键字段变化时重建，避免每秒刷新把用户正打开的菜单顶掉 */
+    const key = trayKeyOf(trayState)
+    if (key !== trayMenuKey) {
+      trayMenuKey = key
+      refreshTrayMenu()
+    }
+  }
   return true
 }
 
 function destroyTray() {
   if (tray && !tray.isDestroyed()) tray.destroy()
   tray = null
+  trayMenuKey = ''
 }
 
 function disableTray() {
   destroyTray()
   setMeetingActive(false)
   trayState = {}
+  trayMode = ''
   return true
 }
 
@@ -257,6 +362,7 @@ function shutdownShell() {
   closeFloat()
   destroyTray()
   setMeetingActive(false)
+  trayMode = ''
 }
 
 export {
@@ -270,6 +376,10 @@ export {
   handleFloatAction,
   enableTray,
   updateTray,
+  ensureIdleTray,
   disableTray,
+  attachMainWindowHooks,
+  showFloatAuto,
+  quitApp,
   shutdownShell
 }

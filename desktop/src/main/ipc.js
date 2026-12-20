@@ -10,7 +10,7 @@ import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { rankDownloadCandidates, resolveUpdate, UPDATE_CDN_BASE, UPDATE_REPO } from './update.js'
-import { getMainWindow } from './window.js'
+import { getMainWindow, hideMainWindowToTray } from './window.js'
 import { handleApiRequest } from './api.js'
 import { getMediaStatus } from './permissions.js'
 import { getDatabase } from './db.js'
@@ -36,7 +36,10 @@ import {
   handleFloatAction,
   enableTray,
   updateTray,
-  disableTray
+  ensureIdleTray,
+  disableTray,
+  showFloatAuto,
+  quitApp
 } from './shell.js'
 
 /* TRTC 凭据只从环境变量读取，绝不写入仓库与安装包；缺省时 POC 页面按 SKIP 处理 */
@@ -515,4 +518,28 @@ export function registerIpc() {
   })
 
   handleWindow('window:close', (win) => win.close())
+
+  ipcMain.handle('window:is-maximized', (event) => {
+    const win = getMainWindow() || BrowserWindow.fromWebContents(event.sender)
+    return Boolean(win && !win.isDestroyed() && win.isMaximized())
+  })
+
+  /* 渲染层关闭确认弹窗的选择：tray = 隐藏到托盘（会议中同时自动呼出悬浮窗），quit = 退出程序 */
+  ipcMain.handle('window:resolve-close', (_event, action) => {
+    const win = getMainWindow()
+    if (!win || win.isDestroyed()) return false
+    if (action === 'tray') {
+      /* 会中已有托盘就直接复用；非会议期间临时建一个“显示主窗口 / 退出”托盘，否则隐藏后无处恢复 */
+      const trayReady = ensureIdleTray()
+      if (!trayReady) return { ok: false, error: '系统托盘不可用，无法最小化到托盘' }
+      hideMainWindowToTray()
+      showFloatAuto()
+      return { ok: true }
+    }
+    if (action === 'quit') {
+      quitApp()
+      return { ok: true }
+    }
+    return { ok: false, error: '未知操作' }
+  })
 }

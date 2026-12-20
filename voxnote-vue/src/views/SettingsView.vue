@@ -34,6 +34,12 @@ const micTitle = computed(() => {
 const appInfo = ref(null)
 /* 桌面端专属能力：网页版隐藏全局快捷键设置 */
 const desktopShell = typeof window !== 'undefined' && Boolean(window.voxnote && window.voxnote.shortcuts)
+/* 关闭主窗口的行为：每次询问 / 最小化到托盘（会中自动呼出悬浮窗）/ 直接退出 */
+const closeActionItems = [
+  { label: '每次询问', value: 'ask' },
+  { label: '最小化到托盘', value: 'tray' },
+  { label: '直接退出', value: 'quit' }
+]
 const shortcutStatus = ref([])
 const shortcutConflicts = computed(() =>
   shortcutStatus.value.filter((item) => item && item.ok === false)
@@ -531,6 +537,15 @@ function openPolicy(name) {
     >
       <div class="card-head">
         <h2>桌面端</h2>
+      </div>
+      <div class="settings-row">
+        <div class="settings-label">
+          关闭主窗口时
+          <span class="settings-hint">最小化到托盘后会议继续运行；会中最小化或隐藏会自动呼出悬浮窗</span>
+        </div>
+        <div class="settings-control">
+          <FpSegmented v-model="settings.closeAction" :items="closeActionItems" size="sm" />
+        </div>
       </div>
       <div class="settings-row">
         <div class="settings-label">

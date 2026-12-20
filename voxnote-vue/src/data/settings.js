@@ -21,7 +21,9 @@ export const SETTINGS_DEFAULTS = {
   obsPort: 4455,
   obsPassword: '',
   /* 桌面端全局快捷键（仅会议中注册）；网页版不显示该设置 */
-  shortcuts: true
+  shortcuts: true,
+  /* 关闭主窗口时的行为：ask = 每次询问；tray = 最小化到托盘；quit = 直接退出 */
+  closeAction: 'ask'
 }
 
 export function loadSettings() {

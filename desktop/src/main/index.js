@@ -7,7 +7,7 @@ import { initDatabase, closeDatabase } from './db.js'
 import { registerAppScheme, serveAppProtocol } from './protocol.js'
 import { configurePermissions } from './permissions.js'
 import { ensureServer, stopServer } from './server.js'
-import { shutdownShell } from './shell.js'
+import { attachMainWindowHooks, shutdownShell } from './shell.js'
 
 /* 诊断模式：Windows 下 electron.exe 是 GUI 子系统，重定向后拿不到 stdout，
  * 指定了 VOXNOTE_POC_REPORT 时把主进程日志同步写一份到 <报告路径>.log。 */
@@ -71,6 +71,7 @@ if (!hasLock) {
     initDatabase()
     registerIpc()
     createMainWindow()
+    attachMainWindowHooks()
 
     // 账号 / UserSig 需要账号服务；探活失败则后台拉起 server/index.js
     ensureServer()
@@ -79,6 +80,7 @@ if (!hasLock) {
       const win = getMainWindow()
       if (!win) {
         createMainWindow()
+        attachMainWindowHooks()
         return
       }
       /* 会中最小化到托盘后从任务栏 / Dock 唤起：隐藏的窗口要重新显示 */

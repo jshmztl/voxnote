@@ -84,7 +84,6 @@ const mutingAll = ref(false)
 /* 成员端看到的主持人暂停录音状态（录音仍开启，只是暂停出分片） */
 const remoteRecordingPaused = ref(false)
 let lastRecState = ''
-let lastTrayKey = ''
 
 const captionSize = loadSettings().captionSize || 16
 /* 字幕位置与提示音来自设置页 */
@@ -242,6 +241,29 @@ const floatOpen = ref(false)
 let shellStarted = false
 let shellCleanups = []
 
+/* 悬浮窗发言人：当前音量大于阈值（10）的参会者，按「发言强度（音量）降序 → 主持人优先」排序，
+ * 最多 3 位（主发言人 + 最多 2 位同时发言者）；托盘与悬浮窗共用同一份会中状态 */
+const shellSpeakers = computed(() => {
+  const list = []
+  Object.keys(volumes.value).forEach((id) => {
+    const volume = Number(volumes.value[id]) || 0
+    if (volume <= 10) return
+    const person = pById(id)
+    const name = person.name || '参会者'
+    list.push({
+      pid: id,
+      name,
+      initial: name.charAt(0),
+      c: person.c || avatarColor(id),
+      role: person.role || '',
+      host: person.role === '主持人',
+      volume: Math.min(100, Math.round(volume))
+    })
+  })
+  list.sort((a, b) => b.volume - a.volume || Number(b.host) - Number(a.host))
+  return list.slice(0, 3)
+})
+
 const shellState = computed(() => {
   const m = meeting.value
   const current = currentAgenda.value
@@ -252,7 +274,8 @@ const shellState = computed(() => {
     recording: recordingOn.value,
     recordingPaused: recordingPaused.value,
     isHost: isHost.value,
-    agenda: current ? `${current.index + 1}/${current.total} · ${current.item.title} ${current.text}` : ''
+    agenda: current ? `${current.index + 1}/${current.total} · ${current.item.title} ${current.text}` : '',
+    speakers: shellSpeakers.value
   }
 })
 
@@ -297,6 +320,7 @@ async function startDesktopShell() {
       const action = payload && payload.action
       if (action === 'mute') toggleMute()
       else if (action === 'closed') floatOpen.value = false
+      else if (action === 'opened') floatOpen.value = true
     })
   )
   shellCleanups.push(
@@ -329,7 +353,6 @@ function stopDesktopShell() {
   window.voxnote.float.close().catch(() => {})
   window.voxnote.tray.disable().catch(() => {})
   floatOpen.value = false
-  lastTrayKey = ''
 }
 
 async function toggleFloat() {
@@ -351,13 +374,10 @@ async function toggleFloat() {
 
 watch(shellState, (state) => {
   if (!desktopShell || !shellStarted) return
-  /* 托盘菜单只在关键状态变化时重建，避免每秒刷新把用户正打开的菜单顶掉 */
-  const trayKey = `${state.title}|${state.muted}|${state.isHost}|${state.recordingPaused}`
-  if (trayKey !== lastTrayKey) {
-    lastTrayKey = trayKey
-    window.voxnote.tray.update(state).catch(() => {})
-  }
-  if (floatOpen.value) window.voxnote.float.update(state).catch(() => {})
+  /* 托盘菜单重建由主进程按关键字段去重；悬浮窗状态（含当前发言人）随时保持最新，
+   * 这样主窗口最小化/隐藏后自动呼出的悬浮窗一出现就有正确的发言人信息 */
+  window.voxnote.tray.update(state).catch(() => {})
+  window.voxnote.float.update(state).catch(() => {})
 })
 
 /* 会前预览选好的麦克风直接带进会议 */
