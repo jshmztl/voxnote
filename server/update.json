@@ -1,6 +1,6 @@
 {
-  "version": "0.1.4",
-  "url": "/update/VoxNote-0.1.4-x64-setup.exe",
-  "sha256": "a64ecc334f800cb6a1338994b023550dd0b007f98ec761539c333d088f9f43cd",
-  "notes": "版本 v0.1.4：设置页新增「测试 OBS 连接」，可检测 OBS WebSocket 服务器是否启用、密码是否正确，并显示 OBS 版本与当前录制状态；OBS 联动失败提示更明确。"
+  "version": "0.1.5",
+  "url": "https://dl.jshmztl.de5.net/jshmztl/voxnote/releases/download/v0.1.5/VoxNote-0.1.5-x64-setup.exe",
+  "sha256": "4aa73af2b56a339c3d8e87f821331c70cf8420c8c21c502b4acaad5d89e4311e",
+  "notes": "版本 v0.1.5：安装包下载改走 Cloudflare 代理（dl.jshmztl.de5.net），不再使用 ECS 镜像；自动更新在 GitHub 与 Cloudflare 代理之间测速择优并校验 SHA-256。"
 }
