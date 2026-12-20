@@ -112,4 +112,7 @@ jobs:
           AUTH=$(printf 'cnb:%s' "$CNB_TOKEN" | base64 -w0)
           # 把主分支与全部 tags 镜像到 CNB（首次同步 / 补发时保证 CNB 仓库里存在对应 tag）
           git -c http.extraheader="Authorization: Basic ${AUTH}" push "https://cnb.cool/${CNB_REPO}.git" "HEAD:refs/heads/main" --tags
+          # 维护浮动 tag latest 指向本次发布提交：CNB 没有 GitHub 式 latest 别名，latest Release（只放 update.json）靠这个 tag
+          git tag -f latest "refs/tags/${TAG}^{commit}"
+          git -c http.extraheader="Authorization: Basic ${AUTH}" push "https://cnb.cool/${CNB_REPO}.git" "+refs/tags/latest:refs/tags/latest"
           node scripts/publish-cnb.mjs

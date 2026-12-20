@@ -13,7 +13,10 @@
  *   UPDATE_JSON   update.json 路径（默认 update.json）
  *   NOTES_FILE    可选，Release 正文文件；缺省用 update.json 里的 notes
  *   CNB_API_BASE  可选，默认 https://api.cnb.cool
- * 幂等：Release 已存在则 PATCH 标题/说明并置为最新；附件 overwrite=true 覆盖同名文件。 */
+ * 幂等：Release 已存在则 PATCH 标题/说明并置为最新；附件已存在且大小一致时跳过，否则 overwrite=true 覆盖同名文件
+ *（FORCE_UPLOAD=1 可强制重传）。
+ * 另外维护一个 tag 为 latest 的 Release（只放 update.json，约 1KB）：CNB 没有 GitHub 那种 latest 别名，
+ * 客户端固定读 https://cnb.cool/<repo>/-/releases/download/latest/update.json 就能拿到最新版元数据。 */
 import http from 'node:http'
 import https from 'node:https'
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
@@ -147,10 +150,15 @@ function putFile(uploadUrl, filePath, size) {
   })
 }
 
-async function uploadAsset(releaseId, filePath) {
+async function uploadAsset(release, filePath) {
   const name = basename(filePath)
   const size = statSync(filePath).size
-  const info = await request('POST', `/${repo}/-/releases/${encodeURIComponent(releaseId)}/asset-upload-url`, {
+  const existing = (release.assets || []).find((item) => item && item.name === name)
+  if (!process.env.FORCE_UPLOAD && existing && Number(existing.size_in_byte) === size) {
+    console.log(`附件 ${name} 已存在且大小一致（${size} 字节），跳过上传`)
+    return
+  }
+  const info = await request('POST', `/${repo}/-/releases/${encodeURIComponent(release.id)}/asset-upload-url`, {
     asset_name: name,
     size,
     overwrite: true
@@ -160,6 +168,40 @@ async function uploadAsset(releaseId, filePath) {
   await putFile(info.upload_url, filePath, size)
   await request('POST', info.verify_url)
   console.log(`已上传 ${name}（${size} 字节）`)
+}
+
+/* 维护 tag 为 latest 的 Release：只携带 update.json，提供不随版本变化的固定元数据地址
+ * https://cnb.cool/<repo>/-/releases/download/latest/update.json（前置条件：仓库里存在 git tag latest，由工作流推送） */
+async function publishLatestMeta() {
+  let rel = null
+  try {
+    rel = await request('GET', `/${repo}/-/releases/tags/latest`)
+  } catch (err) {
+    if (!/HTTP 404/.test(err.message)) throw err
+  }
+  const title = '最新版本（自动更新元数据）'
+  const body = '此 Release 只用于提供稳定的最新版自动更新元数据 update.json，不随版本变化；安装包与完整说明见对应版本 Release。'
+  if (rel && rel.id) {
+    console.log(`CNB latest Release 已存在（id=${rel.id}），刷新说明`)
+    try {
+      await request('PATCH', `/${repo}/-/releases/${encodeURIComponent(rel.id)}`, { name: title, body, make_latest: 'false' })
+    } catch (err) {
+      console.warn(`更新 CNB latest Release 信息失败（继续上传元数据）：${err.message}`)
+    }
+  } else {
+    console.log('创建 CNB Release：latest（只放 update.json）')
+    rel = await request('POST', `/${repo}/-/releases`, {
+      tag_name: 'latest',
+      name: title,
+      body,
+      draft: false,
+      prerelease: false,
+      make_latest: 'false',
+      target_commitish: 'latest'
+    })
+  }
+  if (!rel || !rel.id) throw new Error('CNB latest Release 未返回 id')
+  await uploadAsset(rel, updateJsonPath)
 }
 
 function getStream(url) {
@@ -181,9 +223,9 @@ function getStream(url) {
   })
 }
 
-async function verifyDownload(filePath) {
+async function verifyDownload(filePath, tagName = tag) {
   const name = basename(filePath)
-  const url = `https://cnb.cool/${repo}/-/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`
+  const url = `https://cnb.cool/${repo}/-/releases/download/${encodeURIComponent(tagName)}/${encodeURIComponent(name)}`
   const res = await getStream(url)
   const status = res.statusCode || 0
   if (status < 200 || status >= 300) {
@@ -207,10 +249,18 @@ async function verifyDownload(filePath) {
 }
 
 const release = await ensureRelease()
-for (const file of [exePath, updateJsonPath]) await uploadAsset(release.id, file)
+for (const file of [exePath, updateJsonPath]) await uploadAsset(release, file)
+let latestOk = true
+try {
+  await publishLatestMeta()
+} catch (err) {
+  latestOk = false
+  console.warn(`发布 latest 元数据 Release 失败（版本 Release 已正常发布，客户端会回退其他更新源）：${err.message}`)
+}
 try {
   await verifyDownload(exePath)
   await verifyDownload(updateJsonPath)
+  if (latestOk) await verifyDownload(updateJsonPath, 'latest')
 } catch (err) {
   console.warn(`上传已完成，但直链探测未通过（可能 CDN 还没刷新，稍后重试即可）：${err.message}`)
 }
