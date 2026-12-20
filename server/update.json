@@ -1,6 +1,6 @@
 {
-  "version": "0.1.6",
-  "url": "https://dl.jshmztl.de5.net/jshmztl/voxnote/releases/download/v0.1.6/VoxNote-0.1.6-x64-setup.exe",
-  "sha256": "1718843fd4df529cbfcb76f099f7b333506159d0a0e3287c44229211c736c80d",
-  "notes": "版本 v0.1.6：更新器新增下载进度显示（下载源、百分比、已下载大小、实时速度、校验与切换源提示）；下载继续走 Cloudflare 代理 / GitHub 自动择优并校验 SHA-256。"
+  "version": "0.1.8",
+  "url": "https://dl.jshmztl.de5.net/jshmztl/voxnote/releases/download/v0.1.8/VoxNote-0.1.8-x64-setup.exe",
+  "sha256": "3a0572c2866ddb87615bcee1c7cb34a414715446ba090ab5e8164aba63ebeec6",
+  "notes": "版本 v0.1.8：会中实时字幕改用 Qwen3-ASR-0.6B 本地模型，主持人端按人分轨识别，滚动草稿 + 句末定稿实时广播给全员（含发言人），带发言人姓名头像；首次开启需下载约 830MB 模型包，可在设置页删除。"
 }
