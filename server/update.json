@@ -1,6 +1,6 @@
 {
-  "version": "0.1.5",
-  "url": "https://dl.jshmztl.de5.net/jshmztl/voxnote/releases/download/v0.1.5/VoxNote-0.1.5-x64-setup.exe",
-  "sha256": "4aa73af2b56a339c3d8e87f821331c70cf8420c8c21c502b4acaad5d89e4311e",
-  "notes": "版本 v0.1.5：安装包下载改走 Cloudflare 代理（dl.jshmztl.de5.net），不再使用 ECS 镜像；自动更新在 GitHub 与 Cloudflare 代理之间测速择优并校验 SHA-256。"
+  "version": "0.1.6",
+  "url": "https://dl.jshmztl.de5.net/jshmztl/voxnote/releases/download/v0.1.6/VoxNote-0.1.6-x64-setup.exe",
+  "sha256": "1718843fd4df529cbfcb76f099f7b333506159d0a0e3287c44229211c736c80d",
+  "notes": "版本 v0.1.6：更新器新增下载进度显示（下载源、百分比、已下载大小、实时速度、校验与切换源提示）；下载继续走 Cloudflare 代理 / GitHub 自动择优并校验 SHA-256。"
 }
