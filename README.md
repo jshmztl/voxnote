@@ -130,17 +130,19 @@ cd server && npm test
 **工作流做了什么**
 
 1. `tag` 任务（仅手动触发）：跑 `server` 冒烟测试（`npm test`）→ 计算新版本 → 更新 `desktop/package.json` 与 lock → 提交 `chore(release): vX.Y.Z` → 打附注 tag `vX.Y.Z` 并推送。
-2. `release` 任务（`windows-latest`）：检出 tag → 校验 `package.json` 版本与 tag 一致 → `npm ci`（`voxnote-vue`、`desktop`）→ `electron-vite build` + `electron-builder --win --publish never` → 计算安装包 SHA-256 → 生成 `update.json`（版本、GitHub 绝对下载地址、`sha256`、说明）→ `softprops/action-gh-release` 创建 GitHub Release，附件为 `VoxNote-<version>-x64-setup.exe` 与 `update.json`。
+2. `release` 任务（`windows-latest`）：检出 tag → 校验 `package.json` 版本与 tag 一致 → `npm ci`（`voxnote-vue`、`desktop`）→ `electron-vite build` + `electron-builder --win --publish never` → 计算安装包 SHA-256 → 生成 `update.json`（GitHub 绝对下载地址）与 `update-ecs.json`（同域相对下载地址，供 ECS 镜像用）→ `softprops/action-gh-release` 创建 GitHub Release，附件为 `VoxNote-<version>-x64-setup.exe` 与 `update.json`。
+3. 可选 ECS 镜像同步：仓库 Secrets 配置 `ECS_HOST`、`ECS_SSH_KEY`（可选 `ECS_USER`，默认 `root`；`ECS_PUBLIC_DIR`，默认 `/opt/voxnote-server/public`）后，每次发布会自动用 scp 把安装包传到 `$ECS_PUBLIC_DIR/update/`，并把 `update-ecs.json` 写到 `$ECS_PUBLIC_DIR/update.json`（指向 ECS 镜像的相对地址）。没配置这两个 Secret 时该步骤打印提示并跳过，不影响 GitHub Release。
 
 **前置设置**：仓库 Settings → Actions → General → Workflow permissions 需要选择 **Read and write permissions**（`GITHUB_TOKEN` 要能提交版本号、推 tag、创建 Release）。
 
-**桌面端如何从 GitHub 更新**（`desktop/src/main/update.js`）
+**桌面端如何更新（多源测速择优）**（`desktop/src/main/update.js` + `ipc.js`）
 
 - `update:check` 并发读取两个来源：`https://github.com/jshmztl/voxnote/releases/latest/download/update.json`（GitHub 最新 Release 的 `update.json` 资产，不走 API、无速率限制）与自建接口服务的 `/update.json`；取版本号更高者，版本相同优先 GitHub。单个来源超时 8 秒，GitHub 不可达时自动回退到自建服务。
-- `update:install` 仍只允许安装最近一次检查确认的地址，并在下载后按 `sha256` 校验；`update.json` 缺失或格式不符的哈希会被拒绝安装。
+- 每次检查会返回安装包的候选下载列表 `mirrors`：主地址、GitHub 规范下载地址、自建服务镜像 `${API_BASE}/update/<安装包文件名>`。更新请求统一走 Electron `net.fetch`，会自动遵循系统代理（开着代理时 GitHub 下载明显更快）。
+- `update:install` 先对每个候选发 256 KB 的 Range 探测、按吞吐排序，优先从最快的源下载；下载中若 15 秒后平均速度仍低于 60 KB/s 会自动中止并切到下一个候选源；每个源下载完成后都校验 `sha256`，全部候选都失败才报错。`update.json` 缺失或格式不符的哈希会被拒绝安装。
 - 仓库地址可用环境变量 `VOXNOTE_UPDATE_REPO=owner/repo` 覆盖，默认 `jshmztl/voxnote`。
-- 落地页 `landing/index.html` 的下载按钮同样先读 GitHub 最新 Release 的 `update.json`，失败再回退同域 `/update.json`。
-- 说明：线上 ECS 的 `public/update.json` 保留为回退源，不会随 GitHub 发版自动变化；如需让尚未包含 GitHub 更新逻辑的旧版客户端也能升级，手动把 ECS 的 `update.json` 同步成 GitHub Release 里的同一份内容即可。
+- 落地页 `landing/index.html` 的下载按钮先读同域 `/update.json`（安装包在 ECS 上，国内直连更快），失败再回退 GitHub 最新 Release 的 `update.json`。
+- 实测（国内家用宽带）：GitHub 直连约 23 KB/s、走系统代理约 0.5–2.4 MB/s、ECS 镜像约 440–650 KB/s（ECS 为总带宽限速，多连接不叠加）；因此没开代理的用户会自动落到 ECS 镜像，开了代理则可能优先走 GitHub。
 
 ## 已知限制
 

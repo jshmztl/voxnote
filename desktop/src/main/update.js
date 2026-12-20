@@ -26,6 +26,68 @@ function parseUpdateInfo(info, source, base) {
   return { version, url, sha256, notes: String((info && info.notes) || ''), source }
 }
 
+/* 候选下载地址：主地址 + GitHub 规范地址（按版本拼）+ 自建服务镜像（同文件名放 /update/ 下）。
+ * 下载端会测速择优并最终按 update.json 的 sha256 校验，镜像只影响速度、不影响完整性。 */
+export function buildDownloadCandidates({ url, version, baseUrl = '', repo = UPDATE_REPO }) {
+  const list = []
+  const push = (value) => {
+    if (value && !list.includes(value)) list.push(value)
+  }
+  push(url)
+  let fileName = ''
+  try {
+    fileName = decodeURIComponent(new URL(url).pathname.split('/').pop() || '')
+  } catch {
+    /* 地址异常时只保留主地址 */
+  }
+  if (!fileName) return list
+  if (version && /^[\w.-]+\/[\w.-]+$/.test(String(repo || ''))) {
+    push(`https://github.com/${repo}/releases/download/v${version}/${encodeURIComponent(fileName)}`)
+  }
+  const base = String(baseUrl || '').replace(/\/$/, '')
+  if (base) push(`${base}/update/${encodeURIComponent(fileName)}`)
+  return list
+}
+
+/* 测速择优：对每个候选发一个小 Range 请求（默认 256 KB）比较吞吐，返回按速度从高到低排序的候选。
+ * 探测失败的候选排在最后（按已收到字节数、原顺序回退），保证总有源可试；下载结果仍以 sha256 为准。 */
+export async function rankDownloadCandidates(candidates, { fetchImpl = fetch, probeBytes = 256 * 1024, timeoutMs = 3500 } = {}) {
+  const results = await Promise.all(
+    candidates.map(async (url, index) => {
+      const started = Date.now()
+      let bytes = 0
+      try {
+        const res = await fetchImpl(url, {
+          redirect: 'follow',
+          headers: { Range: `bytes=0-${probeBytes - 1}` },
+          signal: AbortSignal.timeout(timeoutMs)
+        })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        if (res.body && typeof res.body.getReader === 'function') {
+          const reader = res.body.getReader()
+          while (bytes < probeBytes) {
+            const { done, value } = await reader.read()
+            if (done) break
+            bytes += value ? value.length : 0
+          }
+          try { await reader.cancel() } catch { /* 忽略取消异常 */ }
+        }
+        const speed = bytes / Math.max(1, Date.now() - started)
+        return { url, index, ok: bytes > 0, speed, bytes }
+      } catch {
+        return { url, index, ok: false, speed: -1, bytes }
+      }
+    })
+  )
+  return results
+    .sort((a, b) => {
+      if (a.ok !== b.ok) return a.ok ? -1 : 1
+      if (a.ok) return b.speed - a.speed || a.index - b.index
+      return b.bytes - a.bytes || a.index - b.index
+    })
+    .map((item) => item.url)
+}
+
 /* 同时请求 GitHub 与自建服务两个来源，取版本号最高者（版本相同优先 GitHub）。
  * fetchImpl / timeoutMs 可注入，便于不启动 Electron 做单元验证。 */
 export async function resolveUpdate({ current, baseUrl = '', repo = UPDATE_REPO, fetchImpl = fetch, timeoutMs = 8000 }) {
@@ -72,6 +134,8 @@ export async function resolveUpdate({ current, baseUrl = '', repo = UPDATE_REPO,
     sha256: best.sha256,
     notes: best.notes,
     source: best.source,
+    /* 安装包的多源候选（主地址 / GitHub 规范地址 / 自建服务镜像），由 update:install 测速择优 */
+    mirrors: buildDownloadCandidates({ url: best.url, version: best.version, baseUrl: base, repo }),
     available: compareVersions(best.version, current) > 0
   }
 }

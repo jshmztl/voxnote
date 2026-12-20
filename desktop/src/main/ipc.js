@@ -2,14 +2,14 @@
  * 桌面壳契约：应用信息 + 窗口控制 + 数据接口（voxnote:api）+ 媒体权限状态 + POC 配置。
  * 数据接口按请求路径复用 server 的 REST 契约，渲染层无需感知 HTTP。
  */
-import { app, BrowserWindow, clipboard, ipcMain, Notification, shell } from 'electron'
+import { app, BrowserWindow, clipboard, ipcMain, net, Notification, shell } from 'electron'
 import { createReadStream, createWriteStream, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { unlink } from 'node:fs/promises'
 import { basename, join } from 'node:path'
-import { Readable } from 'node:stream'
+import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createHash, randomUUID } from 'node:crypto'
-import { resolveUpdate, UPDATE_REPO } from './update.js'
+import { rankDownloadCandidates, resolveUpdate, UPDATE_REPO } from './update.js'
 import { getMainWindow } from './window.js'
 import { handleApiRequest } from './api.js'
 import { getMediaStatus } from './permissions.js'
@@ -53,6 +53,49 @@ async function sha256File(filePath) {
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(filePath)) hash.update(chunk)
   return hash.digest('hex')
+}
+
+/* 更新相关请求走 Electron net.fetch：会遵循系统代理（开了代理访问 GitHub 明显更快），
+ * 同时保留 Chromium 的证书校验与重定向处理；fetchImpl 注入给 update.js 便于测试。 */
+function updateFetch(url, init) {
+  return net.fetch(url, init)
+}
+
+/* 下载单个候选源到 filePath；15 秒后平均速度仍低于 60 KB/s 直接中止，交给下一个候选源 */
+async function downloadUpdateFile(url, filePath) {
+  const controller = new AbortController()
+  const res = await updateFetch(url, { redirect: 'follow', signal: controller.signal })
+  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`)
+  const started = Date.now()
+  let loaded = 0
+  const watchdog = setInterval(() => {
+    const elapsed = Date.now() - started
+    if (elapsed > 15000 && loaded / (elapsed / 1000) < 60 * 1024) controller.abort()
+  }, 1000)
+  const counter = new Transform({
+    transform(chunk, _encoding, callback) {
+      loaded += chunk.length
+      callback(null, chunk)
+    }
+  })
+  try {
+    /* Electron net.fetch 的 body 是 Web ReadableStream；兼容 Node 流以便本地单测替换 */
+    const body = typeof res.body.getReader === 'function' ? Readable.fromWeb(res.body) : res.body
+    await pipeline(body, counter, createWriteStream(filePath))
+  } catch (e) {
+    if (controller.signal.aborted) throw new Error('下载速度过慢，已切换其他下载源')
+    throw e
+  } finally {
+    clearInterval(watchdog)
+  }
+}
+
+function updateHost(url) {
+  try {
+    return new URL(url).host
+  } catch {
+    return String(url)
+  }
 }
 
 export function registerIpc() {
@@ -120,46 +163,62 @@ export function registerIpc() {
     const result = await resolveUpdate({
       current: app.getVersion(),
       baseUrl,
-      repo: process.env.VOXNOTE_UPDATE_REPO || UPDATE_REPO
+      repo: process.env.VOXNOTE_UPDATE_REPO || UPDATE_REPO,
+      fetchImpl: updateFetch
     })
-    pendingUpdate = result.available ? { url: result.url, sha256: result.sha256, version: result.version } : null
+    /* url / sha256 / 候选下载源都缓存在主进程，安装时只认这一份记录 */
+    pendingUpdate = result.available
+      ? { url: result.url, sha256: result.sha256, version: result.version, candidates: result.mirrors || [result.url] }
+      : null
     return result
   })
 
-  /* 下载安装包到用户目录，校验 SHA-256 一致后交给系统安装：不依赖第三方更新服务 */
+  /* 下载安装包：先测速选出最快的候选源（GitHub / 自建镜像），逐个尝试并在每个源下载后校验 SHA-256，
+   * 校验通过才交给系统安装；全部失败时删除临时文件并报错 */
   ipcMain.handle('update:install', async (event, url) => {
     const target = String(url || '')
     if (!/^https?:/i.test(target)) throw new Error('安装包地址不合法')
     const pending = pendingUpdate
     if (!pending || pending.url !== target) throw new Error('安装地址与最近一次检查更新结果不一致，请重新检查更新')
     if (!/^[0-9a-f]{64}$/.test(pending.sha256 || '')) throw new Error('更新信息缺少安装包校验值（sha256），已拒绝安装')
-    const res = await fetch(target, { redirect: 'follow' })
-    if (!res.ok || !res.body) throw new Error(`下载失败（HTTP ${res.status}）`)
+    const candidates = Array.isArray(pending.candidates) && pending.candidates.includes(pending.url)
+      ? pending.candidates.filter((item) => /^https?:/i.test(item))
+      : [pending.url]
+    const ordered = await rankDownloadCandidates(candidates, { fetchImpl: updateFetch })
+
     const dir = join(app.getPath('userData'), 'updates')
     mkdirSync(dir, { recursive: true })
     const name = basename(new URL(target).pathname) || `VoxNote-${Date.now()}.exe`
     const filePath = join(dir, name)
-    await pipeline(Readable.fromWeb(res.body), createWriteStream(filePath))
-    const size = statSync(filePath).size
-    if (!size) throw new Error('安装包下载为空')
-    /* 静态目录对不存在的路径会回退到 index.html，这里用体积兜底，避免装成网页 */
-    if (size < 5 * 1024 * 1024) {
-      await unlink(filePath).catch(() => {})
-      throw new Error('安装包大小异常，已中止安装')
+
+    const failures = []
+    let downloaded = false
+    for (const source of ordered) {
+      try {
+        await downloadUpdateFile(source, filePath)
+        const size = statSync(filePath).size
+        if (!size) throw new Error('下载为空')
+        /* 静态目录对不存在的路径会回退到 index.html，这里用体积兜底，避免装成网页 */
+        if (size < 5 * 1024 * 1024) throw new Error('安装包大小异常')
+        /* 完整性校验：下载内容必须与 update.json 声明的 SHA-256 一致，防止镜像被替换或损坏 */
+        const actualSha = await sha256File(filePath)
+        if (actualSha !== pending.sha256) throw new Error('SHA-256 不一致')
+        downloaded = true
+        break
+      } catch (e) {
+        failures.push(`${updateHost(source)}: ${(e && e.message) || e}`)
+        await unlink(filePath).catch(() => {})
+      }
     }
-    /* 完整性校验：下载内容必须与 update.json 声明的 SHA-256 一致，防止被中间人替换 */
-    const actualSha = await sha256File(filePath)
-    if (actualSha !== pending.sha256) {
-      await unlink(filePath).catch(() => {})
-      throw new Error('安装包校验失败（SHA-256 不一致），已中止安装')
-    }
+    if (!downloaded) throw new Error(`安装包下载或校验失败（${failures.join('；')}）`)
+
     pendingUpdate = null
     const win = BrowserWindow.fromWebContents(event.sender)
     if (win && !win.isDestroyed()) win.hide()
     /* 安装程序起来后退出当前版本，避免文件被占用 */
     await shell.openPath(filePath)
     setTimeout(() => app.quit(), 1200)
-    return { filePath, size, sha256: actualSha }
+    return { filePath, size: statSync(filePath).size, sha256: pending.sha256 }
   })
 
   /* 剪贴板走主进程：窗口失焦时渲染层的 Clipboard API 会直接拒绝 */
