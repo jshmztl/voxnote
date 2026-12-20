@@ -1,7 +1,7 @@
 {
-  "version": "0.1.11",
-  "url": "https://cnb.cool/jshmztl/voxnote/-/releases/download/v0.1.11/VoxNote-0.1.11-x64-setup.exe",
-  "sha256": "10e937decc6c73b4d96a5f6b5b869b2215b238ad66910f50bc0fb46cdc4411a3",
-  "size": 125725950,
-  "notes": "版本 v0.1.11：音频导出升级——分轨音频支持导出 MP4 / MKV / WebM（服务端自动转换并缓存），桌面端可选择导出目录直接保存；混音回放修复时长显示异常、点击播放自动定位到有声音的位置、从详情页「试听」进入自动开播；实时字幕修复主持人字幕归属、字幕列表滚动与隐藏滚动条、成员端同步主持人字幕开关；会中离开页面/退出登录需二次确认，会中设置改为抽屉；OBS 联动修复连接失败并显示原因、改设置自动重连；增强降噪修复只有左声道有声音。"
+  "version": "0.1.12",
+  "url": "https://cnb.cool/jshmztl/voxnote/-/releases/download/v0.1.12/VoxNote-0.1.12-x64-setup.exe",
+  "sha256": "557b7920887369e29a9d797d1784e1436669b4b8ec5d45507eb68550b7c7b6fa",
+  "size": 125725655,
+  "notes": "版本 v0.1.12：下载与自动更新改为腾讯 CNB 国内 CDN 首选，失败自动回退 GitHub / Cloudflare，安装包仍校验 SHA-256；并汇总 0.1.11 的改进——音频导出支持 MP4 / MKV / WebM 与自定义导出目录、混音回放时长与定位修复、实时字幕归属与成员同步修复、会中离开确认、OBS 联动修复、增强降噪单声道修复。"
 }
