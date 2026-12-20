@@ -3,12 +3,13 @@
  * 数据接口按请求路径复用 server 的 REST 契约，渲染层无需感知 HTTP。
  */
 import { app, BrowserWindow, clipboard, ipcMain, Notification, shell } from 'electron'
-import { createWriteStream, mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { createReadStream, createWriteStream, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { unlink } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { resolveUpdate, UPDATE_REPO } from './update.js'
 import { getMainWindow } from './window.js'
 import { handleApiRequest } from './api.js'
 import { getMediaStatus } from './permissions.js'
@@ -42,6 +43,16 @@ function handleWindow(channel, action) {
     const win = getMainWindow() || BrowserWindow.fromWebContents(event.sender)
     if (win && !win.isDestroyed()) action(win)
   })
+}
+
+/* 最近一次 update:check 确认的安装包信息；update:install 只允许安装这里记录的地址 */
+let pendingUpdate = null
+
+/* 流式计算文件 SHA-256（安装包百兆级，不整包读入内存） */
+async function sha256File(filePath) {
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk)
+  return hash.digest('hex')
 }
 
 export function registerIpc() {
@@ -103,39 +114,25 @@ export function registerIpc() {
 
   ipcMain.handle('media:status', () => getMediaStatus())
 
-  /* 检查更新：读服务端 update.json，比较版本号；下载与安装走下面一条 */
+  /* 检查更新：优先 GitHub Releases 的 update.json，失败或版本较旧时回退到自建接口服务；
+   * 结果里的 url / sha256 缓存为 pendingUpdate，下面的安装只认这一份记录 */
   ipcMain.handle('update:check', async (_event, baseUrl) => {
-    const base = String(baseUrl || '').replace(/\/$/, '')
-    if (!base) throw new Error('缺少更新服务地址')
-    const res = await fetch(`${base}/update.json?t=${Date.now()}`)
-    if (!res.ok) throw new Error(`更新信息读取失败（HTTP ${res.status}）`)
-    const info = await res.json()
-    const current = app.getVersion()
-    const compare = (a, b) => {
-      const left = String(a).split('.').map((n) => Number(n) || 0)
-      const right = String(b).split('.').map((n) => Number(n) || 0)
-      for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
-        const diff = (left[i] || 0) - (right[i] || 0)
-        if (diff) return diff
-      }
-      return 0
-    }
-    const version = String(info.version || '')
-    if (!version) throw new Error('更新信息缺少版本号')
-    const url = /^https?:/i.test(String(info.url || '')) ? String(info.url) : `${base}/${String(info.url || '').replace(/^\//, '')}`
-    return {
-      current,
-      version,
-      url,
-      notes: String(info.notes || ''),
-      available: compare(version, current) > 0
-    }
+    const result = await resolveUpdate({
+      current: app.getVersion(),
+      baseUrl,
+      repo: process.env.VOXNOTE_UPDATE_REPO || UPDATE_REPO
+    })
+    pendingUpdate = result.available ? { url: result.url, sha256: result.sha256, version: result.version } : null
+    return result
   })
 
-  /* 下载安装包到用户目录后交给系统安装：不依赖第三方更新服务 */
+  /* 下载安装包到用户目录，校验 SHA-256 一致后交给系统安装：不依赖第三方更新服务 */
   ipcMain.handle('update:install', async (event, url) => {
     const target = String(url || '')
     if (!/^https?:/i.test(target)) throw new Error('安装包地址不合法')
+    const pending = pendingUpdate
+    if (!pending || pending.url !== target) throw new Error('安装地址与最近一次检查更新结果不一致，请重新检查更新')
+    if (!/^[0-9a-f]{64}$/.test(pending.sha256 || '')) throw new Error('更新信息缺少安装包校验值（sha256），已拒绝安装')
     const res = await fetch(target, { redirect: 'follow' })
     if (!res.ok || !res.body) throw new Error(`下载失败（HTTP ${res.status}）`)
     const dir = join(app.getPath('userData'), 'updates')
@@ -150,12 +147,19 @@ export function registerIpc() {
       await unlink(filePath).catch(() => {})
       throw new Error('安装包大小异常，已中止安装')
     }
+    /* 完整性校验：下载内容必须与 update.json 声明的 SHA-256 一致，防止被中间人替换 */
+    const actualSha = await sha256File(filePath)
+    if (actualSha !== pending.sha256) {
+      await unlink(filePath).catch(() => {})
+      throw new Error('安装包校验失败（SHA-256 不一致），已中止安装')
+    }
+    pendingUpdate = null
     const win = BrowserWindow.fromWebContents(event.sender)
     if (win && !win.isDestroyed()) win.hide()
     /* 安装程序起来后退出当前版本，避免文件被占用 */
     await shell.openPath(filePath)
     setTimeout(() => app.quit(), 1200)
-    return { filePath, size }
+    return { filePath, size, sha256: actualSha }
   })
 
   /* 剪贴板走主进程：窗口失焦时渲染层的 Clipboard API 会直接拒绝 */

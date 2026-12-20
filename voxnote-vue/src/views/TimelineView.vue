@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
+import { auth } from '../data/auth'
 import { activeMeeting } from '../data/session'
 import { fmtDuration } from '../utils/meeting'
 
@@ -69,6 +70,32 @@ const confPct = computed(() =>
 const confText = computed(() => (confPct.value === null ? '未知' : `${confPct.value}%`))
 /* 定稿后的片段在服务端是 locked 状态，界面必须同步只读，避免白改一趟 */
 const lockedSeg = computed(() => Boolean(selected.value && selected.value.locked))
+/* 权限矩阵：主持人可改任意片段、可解锁、可纠正说话人；参会者只能改自己的片段。
+ * 当前账号的 pid 与录音资产 / 片段 pid 同口径：memberIds 与 participants 按成员顺序一一对应 */
+const isHostRole = computed(() => Boolean(meeting.value && meeting.value.role === 'host'))
+const myPid = computed(() => {
+  const m = meeting.value
+  const uid = auth.user && auth.user.id
+  if (!m || !uid || !Array.isArray(m.memberIds)) return ''
+  const index = m.memberIds.indexOf(uid)
+  if (index < 0) return ''
+  const person = participants.value[index]
+  return person && person.id ? person.id : ''
+})
+function canEditSeg(seg) {
+  if (!seg) return false
+  if (isHostRole.value) return true
+  return Boolean(myPid.value) && seg.pid === myPid.value
+}
+const canEditSelected = computed(() => canEditSeg(selected.value))
+const readonlySeg = computed(() => lockedSeg.value || !canEditSelected.value)
+const denyReason = computed(() => {
+  if (!selected.value) return ''
+  if (isHostRole.value) return ''
+  if (!canEditSelected.value) return '只能编辑自己的片段'
+  if (lockedSeg.value) return '已定稿锁定，需主持人解锁后再修改'
+  return ''
+})
 const rawText = computed(() => {
   if (!selected.value) return ''
   return source.value === 'post' ? selected.value.post : selected.value.realtime
@@ -163,6 +190,10 @@ function applyTime() {
 async function persistTime(start, end) {
   const seg = selected.value
   if (!seg) return
+  if (!canEditSelected.value) {
+    showToast({ message: '只能编辑自己的片段', tone: 'warning' })
+    return
+  }
   if (seg.locked) {
     showToast({ message: '这段已定稿锁定，需先解锁再改时间', tone: 'warning' })
     return
@@ -197,6 +228,10 @@ function applySaved(seg, data) {
 
 async function saveSegment() {
   if (!selected.value) return
+  if (!canEditSelected.value) {
+    showToast({ message: '只能编辑自己的片段', tone: 'warning' })
+    return
+  }
   if (lockedSeg.value) {
     showToast({ message: '这段已定稿锁定，需先解锁再修改', tone: 'warning' })
     return
@@ -225,6 +260,10 @@ async function saveSegment() {
 async function unlockSegment() {
   const seg = selected.value
   if (!seg) return
+  if (!isHostRole.value) {
+    showToast({ message: '只有主持人可以解锁已定稿片段', tone: 'warning' })
+    return
+  }
   saving.value = true
   const result = await commitChanges('解锁当前片段', [
     {
@@ -413,7 +452,7 @@ function checkAllVisible() {
 
 async function batchFinalize() {
   const changes = checkedSegments.value
-    .filter((seg) => !seg.locked)
+    .filter((seg) => !seg.locked && canEditSeg(seg))
     .map((seg) => {
       const text = (seg.final || seg.post || '').trim()
       if (!text) return null
@@ -438,6 +477,10 @@ async function batchFinalize() {
 }
 
 async function batchUnlock() {
+  if (!isHostRole.value) {
+    showToast({ message: '只有主持人可以解锁已定稿片段', tone: 'warning' })
+    return
+  }
   const changes = checkedSegments.value
     .filter((seg) => seg.locked)
     .map((seg) => ({
@@ -461,6 +504,11 @@ async function changeSpeaker(pid) {
   const seg = selected.value
   const next = String(pid || '')
   if (!seg || !next || next === seg.pid) return
+  if (!isHostRole.value) {
+    speakerPid.value = seg.pid || ''
+    showToast({ message: '只有主持人可以纠正说话人', tone: 'warning' })
+    return
+  }
   if (seg.locked) {
     speakerPid.value = seg.pid
     showToast({ message: '这段已定稿锁定，需先解锁再改说话人', tone: 'warning' })
@@ -536,6 +584,8 @@ async function applyGlossary() {
   const changes = []
   let lockedCount = 0
   visibleSegments.value.forEach((seg) => {
+    /* 参会者只替换自己的片段，其余交给主持人处理 */
+    if (!canEditSeg(seg)) return
     if (seg.locked) {
       lockedCount += 1
       return
@@ -616,6 +666,14 @@ function revFields(rev) {
 async function restoreRevision(rev) {
   const seg = selected.value
   if (!seg || !rev) return
+  if (!canEditSelected.value) {
+    showToast({ message: '只能编辑自己的片段', tone: 'warning' })
+    return
+  }
+  if (seg.locked && !isHostRole.value) {
+    showToast({ message: '只有主持人可以解锁已定稿片段', tone: 'warning' })
+    return
+  }
   const target = rev.after || {}
   if (seg.locked && typeof target.final === 'string' && target.final !== (seg.final || '')) {
     await commitChanges('解锁以恢复修订', [
@@ -932,6 +990,7 @@ onBeforeUnmount(() => {
         批量定稿
       </FpButton>
       <FpButton
+        v-if="isHostRole"
         size="sm"
         variant="glass"
         :loading="batchBusy"
@@ -1034,13 +1093,13 @@ onBeforeUnmount(() => {
           <div>
             <div class="field-row">
               <span class="label">说话人</span>
-              <span class="tiny">{{ lockedSeg ? '已锁定' : '识别错了直接改，整段会换到对应音轨' }}</span>
+              <span class="tiny">{{ lockedSeg ? '已锁定' : (isHostRole ? '识别错了直接改，整段会换到对应音轨' : '仅主持人可纠正说话人') }}</span>
             </div>
             <FpSelect
               :model-value="speakerPid"
               :options="speakerOptions"
               size="sm"
-              :disabled="lockedSeg"
+              :disabled="readonlySeg || !isHostRole"
               placeholder="选择说话人"
               @change="changeSpeaker"
             />
@@ -1057,20 +1116,20 @@ onBeforeUnmount(() => {
           <div>
             <div class="field-row">
               <span class="label">自动校正</span>
-              <span class="tiny">{{ lockedSeg ? '片段已锁定' : '专有词表 v3 · 未被人工覆盖' }}</span>
+              <span class="tiny">{{ lockedSeg ? '片段已锁定' : (!canEditSelected ? '只能编辑自己的片段' : '专有词表 v3 · 未被人工覆盖') }}</span>
             </div>
-            <FpTextarea v-model="correctedText" :rows="3" :disabled="lockedSeg" />
+            <FpTextarea v-model="correctedText" :rows="3" :disabled="readonlySeg" />
           </div>
 
           <div>
             <div class="field-row">
               <span class="label">人工定稿</span>
-              <span class="tiny">定稿后自动锁定，需解锁才能再改</span>
+              <span class="tiny">{{ !canEditSelected ? '只能编辑自己的片段' : (lockedSeg ? '已锁定，需主持人解锁' : '定稿后自动锁定，需解锁才能再改') }}</span>
             </div>
             <FpTextarea
               v-model="finalText"
               :rows="3"
-              :disabled="lockedSeg"
+              :disabled="readonlySeg"
               placeholder="确认无误可直接定稿，或在此改写"
             />
           </div>
@@ -1085,10 +1144,10 @@ onBeforeUnmount(() => {
 
           <div class="time-tune">
             <span class="label">时间</span>
-            <FpInput v-model="timeStart" size="sm" :disabled="lockedSeg" />
+            <FpInput v-model="timeStart" size="sm" :disabled="readonlySeg" />
             <span class="text-dim">—</span>
-            <FpInput v-model="timeEnd" size="sm" :disabled="lockedSeg" />
-            <FpButton size="sm" variant="glass" :disabled="lockedSeg" @click="applyTime">应用</FpButton>
+            <FpInput v-model="timeEnd" size="sm" :disabled="readonlySeg" />
+            <FpButton size="sm" variant="glass" :disabled="readonlySeg" @click="applyTime">应用</FpButton>
           </div>
         </div>
 
@@ -1101,18 +1160,20 @@ onBeforeUnmount(() => {
           <FpButton size="sm" variant="ghost" @click="goPrev">
             <Icon name="skip-back" :size="14" />上一段
           </FpButton>
-          <FpButton v-if="lockedSeg" size="sm" variant="glass" :loading="saving" @click="unlockSegment">
+          <FpButton v-if="lockedSeg && isHostRole" size="sm" variant="glass" :loading="saving" @click="unlockSegment">
             <Icon name="unlock" :size="14" />解锁
           </FpButton>
           <FpButton
-            v-else
+            v-else-if="!lockedSeg"
             size="sm"
             variant="primary"
             :loading="saving"
+            :disabled="!canEditSelected"
             @click="saveSegment"
           >
             <Icon name="check" :size="14" />定稿
           </FpButton>
+          <span v-if="selected && denyReason" class="tiny">{{ denyReason }}</span>
           <FpButton size="sm" variant="ghost" @click="goNext">
             下一段<Icon name="skip-forward" :size="14" />
           </FpButton>
@@ -1173,7 +1234,13 @@ onBeforeUnmount(() => {
         <div class="rev-head">
           <strong>r{{ rev.revision }}</strong>
           <span>{{ rev.editorName || '未知编辑者' }} · {{ fmtWhen(rev.createdAt) }}</span>
-          <FpButton size="sm" variant="ghost" :loading="batchBusy" @click="restoreRevision(rev)">
+          <FpButton
+            size="sm"
+            variant="ghost"
+            :loading="batchBusy"
+            :disabled="!canEditSelected || (lockedSeg && !isHostRole)"
+            @click="restoreRevision(rev)"
+          >
             恢复
           </FpButton>
         </div>

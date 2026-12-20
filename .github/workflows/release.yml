@@ -1,0 +1,222 @@
+name: Release
+
+# 发布流程：
+# 1) 手动触发（workflow_dispatch）：跑服务端冒烟 → 自动升版本号并提交 → 打 tag vX.Y.Z → 构建安装包 → 创建 GitHub Release
+# 2) 推送 tag（v*）：直接用 tag 构建安装包并创建/更新 GitHub Release
+# Release 附件包含 VoxNote-<version>-x64-setup.exe 与 update.json（自动更新元数据，含 SHA-256）
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（x.y.z，可带 v 前缀）；留空则自动把 desktop/package.json 的补丁号 +1'
+        required: false
+        default: ''
+      notes:
+        description: '更新说明（写入 update.json 的 notes 与 Release 正文，可留空）'
+        required: false
+        default: ''
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # 手动触发：验证 → 计算下一版本 → 更新 desktop 版本并提交 → 打 tag 并推送
+  tag:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Smoke test server
+        run: npm test --prefix server
+
+      - name: Compute next version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          CURRENT=$(node -p "require('./desktop/package.json').version")
+          INPUT="${INPUT_VERSION#v}"
+          if [ -z "$INPUT" ]; then
+            VERSION=$(node -e "const [a,b,c]=process.argv[1].split('.').map(Number); console.log([a,b,c+1].join('.'))" "$CURRENT")
+          else
+            VERSION="$INPUT"
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::版本号格式应为 x.y.z（收到：$VERSION）"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::tag v$VERSION 已存在，请换一个版本号"
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null 2>&1; then
+            echo "::error::远端已存在 tag v$VERSION，请换一个版本号"
+            exit 1
+          fi
+          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "当前版本 $CURRENT → 新版本 $VERSION"
+
+      - name: Bump version, commit and push tag
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          TARGET_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (cd desktop && npm version "$VERSION" --no-git-tag-version --allow-same-version)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add desktop/package.json desktop/package-lock.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): $TAG"
+          fi
+          git tag -a "$TAG" -m "声笺 VoxNote $TAG"
+          git push origin "HEAD:refs/heads/$TARGET_BRANCH"
+          git push origin "refs/tags/$TAG"
+
+  # 打包发布：构建 → 生成 update.json → 创建 GitHub Release 并上传安装包与 update.json
+  release:
+    needs: tag
+    if: ${{ always() && (github.event_name == 'push' || needs.tag.result == 'success') }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG_OUTPUT: ${{ needs.tag.outputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$TAG_OUTPUT"
+          else
+            TAG="$REF_NAME"
+          fi
+          VERSION="${TAG#v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::无法解析版本号（tag=$TAG）"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            voxnote-vue/package-lock.json
+            desktop/package-lock.json
+
+      - name: Check package.json version matches tag
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          PKG=$(node -p "require('./desktop/package.json').version")
+          echo "desktop/package.json=$PKG tag=$VERSION"
+          if [ "$PKG" != "$VERSION" ]; then
+            echo "::error::desktop/package.json 版本($PKG) 与 tag($VERSION) 不一致"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd voxnote-vue && npm ci)
+          (cd desktop && npm ci)
+
+      - name: Build and package Windows installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd desktop
+          npm run build
+          npx electron-builder --win --publish never
+
+      - name: Generate update.json and release body
+        id: upd
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          REPO: ${{ github.repository }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          EXE="desktop/release/VoxNote-${VERSION}-x64-setup.exe"
+          test -f "$EXE"
+          SHA=$(sha256sum "$EXE" | awk '{print $1}')
+          SIZE=$(stat -c %s "$EXE")
+          SHA="$SHA" SIZE="$SIZE" node - <<'NODE'
+          const fs = require('node:fs')
+          const { version, repo, sha, size } = process.env
+          const notes = String(process.env.RELEASE_NOTES || '').trim() || `版本 v${version} 更新说明见提交记录。`
+          const exeName = `VoxNote-${version}-x64-setup.exe`
+          const downloadUrl = `https://github.com/${repo}/releases/download/v${version}/${exeName}`
+          fs.writeFileSync('update.json', JSON.stringify({ version, url: downloadUrl, sha256: sha, notes }, null, 2) + '\n')
+          fs.writeFileSync('release-body.md', [
+            `## 声笺 VoxNote v${version}`,
+            '',
+            notes,
+            '',
+            '### 下载与校验',
+            '',
+            `- 安装包：\`${exeName}\`（${size} 字节）`,
+            `- SHA-256：\`${sha}\``,
+            `- 自动更新源：\`https://github.com/${repo}/releases/latest/download/update.json\``,
+            '',
+            '> 安装包未签名，Windows 如提示「未知发布者」请选择仍要运行；应用内「检查更新」会优先从本 Release 下载并校验 SHA-256。',
+            ''
+          ].join('\n'))
+          console.log(`update.json: ${version} ${sha.slice(0, 12)}… ${size} bytes`)
+          NODE
+          echo "exe=$EXE" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: 声笺 VoxNote ${{ steps.meta.outputs.tag }}
+          body_path: release-body.md
+          files: |
+            ${{ steps.upd.outputs.exe }}
+            update.json
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+          make_latest: true

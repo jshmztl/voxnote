@@ -112,9 +112,35 @@ cd desktop && npm run build && npx electron-builder --win
 
 # 服务端：把 server/、构建后的前端静态资源、landing/、安装包放到同一台机器
 # public/ 下需要：index.html（产品页）、assets/、update/（安装包）、update.json
+# 服务端冒烟：使用临时数据库与临时静态目录，不触碰生产数据
+cd server && npm test
 ```
 
-`update.json` 描述最新版本与安装包地址，桌面端「设置 → 版本与更新」据此检查更新。网页版已下线，根路径现在展示产品介绍页；旧的 `/#/j/<code>` 邀请链接会 302 到 `/?join=<code>`，页面显示会议号并引导使用桌面端。
+`update.json` 描述最新版本、安装包地址与安装包 `sha256`，桌面端「设置 → 版本与更新」据此检查更新，并在下载后校验安装包哈希。网页版已下线，根路径现在展示产品介绍页；旧的 `/#/j/<code>` 邀请链接会 302 到 `/?join=<code>`，页面显示会议号并引导使用桌面端。
+
+## 发布与自动更新（GitHub Actions）
+
+发布流程在 `.github/workflows/release.yml`，产物与自动更新都托管在 GitHub Releases（仓库为 public，下载无需令牌）。
+
+**发起一次发布**
+
+- 手动触发：仓库 Actions → Release → Run workflow。`version` 留空会自动把 `desktop/package.json` 的补丁号 +1（如 `0.1.1 → 0.1.2`），也可填指定版本（`x.y.z`）；`notes` 会写入 `update.json` 与 Release 正文。
+- 或手动推 tag：先把 `desktop/package.json` 版本改好并提交，再 `git tag v0.1.2 && git push origin v0.1.2`。
+
+**工作流做了什么**
+
+1. `tag` 任务（仅手动触发）：跑 `server` 冒烟测试（`npm test`）→ 计算新版本 → 更新 `desktop/package.json` 与 lock → 提交 `chore(release): vX.Y.Z` → 打附注 tag `vX.Y.Z` 并推送。
+2. `release` 任务（`windows-latest`）：检出 tag → 校验 `package.json` 版本与 tag 一致 → `npm ci`（`voxnote-vue`、`desktop`）→ `electron-vite build` + `electron-builder --win --publish never` → 计算安装包 SHA-256 → 生成 `update.json`（版本、GitHub 绝对下载地址、`sha256`、说明）→ `softprops/action-gh-release` 创建 GitHub Release，附件为 `VoxNote-<version>-x64-setup.exe` 与 `update.json`。
+
+**前置设置**：仓库 Settings → Actions → General → Workflow permissions 需要选择 **Read and write permissions**（`GITHUB_TOKEN` 要能提交版本号、推 tag、创建 Release）。
+
+**桌面端如何从 GitHub 更新**（`desktop/src/main/update.js`）
+
+- `update:check` 并发读取两个来源：`https://github.com/jshmztl/voxnote/releases/latest/download/update.json`（GitHub 最新 Release 的 `update.json` 资产，不走 API、无速率限制）与自建接口服务的 `/update.json`；取版本号更高者，版本相同优先 GitHub。单个来源超时 8 秒，GitHub 不可达时自动回退到自建服务。
+- `update:install` 仍只允许安装最近一次检查确认的地址，并在下载后按 `sha256` 校验；`update.json` 缺失或格式不符的哈希会被拒绝安装。
+- 仓库地址可用环境变量 `VOXNOTE_UPDATE_REPO=owner/repo` 覆盖，默认 `jshmztl/voxnote`。
+- 落地页 `landing/index.html` 的下载按钮同样先读 GitHub 最新 Release 的 `update.json`，失败再回退同域 `/update.json`。
+- 说明：线上 ECS 的 `public/update.json` 保留为回退源，不会随 GitHub 发版自动变化；如需让尚未包含 GitHub 更新逻辑的旧版客户端也能升级，手动把 ECS 的 `update.json` 同步成 GitHub Release 里的同一份内容即可。
 
 ## 已知限制
 

@@ -5,7 +5,7 @@ import http from 'node:http'
 import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, rm, stat, unlink } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import { buildMeetingDetail, trtcIdForUser } from './detail.js'
 import { buildSrt, buildAss, buildTxt, buildMarkdown, groupBySpeaker } from './exporters.js'
 import { eventFrame, publish, subscribe } from './events.js'
@@ -421,6 +421,17 @@ function isMember(meeting, user) {
   return isHost(meeting, user) || (meeting.memberIds || []).includes(user.id)
 }
 
+/* 片段编辑权限（对照功能设计 2.2 权限矩阵）：
+ * 主持人可编辑任意片段、可解锁、可纠正说话人；
+ * 参会者只能编辑自己的片段（pid 等于本人 TRTC userId），不能解锁、不能改归属 */
+function segmentEditDenied(meeting, user, segment, patch) {
+  if (isHost(meeting, user)) return ''
+  if (!segment || segment.pid !== trtcIdForUser(user.id)) return '只能编辑自己的片段'
+  if (patch.pid !== undefined && patch.pid !== (segment.pid || '')) return '只有主持人可以纠正说话人'
+  if (patch.locked === false && segment.locked) return '只有主持人可以解锁已定稿片段'
+  return ''
+}
+
 /* 返回给调用方的会议带上当前用户的角色，列表和详情共用 */
 function forUser(meeting, user) {
   const host = isHost(meeting, user)
@@ -697,7 +708,8 @@ async function handleMeetings(req, res, rest, url, user) {
     if (meeting.status === 'expired' || (meeting.expiresAt && Date.now() > meeting.expiresAt)) {
       return sendError(res, 410, 41001, '链接已过期，请向主持人重新获取')
     }
-    if (meeting.status === 'ready' || meeting.status === 'ended') {
+    /* 只允许「预约中 / 进行中」入会；已结束、识别中、识别完成、异常结束一律拒绝 */
+    if (meeting.status !== 'scheduled' && meeting.status !== 'live') {
       return sendError(res, 400, 40002, '会议已结束，可查看纪要与导出')
     }
     if (!isMember(meeting, user) && meeting.memberIds.length >= MAX_MEETING_MEMBERS) {
@@ -779,6 +791,12 @@ async function handleMeetings(req, res, rest, url, user) {
       if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以开始或结束会议')
       const now = new Date()
       if (sub === 'start') {
+        /* 重复点击开始：幂等返回当前会议，不重置开始时间与计时 */
+        if (meeting.status === 'live') return sendOk(res, { meeting: forUser(meeting, user) })
+        /* 只有预约中的会议可以开始；已结束/识别中/异常结束都不允许重新开始 */
+        if (meeting.status !== 'scheduled') {
+          return sendError(res, 400, 40001, '会议已结束，不能重新开始；如需继续讨论请新建会议')
+        }
         const updated = updateMeeting(meeting.id, {
           status: 'live',
           startedAt: `今天 ${pad(now.getHours())}:${pad(now.getMinutes())}`,
@@ -789,6 +807,11 @@ async function handleMeetings(req, res, rest, url, user) {
         })
         setCurrentMeeting(meeting.id, 0)
         return sendOk(res, { meeting: forUser(updated, user) })
+      }
+      /* 只有进行中的会议可以结束；重复结束已完成的会议幂等返回，不动计时与状态 */
+      if (meeting.status === 'ready') return sendOk(res, { meeting: forUser(meeting, user) })
+      if (meeting.status !== 'live') {
+        return sendError(res, 400, 40001, meeting.status === 'scheduled' ? '会议尚未开始，无需结束' : '当前会议状态不能结束')
       }
       const body = (await readBody(req)) || {}
       const raw = Number(body.durationSec)
@@ -1194,6 +1217,8 @@ async function handleMeetings(req, res, rest, url, user) {
      * ?replaceAssetId= 用于同一段录音重跑识别时先清掉旧结果 */
     if (sub === 'segments') {
       if (method !== 'POST') return methodNotAllowed(res)
+      /* 会后片段写入属于主持人侧识别流程，普通参会者不能直接灌入片段 */
+      if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以写入会后识别片段')
       const body = await readBody(req)
       if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
       const list = Array.isArray(body.items) ? body.items : []
@@ -1484,10 +1509,18 @@ async function servePublic(req, res, pathname) {
     return true
   }
 
-  const relative = decodeURIComponent(pathname.replace(/^\/+/, ''))
+  let relative
+  try {
+    relative = decodeURIComponent(pathname.replace(/^\/+/, ''))
+  } catch (e) {
+    /* 非法百分号转义（如 /%E0%A4%A）返回 400，而不是冒泡成 500 */
+    res.writeHead(400, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' })
+    res.end('Bad Request')
+    return true
+  }
   const target = resolve(PUBLIC_DIR, relative)
-  /* 防目录穿越 */
-  if (!target.startsWith(PUBLIC_DIR)) return false
+  /* 防目录穿越：必须严格落在 PUBLIC_DIR 之内；带分隔符，避免 public2 这类同前缀兄弟目录 */
+  if (target !== PUBLIC_DIR && !target.startsWith(PUBLIC_DIR + sep)) return false
 
   let filePath = indexFile
   let fileSize = 0
@@ -1853,6 +1886,11 @@ const server = http.createServer(async (req, res) => {
           skipped.push({ id, message: '无权修改该片段' })
           continue
         }
+        const denied = segmentEditDenied(targetMeeting, user, target, built.patch)
+        if (denied) {
+          skipped.push({ id, code: 40301, message: denied })
+          continue
+        }
         const result = updateSegment(id, built.patch, editor)
         if (result.error === 'conflict') {
           skipped.push({ id, code: 40902, message: '这段字幕已被其他人改动，请刷新后再试' })
@@ -1901,6 +1939,8 @@ const server = http.createServer(async (req, res) => {
       const built = segmentPatchFrom(body)
       if (built.error) return sendError(res, 400, 40001, built.error)
       if (!Object.keys(built.patch).length) return sendError(res, 400, 40001, '没有可更新的字段')
+      const denied = segmentEditDenied(targetMeeting, user, target, built.patch)
+      if (denied) return forbidden(res, denied)
 
       const editor = { id: user.id, name: user.displayName || user.username }
       const result = updateSegment(rest[0], built.patch, editor)

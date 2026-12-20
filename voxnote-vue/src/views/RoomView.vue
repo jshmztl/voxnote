@@ -880,7 +880,9 @@ async function load() {
     }
 
     let current = await API.fetchMeeting(target)
-    if (current.status === 'ready' || current.status === 'expired') {
+    /* 已结束（含异常结束、识别中、识别完成、已过期）的会议不再进入房间，统一回到详情页 */
+    const endedStatuses = ['ready', 'expired', 'ended_unexpected', 'processing', 'partial_ready', 'ended']
+    if (endedStatuses.includes(current.status)) {
       showToast({ message: '这场会议已经结束', tone: 'info' })
       router.replace(`/meetings/${current.id}`)
       return

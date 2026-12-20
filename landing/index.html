@@ -425,7 +425,7 @@
             校对完直接导出 SRT、ASS 或 PNG——整条链路不经过云端，也没有按分钟计费。
           </p>
           <div class="hero-actions">
-            <a class="btn btn-primary" href="/update/VoxNote-0.1.0-x64-setup.exe" download>
+            <a class="btn btn-primary" href="/update/VoxNote-0.1.1-x64-setup.exe" download data-download>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 19h16" stroke-linecap="round" stroke-linejoin="round"/></svg>
               下载 Windows 版
             </a>
@@ -576,13 +576,13 @@
           <span class="section-kicker">DOWNLOAD</span>
           <h2>装好就能开会。</h2>
           <p>桌面端负责录音、识别与校对，服务器只保存数据与编排任务。安装包来自同一台服务器，检查更新可直接下载新版本。</p>
-          <a class="btn btn-primary" href="/update/VoxNote-0.1.0-x64-setup.exe" download>
+          <a class="btn btn-primary" href="/update/VoxNote-0.1.1-x64-setup.exe" download data-download>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 19h16" stroke-linecap="round" stroke-linejoin="round"/></svg>
             下载 Windows 安装包
           </a>
           <div class="download-meta">
-            <span id="versionText">版本 0.1.0</span>
-            <span id="sizeText">约 118 MB</span>
+            <span id="versionText">版本 0.1.1</span>
+            <span id="sizeText">约 110 MB</span>
             <span>NSIS · x64</span>
           </div>
         </div>
@@ -735,21 +735,43 @@
         : digits;
     });
 
-    /* 版本与体积从 update.json / 安装包头读取，取不到就用兜底文案 */
-    fetch('/update.json?t=' + Date.now(), { cache: 'no-store' })
-      .then(function (res) { return res.ok ? res.json() : null; })
-      .then(function (info) {
-        if (info && info.version) document.getElementById('versionText').textContent = '版本 ' + info.version;
-      })
-      .catch(function () { });
-
-    fetch('/update/VoxNote-0.1.0-x64-setup.exe', { method: 'HEAD' })
-      .then(function (res) {
-        var size = Number(res.headers.get('content-length')) || 0;
-        /* 只有拿到真实安装包体积（大于 1 MB）才覆盖兜底文案 */
-        if (size > 1024 * 1024) document.getElementById('sizeText').textContent = '约 ' + Math.round(size / 1024 / 1024) + ' MB';
-      })
-      .catch(function () { });
+    /* 版本、下载地址与体积都以 update.json 为准：优先 GitHub 最新 Release 的 update.json，
+     * 取不到再回退到同域 /update.json，最后才用页面里的兜底文案，避免每次发版改 HTML */
+    var fallbackUrl = '/update/VoxNote-0.1.1-x64-setup.exe';
+    var updateSources = [
+      'https://github.com/jshmztl/voxnote/releases/latest/download/update.json',
+      '/update.json'
+    ];
+    function refreshSize(url) {
+      fetch(url, { method: 'HEAD' })
+        .then(function (res) {
+          if (!res.ok) return;
+          var size = Number(res.headers.get('content-length')) || 0;
+          /* 只有拿到真实安装包体积（大于 1 MB）才覆盖兜底文案 */
+          if (size > 1024 * 1024) document.getElementById('sizeText').textContent = '约 ' + Math.round(size / 1024 / 1024) + ' MB';
+        })
+        .catch(function () { });
+    }
+    function applyUpdateInfo(info) {
+      if (!info) return;
+      if (info.version) document.getElementById('versionText').textContent = '版本 ' + info.version;
+      if (typeof info.url === 'string' && /^(\/update\/|https?:\/\/)/.test(info.url)) {
+        document.querySelectorAll('a[data-download]').forEach(function (link) { link.href = info.url; });
+        if (info.url !== fallbackUrl) refreshSize(info.url);
+      }
+    }
+    function loadUpdateInfo(index) {
+      if (index >= updateSources.length) return;
+      fetch(updateSources[index] + '?t=' + Date.now(), { cache: 'no-store' })
+        .then(function (res) { return res.ok ? res.json() : null; })
+        .then(function (info) {
+          if (info && info.version) applyUpdateInfo(info);
+          else loadUpdateInfo(index + 1);
+        })
+        .catch(function () { loadUpdateInfo(index + 1); });
+    }
+    refreshSize(fallbackUrl);
+    loadUpdateInfo(0);
   })();
 </script>
 </body>

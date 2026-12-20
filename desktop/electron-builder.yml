@@ -36,7 +36,9 @@ nsis:
   shortcutName: 声笺 VOXNOTE
   deleteAppDataOnUninstall: false
 
-# 没有发布渠道时 electron-builder 生成更新信息会报错，这里给一个静态地址占位
+# 发布走 GitHub Actions（.github/workflows/release.yml，electron-builder 以 --publish never 运行，
+# 安装包与 update.json 由 softprops/action-gh-release 上传到 GitHub Release）；这里声明 GitHub 渠道
 publish:
-  provider: generic
-  url: http://47.103.43.223:8787/updates
+  provider: github
+  owner: jshmztl
+  repo: voxnote

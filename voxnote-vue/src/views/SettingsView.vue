@@ -168,7 +168,10 @@ async function checkUpdate() {
       return
     }
     updateInfo.value = result
-    showToast({ message: `发现新版本 ${result.version}，可下载安装`, tone: 'success' })
+    showToast({
+      message: `发现新版本 ${result.version}${result.source === 'github' ? '（来自 GitHub）' : ''}，可下载安装`,
+      tone: 'success'
+    })
   } catch (e) {
     showToast({ message: `检查更新失败：${e.message}`, tone: 'error' })
   }
@@ -402,7 +405,7 @@ function openPolicy(name) {
     <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
       <div class="card-head">
         <h2>关于</h2>
-        <span class="badge neutral mono">v0.1.0</span>
+        <span class="badge neutral mono">v{{ (appInfo && appInfo.version) || '0.1.1' }}</span>
       </div>
       <div class="settings-row">
         <div class="settings-label">版本与更新</div>
