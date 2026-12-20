@@ -109,14 +109,23 @@ async function buildChain(ctx, sourceStream) {
     node = new RnnoiseWorkletNode(ctx, { maxChannels: 1, wasmBinary })
   }
 
+  /* 输出强制单声道：GTCRN/RNNoise worklet 只处理第 0 声道，输入若是立体声（部分立体声麦克风），
+   * 输出会变成「左声道有人声、右声道静音」，对方听起来就是只有左耳有声。
+   * 这里把 worklet 输出拆开只取第 0 声道，再合并成 1 声道送进单声道 destination。 */
+  const splitter = ctx.createChannelSplitter(2)
+  const merger = ctx.createChannelMerger(1)
   const dest = ctx.createMediaStreamDestination()
+  dest.channelCount = 1
+  dest.channelCountMode = 'explicit'
   source.connect(node)
-  node.connect(dest)
+  node.connect(splitter)
+  splitter.connect(merger, 0, 0)
+  merger.connect(dest)
   /* worklet 的 wasm 初始化是异步的，前几帧会被吞掉；等它准备好再交付，
    * 避免刚入会的第一句话被吃掉。 */
   await wait(120)
 
-  return { source, node, dest, engine }
+  return { source, node, splitter, merger, dest, engine }
 }
 
 /**
@@ -154,6 +163,16 @@ export async function createEnhancedChain(sourceStream) {
           if (chain.node.destroy) chain.node.destroy()
         } catch (e) {
           /* worklet 已销毁 */
+        }
+        try {
+          chain.splitter.disconnect()
+        } catch (e) {
+          /* 已断开 */
+        }
+        try {
+          chain.merger.disconnect()
+        } catch (e) {
+          /* 已断开 */
         }
         try {
           chain.dest.disconnect()

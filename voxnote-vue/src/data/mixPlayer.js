@@ -21,6 +21,27 @@ export function createMixPlayer() {
     return Math.min(duration, (performance.now() - clock) / 1000)
   }
 
+  function clipEnd(clip) {
+    const len = Number(clip.length) || 0
+    return len > 0 ? clip.start + len : Infinity
+  }
+
+  function clipCovers(clip, t) {
+    return t >= clip.start - 0.001 && t < clipEnd(clip) - 0.05
+  }
+
+  /* 起点落在空白区间（录制开始前 / 分段之间的空档）时，直接跳到下一段有声音的位置：
+   * 既能马上出声，也保证 play() 发生在用户点击的同一个调用栈里（不会被自动播放策略拦掉） */
+  function nextAudibleTime(from) {
+    const t = clamp(from)
+    if (clips.some((clip) => clipCovers(clip, t))) return t
+    let next = Infinity
+    clips.forEach((clip) => {
+      if (clip.start > t && clip.start < next) next = clip.start
+    })
+    return Number.isFinite(next) ? clamp(next) : t
+  }
+
   function seekAndPlay(clip, local) {
     clip.active = true
     clip.finished = false
@@ -71,7 +92,7 @@ export function createMixPlayer() {
         /* 元素已销毁时忽略 */
       }
     })
-    position = clamp(from)
+    position = nextAudibleTime(from)
     playing = true
     clock = performance.now() - position * 1000
     joinDue()

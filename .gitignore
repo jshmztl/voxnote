@@ -18,6 +18,7 @@ node_modules/
 # 本地 TRTC 凭据（含 SDKSecretKey，禁止入库）
 /trtc.md
 /desktop/trtc.md
+/trtc.txt
 
 # 日志与系统文件
 *.log

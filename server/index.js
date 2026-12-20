@@ -2,9 +2,10 @@
  * 启动：node index.js   端口：process.env.PORT || 8787   数据库：VOXNOTE_DB 或同目录 voxnote.db
  */
 import http from 'node:http'
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { mkdir, rm, stat, unlink } from 'node:fs/promises'
+import { mkdir, rename, rm, stat, unlink } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 import { buildMeetingDetail, trtcIdForUser } from './detail.js'
 import { buildSrt, buildAss, buildTxt, buildMarkdown, groupBySpeaker } from './exporters.js'
@@ -212,15 +213,97 @@ function drainBody(req) {
   })
 }
 
-/* 录音文件回放：支持 Range，拖动进度条时浏览器只取需要的那一段
- * MediaRecorder 产出的 webm 没有索引，整段拉下来再定位会很慢，分段读取更稳 */
-async function streamAsset(req, res, asset, downloadName = '') {
+/* ---------- 音频导出格式转换：WebM(Opus) → MP4(AAC) / MKV(Opus 无损封装)
+ * ffmpeg 路径用 FFMPEG_PATH 指定（默认取 PATH 里的 ffmpeg）；转换结果按「资产 id + 大小 + 修改时间」
+ * 缓存在会议上传目录的 converted/ 下，同一文件重复下载不再重复转换，会议删除 / 过期清理时一并删掉 */
+const FFMPEG_BIN = process.env.FFMPEG_PATH || 'ffmpeg'
+const AUDIO_FORMATS = {
+  webm: { ext: 'webm', mime: 'audio/webm' },
+  mp4: { ext: 'mp4', mime: 'audio/mp4' },
+  mkv: { ext: 'mkv', mime: 'video/x-matroska' }
+}
+const convertJobs = new Map()
+
+function runFfmpeg(args) {
+  return new Promise((resolvePromise, reject) => {
+    let stderr = ''
+    let child
+    try {
+      child = spawn(FFMPEG_BIN, args, { windowsHide: true })
+    } catch (err) {
+      reject(err)
+      return
+    }
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < 4000) stderr += chunk.toString('utf8')
+    })
+    child.on('error', (err) => reject(err))
+    child.on('close', (code) => {
+      if (code === 0) resolvePromise()
+      else reject(new Error((stderr || `ffmpeg 退出码 ${code}`).trim().slice(-300)))
+    })
+  })
+}
+
+async function ensureConvertedAsset(asset, format) {
+  const spec = AUDIO_FORMATS[format]
+  if (!spec || format === 'webm') {
+    return { path: asset.filePath, mime: asset.mime || 'audio/webm', size: asset.sizeBytes || 0, ext: 'webm' }
+  }
+  const info = await stat(asset.filePath)
+  const dir = join(UPLOAD_DIR, asset.meetingId, 'converted')
+  const target = join(dir, `${asset.id}_${info.size}_${Math.round(info.mtimeMs)}.${spec.ext}`)
   try {
-    const info = await stat(asset.filePath)
+    const cached = await stat(target)
+    if (cached.size > 0) return { path: target, mime: spec.mime, size: cached.size, ext: spec.ext }
+  } catch (e) {
+    /* 还没转换过 */
+  }
+  if (!convertJobs.has(target)) {
+    const job = (async () => {
+      await mkdir(dir, { recursive: true })
+      const tmp = `${target}.part`
+      const args = ['-y', '-hide_banner', '-loglevel', 'error', '-i', asset.filePath, '-vn', '-map', '0:a:0']
+      if (format === 'mkv') {
+        /* MKV 直接无损复用 Opus 码流，不重新编码 */
+        args.push('-c:a', 'copy', '-f', 'matroska', tmp)
+      } else {
+        /* MP4 转成 AAC：Windows 自带播放器、手机、微信、剪辑软件都能直接打开 */
+        args.push('-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', '-f', 'mp4', tmp)
+      }
+      try {
+        await runFfmpeg(args)
+        const out = await stat(tmp)
+        if (!out.size) throw new Error('转换结果为空')
+        await rename(tmp, target)
+      } catch (err) {
+        await unlink(tmp).catch(() => {})
+        throw err
+      }
+    })()
+    convertJobs.set(target, job)
+    job.then(
+      () => convertJobs.delete(target),
+      () => convertJobs.delete(target)
+    )
+  }
+  await convertJobs.get(target)
+  const out = await stat(target)
+  return { path: target, mime: spec.mime, size: out.size, ext: spec.ext }
+}
+
+/* 录音文件回放：支持 Range，拖动进度条时浏览器只取需要的那一段
+ * MediaRecorder 产出的 webm 没有索引，整段拉下来再定位会很慢，分段读取更稳
+ * source 可选：传入转换后的文件（MP4 / MKV）代替原始 webm */
+async function streamAsset(req, res, asset, downloadName = '', source = null) {
+  try {
+    const filePath = source && source.path ? source.path : asset.filePath
+    const mime = (source && source.mime) || asset.mime || 'application/octet-stream'
+    const info = await stat(filePath)
     const headers = {
       ...CORS_HEADERS,
       ...SECURITY_HEADERS,
-      'Content-Type': asset.mime || 'application/octet-stream',
+      'Content-Type': mime,
       'Accept-Ranges': 'bytes',
       'Content-Disposition': downloadName
         ? `attachment; filename*=UTF-8''${encodeURIComponent(downloadName)}`
@@ -237,11 +320,11 @@ async function streamAsset(req, res, asset, downloadName = '') {
         return
       }
       res.writeHead(206, { ...headers, 'Content-Range': `bytes ${start}-${end}/${size}`, 'Content-Length': end - start + 1 })
-      createReadStream(asset.filePath, { start, end }).pipe(res)
+      createReadStream(filePath, { start, end }).pipe(res)
       return
     }
     res.writeHead(200, { ...headers, 'Content-Length': info.size })
-    createReadStream(asset.filePath).pipe(res)
+    createReadStream(filePath).pipe(res)
   } catch (e) {
     sendError(res, 404, 40401, '录音文件不存在')
   }
@@ -1119,8 +1202,9 @@ async function handleMeetings(req, res, rest, url, user) {
         if (url.searchParams.get('silent') === '1') {
           await drainBody(req)
           if (!existing) return sendError(res, 400, 40001, '静音分片前必须先上传首片')
+          /* durationMs 是这一路音轨相对录制起点的累计时长（客户端 sentMs），不是时间轴上的绝对位置 */
           const asset = advanceAssetChunk(existing.id, {
-            durationMs: Math.max(existing.durationMs, offsetMs + durationMs),
+            durationMs: Math.max(existing.durationMs, durationMs),
             seq
           })
           return sendJson(res, 200, { code: 0, data: { ...asset, silent: true } })
@@ -1146,9 +1230,10 @@ async function handleMeetings(req, res, rest, url, user) {
         }
 
         if (existing) {
+          /* 同静音分片：这里累计的是音轨自身时长，不能把 offsetMs 加进去（否则回放时长会被拉长成绝对位置） */
           const asset = appendAssetChunk(existing.id, {
             sizeBytes,
-            durationMs: Math.max(existing.durationMs, offsetMs + durationMs),
+            durationMs: Math.max(existing.durationMs, durationMs),
             seq
           })
           return sendJson(res, 201, { code: 0, data: asset })
@@ -1182,6 +1267,18 @@ async function handleMeetings(req, res, rest, url, user) {
       const updated = updateMeeting(meeting.id, { recording: on })
       /* state 用于全员提示音：recording / stopped */
       publish(meeting.id, 'recording', { recording: on, state: on ? 'recording' : 'stopped', at: Date.now() })
+      return sendOk(res, { meeting: forUser(updated, user) })
+    }
+
+    /* /v1/meetings/:id/captions
+     * 主持人开关实时字幕，成员端字幕面板跟随显示 / 收起（识别只在主持人电脑上跑，成员端不需要模型） */
+    if (sub === 'captions') {
+      if (method !== 'POST') return methodNotAllowed(res)
+      if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以控制实时字幕')
+      const body = (await readBody(req)) || {}
+      const on = Boolean(body.captions)
+      const updated = updateMeeting(meeting.id, { captions: on })
+      publish(meeting.id, 'captions', { captions: on, at: Date.now() })
       return sendOk(res, { meeting: forUser(updated, user) })
     }
 
@@ -1243,6 +1340,8 @@ async function handleMeetings(req, res, rest, url, user) {
       res.write(
         eventFrame('meeting', {
           locked: Boolean(meeting.locked),
+          /* 实时字幕是否开启：成员端加入 / 重连后据此决定字幕面板显示还是收起 */
+          captions: Boolean(meeting.captions),
           agendaIndex: meeting.agendaIndex,
           agendaStartedAtMs: meeting.agendaStartedAtMs,
           at: Date.now()
@@ -1465,10 +1564,25 @@ async function handleMeetings(req, res, rest, url, user) {
     if (!isHost(meeting, user) && asset.pid !== trtcIdForUser(user.id)) {
       return forbidden(res, '只能下载自己的音轨')
     }
+    /* 导出格式：默认原始 webm；mp4 = AAC 转码（通用兼容），mkv = Opus 无损封装 */
+    const format = String(url.searchParams.get('format') || 'webm').toLowerCase()
+    const spec = AUDIO_FORMATS[format] || AUDIO_FORMATS.webm
+    let source = null
+    if (spec.ext === 'mp4' || spec.ext === 'mkv') {
+      try {
+        source = await ensureConvertedAsset(asset, spec.ext)
+      } catch (err) {
+        console.error('[voxnote-server] 音频转换失败', asset.id, spec.ext, err.message)
+        const hint =
+          err && err.code === 'ENOENT'
+            ? '服务器未安装 ffmpeg，暂时只能导出原始 WebM'
+            : '音频转换失败，请稍后重试或改用 WebM 原始格式'
+        return sendError(res, 500, 50002, hint)
+      }
+    }
     const participants = meetingParticipants(meeting, listParticipants())
     const person = participants.find((item) => item.id === asset.pid)
-    const ext = String(asset.filePath || '').split('.').pop() || 'webm'
-    const fileName = `${titleBase(meeting)}_${safeFilePart(person ? person.name : '音轨')}_part${asset.part}.${ext}`
+    const fileName = `${titleBase(meeting)}_${safeFilePart(person ? person.name : '音轨')}_part${asset.part}.${spec.ext}`
     const now = new Date()
     const at = `${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`
     const expiresAt = Date.now() + EXPORT_TTL_DAYS * 24 * 60 * 60 * 1000
@@ -1478,14 +1592,14 @@ async function handleMeetings(req, res, rest, url, user) {
         id: `exp_${stamp(now)}_a_${randomCode(3)}`,
         name: fileName,
         type: 'AUDIO',
-        size: formatSize(asset.sizeBytes || 0),
+        size: formatSize(source ? source.size : asset.sizeBytes || 0),
         at,
         status: 'done',
         expiresAt
       },
-      JSON.stringify({ assetId: asset.id, meetingId: meeting.id })
+      JSON.stringify({ assetId: asset.id, meetingId: meeting.id, format: spec.ext })
     )
-    return streamAsset(req, res, asset, fileName)
+    return streamAsset(req, res, asset, fileName, source)
   }
 
   /* /v1/meetings/:id/asr/rerun —— 建会后识别任务
@@ -2025,11 +2139,14 @@ const server = http.createServer(async (req, res) => {
         res.end(bytes)
         return undefined
       }
-      /* 原始分轨音频导出记录：内容存的是 { assetId }，下载时回到录音文件流 */
+      /* 原始分轨音频导出记录：内容存的是 { assetId, format }，下载时回到录音文件流（或转换后的 MP4 / MKV） */
       if (item.type === 'AUDIO') {
         let assetId = ''
+        let format = 'webm'
         try {
-          assetId = JSON.parse(content || '{}').assetId || ''
+          const meta = JSON.parse(content || '{}')
+          assetId = meta.assetId || ''
+          format = String(meta.format || 'webm').toLowerCase()
         } catch (e) {
           assetId = ''
         }
@@ -2041,7 +2158,16 @@ const server = http.createServer(async (req, res) => {
         if (!isHost(itemMeeting, user) && asset.pid !== trtcIdForUser(user.id)) {
           return forbidden(res, '只能下载自己的音轨')
         }
-        return streamAsset(req, res, asset, item.name)
+        let source = null
+        if (format === 'mp4' || format === 'mkv') {
+          try {
+            source = await ensureConvertedAsset(asset, format)
+          } catch (err) {
+            console.error('[voxnote-server] 音频转换失败', asset.id, format, err.message)
+            return sendError(res, 500, 50002, '音频转换失败，请回到导出页重新下载')
+          }
+        }
+        return streamAsset(req, res, asset, item.name, source)
       }
 
       if (typeof content !== 'string') {

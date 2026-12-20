@@ -43,7 +43,12 @@ export function loadSettings() {
 /* 合并写入：会前预览只改麦克风时不会覆盖设置页的其他项 */
 export function saveSettings(patch) {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...loadSettings(), ...patch }))
+    const merged = { ...loadSettings(), ...patch }
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(merged))
+    /* 通知正在进行的会议页等监听了设置变化的界面（会中设置抽屉改字幕字号 / 位置即时生效） */
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('voxnote:settings-updated', { detail: merged }))
+    }
   } catch (e) {
     /* 隐私模式下忽略 */
   }

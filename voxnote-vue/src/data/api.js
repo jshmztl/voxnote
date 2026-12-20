@@ -164,8 +164,8 @@ export const API = {
   },
 
   /* ---- 下载原始分轨音频（主持人全部 / 参会者仅本人，写一条导出历史） ---- */
-  downloadAsset(id, assetId, fileName) {
-    return downloadAssetFile(id, assetId, fileName)
+  downloadAsset(id, assetId, fileName, saveFn, format) {
+    return downloadAssetFile(id, assetId, fileName, saveFn, format)
   },
 
   /* POST /v1/meetings/join  { code } */
@@ -285,11 +285,19 @@ export const API = {
     })
   },
 
+  /* POST /v1/meetings/:id/captions  { captions } —— 主持人开关实时字幕，成员端字幕面板跟随显示 / 收起 */
+  setCaptions(id, captions) {
+    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/captions`, {
+      method: 'POST',
+      body: { captions: Boolean(captions) }
+    })
+  },
+
   /* GET /v1/meetings/:id/events —— SSE 事件流：字幕 + 录音状态
    * EventSource 不能带 Authorization，令牌走 query；断线重连时用 after 游标补齐 */
   subscribeEvents(
     id,
-    { after = 0, onCaption, onCaptionDraft, onCaptionDiscard, onRecording, onMember, onMeeting, onAgenda, onMinutes, onChapters, onError, onOpen } = {}
+    { after = 0, onCaption, onCaptionDraft, onCaptionDiscard, onCaptions, onRecording, onMember, onMeeting, onAgenda, onMinutes, onChapters, onError, onOpen } = {}
   ) {
     const source = new EventSource(
       `${API_BASE}/v1/meetings/${encodeURIComponent(id)}/events?after=${after}&token=${encodeURIComponent(authToken())}`
@@ -312,6 +320,10 @@ export const API = {
     source.addEventListener('caption_discard', (event) => {
       const item = parse(event)
       if (item && onCaptionDiscard) onCaptionDiscard(item)
+    })
+    source.addEventListener('captions', (event) => {
+      const item = parse(event)
+      if (item && onCaptions) onCaptions(item)
     })
     source.addEventListener('recording', (event) => {
       const item = parse(event)
@@ -414,8 +426,8 @@ export const API = {
   },
 
   /* GET /v1/exports/:id/download */
-  downloadExport(item) {
-    return downloadExportFile(item)
+  downloadExport(item, saveFn) {
+    return downloadExportFile(item, saveFn)
   },
 
   /* 接口连通性与往返延迟 */

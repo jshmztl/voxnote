@@ -190,16 +190,17 @@ function saveBlob(blob, fileName) {
   URL.revokeObjectURL(url)
 }
 
-function saveText(content, fileName) {
-  saveBlob(new Blob([content], { type: 'text/plain;charset=utf-8' }), fileName)
+/* 保存文件：默认交给浏览器下载；桌面端选了导出目录时由调用方传入 saveFn(blob, fileName) 直接落盘 */
+function blobSaver(saveFn) {
+  return typeof saveFn === 'function' ? saveFn : saveBlob
 }
 
 /* 下载导出文件：两种运行环境都直接取文本后落盘，过期时把服务端的提示带回来 */
-export async function downloadExportFile({ id, name, content }) {
+export async function downloadExportFile({ id, name, content }, saveFn) {
+  const save = blobSaver(saveFn)
   /* 刚生成的文件已经不缺内容，直接落盘，省一次往返 */
   if (typeof content === 'string' && content) {
-    saveText(content, name)
-    return
+    return save(new Blob([content], { type: 'text/plain;charset=utf-8' }), name)
   }
   const res = await fetch(`${API_BASE}/v1/exports/${encodeURIComponent(id)}/download`, {
     headers: authHeaders()
@@ -214,13 +215,15 @@ export async function downloadExportFile({ id, name, content }) {
     }
     throw new ApiError(message, res.status, res.status)
   }
-  saveBlob(await res.blob(), name)
+  return save(await res.blob(), name)
 }
 
-/* 下载原始分轨音频：服务端校验角色（主持人全部 / 参会者仅本人）并记一条导出历史 */
-export async function downloadAssetFile(meetingId, assetId, fileName) {
+/* 下载原始分轨音频：服务端校验角色（主持人全部 / 参会者仅本人）并记一条导出历史
+ * format：webm = 原始格式，mp4 = AAC 通用格式，mkv = Opus 无损封装（后两者由服务端 ffmpeg 转换） */
+export async function downloadAssetFile(meetingId, assetId, fileName, saveFn, format = 'webm') {
+  const query = format && format !== 'webm' ? `?format=${encodeURIComponent(format)}` : ''
   const res = await fetch(
-    `${API_BASE}/v1/meetings/${encodeURIComponent(meetingId)}/assets/${encodeURIComponent(assetId)}/download`,
+    `${API_BASE}/v1/meetings/${encodeURIComponent(meetingId)}/assets/${encodeURIComponent(assetId)}/download${query}`,
     { headers: authHeaders() }
   )
   if (!res.ok) {
@@ -233,5 +236,5 @@ export async function downloadAssetFile(meetingId, assetId, fileName) {
     }
     throw new ApiError(message, res.status, res.status)
   }
-  saveBlob(await res.blob(), fileName)
+  return blobSaver(saveFn)(await res.blob(), fileName)
 }

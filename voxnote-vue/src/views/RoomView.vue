@@ -7,6 +7,7 @@ import PageHeader from '../components/PageHeader.vue'
 import AsrModelSources from '../components/AsrModelSources.vue'
 import { API } from '../data/api'
 import { activeMeeting, armedMeeting } from '../data/session'
+import { enterLiveRoom, leaveLiveRoom, registerLeaveHandler } from '../data/liveRoom'
 import { displayName, fetchRtcCredential } from '../data/auth'
 import { loadSettings, saveSettings } from '../data/settings'
 import { createObsBridge } from '../data/obsBridge'
@@ -86,9 +87,34 @@ const mutingAll = ref(false)
 const remoteRecordingPaused = ref(false)
 let lastRecState = ''
 
-const captionSize = loadSettings().captionSize || 16
+const captionSize = ref(loadSettings().captionSize || 16)
 /* 字幕位置与提示音来自设置页 */
-const captionPos = loadSettings().captionPosition === 'top' ? 'top' : 'bottom'
+const captionPos = ref(loadSettings().captionPosition === 'top' ? 'top' : 'bottom')
+/* OBS 联动的配置指纹：端口 / 密码 / 开关任一变化都要用新配置重连 */
+function obsConfigKey(cfg) {
+  return `${cfg && cfg.obsSync ? '1' : '0'}|${Number(cfg && cfg.obsPort) || 4455}|${(cfg && cfg.obsPassword) || ''}`
+}
+let lastObsConfigKey = ''
+let obsRestartTimer = null
+
+/* 会中打开设置抽屉改动后立刻生效（不必退出会议重进）：
+ * 字幕字号 / 位置同步到字幕区；OBS 端口 / 密码 / 开关变化时重建 OBS 连接 */
+function onSettingsUpdated(event) {
+  const next = (event && event.detail) || loadSettings()
+  captionSize.value = Number(next.captionSize) || 16
+  captionPos.value = next.captionPosition === 'top' ? 'top' : 'bottom'
+  const key = obsConfigKey(next)
+  if (key !== lastObsConfigKey) {
+    lastObsConfigKey = key
+    /* 输入密码时每个字符都会触发保存，稍等片刻再按最终配置重连，避免半截密码反复报错 */
+    if (obsRestartTimer) clearTimeout(obsRestartTimer)
+    obsRestartTimer = setTimeout(() => {
+      obsRestartTimer = null
+      if (obsBridge) stopObsSync()
+      startObsSync()
+    }, 700)
+  }
+}
 let toneCtx = null
 
 /* 提示音：入会 / 离会 / 静音各一声，设置页关掉「提示音」后完全静默 */
@@ -392,11 +418,12 @@ const micId = computed(() => {
 const netQualityText = computed(() => {
   if (!roomReady.value) return ''
   const loss = Number(netLoss.value) || 0
-  const lossText = loss >= 1 ? ` · 丢包 ${loss >= 10 ? Math.round(loss) : loss.toFixed(1)}%` : ''
+  const lossPct = loss >= 10 ? Math.round(loss) : loss.toFixed(1)
+  const lossText = loss >= 1 ? ` · 丢包 ${lossPct}%` : ''
   if (netQuality.value >= 5) return `网络极差${lossText}`
   if (netQuality.value === 4) return `网络很差${lossText}`
   if (netQuality.value === 3) return `网络较差${lossText}`
-  if (loss >= 5) return `丢包${lossText}`
+  if (loss >= 5) return `丢包 ${lossPct}%`
   return ''
 })
 
@@ -419,6 +446,8 @@ const meta = computed(() => {
       items.push({ text: 'OBS 已连接' })
     } else if (obsStatus.value === 'connecting') {
       items.push({ text: 'OBS 连接中…' })
+    } else if (obsStatus.value === 'error') {
+      items.push({ text: 'OBS 连接失败' })
     }
   }
   if (isHost.value && recording.value && recordingPaused.value && !obsRecording.value) {
@@ -468,12 +497,26 @@ function volHeight(pid, bar) {
   return 32 + Math.min(58, volumeOf(pid))
 }
 
-function scrollSubs() {
+/* 字幕列表滚动：默认跟随最新一条；用户往上翻看历史时不抢滚动位置，滑回底部后恢复自动跟随 */
+let subsPinned = true
+function onSubsScroll() {
+  const el = subListRef.value
+  if (!el) return
+  subsPinned = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+}
+function scrollSubs(force = false) {
   nextTick(() => {
     const el = subListRef.value
-    if (el) el.scrollTop = el.scrollHeight
+    if (!el) return
+    if (force || subsPinned) el.scrollTop = el.scrollHeight
   })
 }
+watch(tab, (value) => {
+  if (value === 'subs') {
+    subsPinned = true
+    scrollSubs(true)
+  }
+})
 
 function applySubtitles(items, replace) {
   let next = replace ? [] : subs.value.slice()
@@ -699,6 +742,8 @@ async function enterRoom(target, { rejoin = false } = {}) {
    * 采集初始化要 1~3 秒，不该把整个界面一起卡住 */
   roomReady.value = true
   joinedOnce = true
+  /* 标记「会议进行中」：此后离开会议页的导航会被守卫拦下并确认 */
+  enterLiveRoom({ id: target.id, title: target.title, isHost: Boolean(isHost.value) })
 
   if (rejoin) {
     /* 重进房时房间里的远端参会者由 SDK 重新发 REMOTE_USER_ENTER，这里补挂一次录音 */
@@ -770,6 +815,8 @@ async function startLocalAudioOnce({ mute }) {
     25000,
     '打开麦克风'
   )
+  /* 本地音频（重新）建立：字幕采集据此换用新的本地上行音轨 */
+  localAudioEpoch += 1
 }
 
 /* 打开麦克风：进房之后再采集，静音入会直接在 startLocalAudio 里带 mute，
@@ -1026,6 +1073,8 @@ async function load() {
       }
       /* 成员端只显示字幕面板（由主持人电脑统一识别，经 SSE 实时广播），不需要模型 */
     }
+    /* 主持人把当前字幕开关状态同步给全员（模型缺失没开起来 / 会前就关着时，成员端也跟着收起） */
+    if (isHost.value) publishCaptionsState()
 
     const feed = await API.fetchSubtitles(current.id, 0).catch(() => ({ items: [], cursor: 0 }))
     subCursor = feed.cursor || 0
@@ -1081,6 +1130,10 @@ function startEvents() {
     },
     onCaptionDiscard(item) {
       applyCaptionDiscard(item)
+    },
+    onCaptions(payload) {
+      if (!payload) return
+      applyHostCaptionsState(payload.captions)
     },
     onRecording(payload) {
       if (!payload) return
@@ -1144,6 +1197,8 @@ function startEvents() {
       if (typeof payload.locked === 'boolean' && meeting.value) {
         meeting.value = { ...meeting.value, locked: payload.locked }
       }
+      /* 实时字幕开关：成员加入 / 重连后同步主持人的字幕状态 */
+      if (typeof payload.captions === 'boolean') applyHostCaptionsState(payload.captions)
       /* 主持人正常结束会议：成员端收到 ready 后收尾离场，主持人自己走 endMeeting 流程 */
       if (payload.status === 'ready') {
         if (isHost.value) return
@@ -1273,6 +1328,8 @@ async function applyDenoiseMode(next) {
 
     micReady.value = true
     saveSettings({ denoiseMode: next, enhanceDenoise: next === 'enhanced' })
+    /* 切档后本地上行音轨换了：字幕里自己那一路的采集立刻换到新音轨上 */
+    if (isHost.value && captions.value) attachOwnCaptionTap()
 
     /* 主持人正在录自己这一路：链路重建过，另起一段继续录 */
     if (isHost.value && recording.value && tracks.has(localUserId)) {
@@ -1822,6 +1879,7 @@ async function handleObsState(payload) {
 
 function startObsSync() {
   const cfg = loadSettings()
+  lastObsConfigKey = obsConfigKey(cfg)
   if (!cfg.obsSync || !isHost.value || obsBridge) return
   obsBridge = createObsBridge({
     port: Number(cfg.obsPort) || 4455,
@@ -1843,6 +1901,10 @@ function startObsSync() {
 }
 
 function stopObsSync() {
+  if (obsRestartTimer) {
+    clearTimeout(obsRestartTimer)
+    obsRestartTimer = null
+  }
   if (!obsBridge) return
   obsBridge.stop()
   obsBridge = null
@@ -1863,6 +1925,8 @@ async function startOwnTrack() {
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: {
       channelCount: 1,
+      /* 显式打开回声消除：录音 / 字幕兜底采集时尽量少把扬声器里别人的声音收进来 */
+      echoCancellation: true,
       ...(micId.value ? { deviceId: { exact: micId.value } } : {})
     }
   })
@@ -2088,6 +2152,31 @@ function applyCaptionDiscard(item) {
   subs.value = subs.value.filter((sub) => sub.id !== info.id)
 }
 
+/* 成员端跟随主持人的实时字幕开关：开 → 显示字幕面板；关 → 收起并撤掉未定稿草稿 */
+function applyHostCaptionsState(on) {
+  if (isHost.value) return
+  on = Boolean(on)
+  if (on === captions.value) return
+  captions.value = on
+  if (on) {
+    subsPinned = true
+    scrollSubs(true)
+  } else {
+    for (const info of activeDrafts.values()) {
+      subs.value = subs.value.filter((sub) => sub.id !== info.id)
+    }
+    activeDrafts.clear()
+  }
+}
+
+/* 主持人把「实时字幕开 / 关」同步给全员：服务端落库并 SSE 广播，
+ * 成员端不用安装识别模型，字幕面板也会跟着显示 / 收起 */
+function publishCaptionsState() {
+  const meetingId = meeting.value && meeting.value.id
+  if (!meetingId || !isHost.value) return
+  API.setCaptions(meetingId, Boolean(captions.value)).catch(() => {})
+}
+
 /* 主持人端：主进程识别引擎的事件（草稿/定稿/撤稿/状态） */
 function handleCaptionEngineEvent(evt) {
   if (!evt || !evt.type) return
@@ -2097,6 +2186,7 @@ function handleCaptionEngineEvent(evt) {
       showToast({ message: evt.message || '识别引擎异常', tone: 'error' })
       captions.value = false
       stopCaptionTaps()
+      publishCaptionsState()
     }
     return
   }
@@ -2168,10 +2258,15 @@ function appendTapSamples(tap, input) {
   tap.frac = position - input.length
 }
 
-function createCaptionTap(pid, stream, { own = false } = {}) {
+/* 本地上行音轨的代次：切降噪 / 换麦克风会重启 TRTC 本地音频，代次 +1，用来触发自己的字幕采集换新音轨 */
+let localAudioEpoch = 0
+
+function createCaptionTap(pid, stream, { own = false, dedicated = false } = {}) {
   if (captionTaps.has(pid)) return
   const Ctor = window.AudioContext || window.webkitAudioContext
   if (!Ctor || !stream) return
+  const sourceTrack = stream.getAudioTracks()[0] || null
+  if (!sourceTrack) return
   let ctx
   try {
     ctx = new Ctor()
@@ -2189,7 +2284,11 @@ function createCaptionTap(pid, stream, { own = false } = {}) {
     processor,
     sink,
     stream,
+    sourceTrack,
     own,
+    /* dedicated = 只为字幕单独打开、可以由我们停掉的麦克风流（TRTC / 录音的音轨不能停） */
+    dedicated,
+    epoch: localAudioEpoch,
     ratio: ctx.sampleRate / CAPTION_TARGET_RATE,
     pending: new Float32Array(CAPTION_CHUNK_SAMPLES),
     pendingLen: 0,
@@ -2222,8 +2321,8 @@ function disposeCaptionTap(pid) {
   } catch (e) {
     /* 忽略 */
   }
-  /* 只为字幕单独打开的本机麦克风流要关掉；复用录音流的不动 */
-  if (tap.own && captionOwnStream && tap.stream === captionOwnStream) {
+  /* 只为字幕单独打开的本机麦克风流要关掉；TRTC / 录音的音轨不能停 */
+  if (tap.own && tap.dedicated && captionOwnStream && tap.stream === captionOwnStream) {
     captionOwnStream.getTracks().forEach((track) => track.stop())
     captionOwnStream = null
   }
@@ -2245,33 +2344,73 @@ function stopCaptionTaps() {
 
 function attachCaptionTap(pid) {
   if (!isHost.value || !captions.value) return
-  if (!pid || pid === localUserId || captionTaps.has(pid)) return
+  if (!pid || pid === localUserId) return
   if (!trtc || !roomReady.value) return
   const track = trtc.getAudioTrack(pid)
-  if (!track) return
+  if (!track || track.readyState !== 'live') return
+  const existing = captionTaps.get(pid)
+  /* 同一个人的音轨没换就保留原采集（避免反复重建）；换了新音轨（重发 / 重连）才重建 */
+  if (existing && existing.sourceTrack === track) return
+  if (existing) disposeCaptionTap(pid)
   createCaptionTap(pid, new MediaStream([track]))
 }
 
+/* 主持人自己这一路的字幕采集：
+ * 优先用 TRTC 处理后的本地上行音轨（带 AEC 回声消除，能把扬声器里别人的声音压掉，
+ * 避免别人说话被自己的麦克风收进来、错算到自己头上）；
+ * 拿不到时退回录音流 / 增强降噪流 / 单独开一路带 3A 的麦克风。
+ * 本地音频重启（切降噪、换麦克风）后 TRTC 音轨会换新，所以每次都核对代次与音轨状态，不能一直用旧流 */
 async function attachOwnCaptionTap() {
-  if (!isHost.value || captionTaps.has(localUserId)) return
-  const own = tracks.get(localUserId)
-  if (own && own.stream) {
-    createCaptionTap(localUserId, own.stream, { own: true })
-    return
+  if (!isHost.value || !captions.value || !localUserId) return
+  const existing = captionTaps.get(localUserId)
+  if (existing) {
+    const alive = existing.sourceTrack && existing.sourceTrack.readyState === 'live'
+    /* processed 音轨每次取都是新 clone，用 epoch 判断本地音频是否重启过：没重启且原音轨还活着就不动 */
+    if (alive && existing.epoch === localAudioEpoch) return
+    disposeCaptionTap(localUserId)
   }
-  if (enhancedMic) {
-    createCaptionTap(localUserId, enhancedMic.stream, { own: true })
-    return
+  let chosen = null
+  if (trtc && roomReady.value) {
+    try {
+      const processed = trtc.getAudioTrack({ processed: true })
+      if (processed && processed.readyState === 'live') chosen = { track: processed, dedicated: false }
+    } catch (e) {
+      /* 取不到就走后面的兜底 */
+    }
   }
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, ...(micId.value ? { deviceId: { exact: micId.value } } : {}) }
-    })
-    captionOwnStream = stream
-    createCaptionTap(localUserId, stream, { own: true })
-  } catch (e) {
-    showToast({ message: '字幕无法采集麦克风音频，请检查麦克风权限', tone: 'warning' })
+  if (!chosen) {
+    const own = tracks.get(localUserId)
+    const ownTrack = own && own.stream ? own.stream.getAudioTracks()[0] : null
+    if (ownTrack && ownTrack.readyState === 'live') chosen = { track: ownTrack, dedicated: false }
   }
+  if (!chosen && enhancedMic && enhancedMic.stream) {
+    const enhancedTrack = enhancedMic.stream.getAudioTracks()[0]
+    if (enhancedTrack && enhancedTrack.readyState === 'live') chosen = { track: enhancedTrack, dedicated: false }
+  }
+  if (!chosen) {
+    const cached = captionOwnStream ? captionOwnStream.getAudioTracks()[0] : null
+    if (!cached || cached.readyState !== 'live') {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            ...(micId.value ? { deviceId: { exact: micId.value } } : {})
+          }
+        })
+        if (captionOwnStream) captionOwnStream.getTracks().forEach((track) => track.stop())
+        captionOwnStream = stream
+      } catch (e) {
+        showToast({ message: '字幕无法采集麦克风音频，请检查麦克风权限', tone: 'warning' })
+        return
+      }
+    }
+    chosen = { track: captionOwnStream.getAudioTracks()[0], dedicated: true }
+  }
+  if (!chosen || !chosen.track || chosen.track.readyState !== 'live') return
+  createCaptionTap(localUserId, new MediaStream([chosen.track]), { own: true, dedicated: chosen.dedicated })
 }
 
 function startCaptionTaps() {
@@ -2285,6 +2424,7 @@ function startCaptionTaps() {
   ;[1200, 3000, 6000].forEach((delay) => {
     const timer = setTimeout(() => {
       captionTapTimers.delete(timer)
+      attachOwnCaptionTap()
       participants.value.forEach((item) => {
         if (item.id !== localUserId) attachCaptionTap(item.id)
       })
@@ -2292,6 +2432,8 @@ function startCaptionTaps() {
     captionTapTimers.add(timer)
   })
   captionTapTimer = setInterval(() => {
+    /* 自己的音轨可能因切降噪 / 换设备重启过，这里一起核对、换新 */
+    attachOwnCaptionTap()
     participants.value.forEach((item) => {
       if (item.id !== localUserId) attachCaptionTap(item.id)
     })
@@ -2323,6 +2465,8 @@ async function startCaptionFeed() {
     captionEngineState.value = { state: 'starting', message: '正在加载语音识别模型…' }
     const info = await window.voxnote.captions.start({ vocabulary: captionVocabulary() })
     startCaptionTaps()
+    /* 告诉服务端与参会者：主持人这边字幕已经开起来了，成员端字幕面板自动显示 */
+    publishCaptionsState()
     const gpu = info && info.backend && info.backend !== 'cpu' && info.backend !== 'accel'
     showToast({
       message: gpu ? `实时字幕已开启（${info.device || info.backend} 加速）` : '实时字幕已开启（CPU 识别）',
@@ -2331,6 +2475,7 @@ async function startCaptionFeed() {
   } catch (e) {
     captionEngineState.value = { state: 'error', message: (e && e.message) || '启动失败' }
     captions.value = false
+    publishCaptionsState()
     showToast({ message: `字幕开启失败：${(e && e.message) || e}`, tone: 'error' })
   }
 }
@@ -2355,6 +2500,10 @@ async function stopCaptionFeed() {
 async function setCaptions(next) {
   next = Boolean(next)
   captions.value = next
+  if (next) {
+    subsPinned = true
+    scrollSubs(true)
+  }
   if (!window.voxnote || !window.voxnote.captions) return
   if (!isHost.value) return
   if (next) {
@@ -2366,11 +2515,13 @@ async function setCaptions(next) {
       captionModelError.value = ''
       captionModelProgress.value = null
       captionModelOpen.value = true
+      publishCaptionsState()
       return
     }
     await startCaptionFeed()
   } else {
     await stopCaptionFeed()
+    publishCaptionsState()
   }
 }
 
@@ -2510,6 +2661,8 @@ function handleOnline() {
 }
 
 function teardown() {
+  /* 先解除「会议进行中」标记：离场后自己的跳转不会被路由守卫再拦一次 */
+  leaveLiveRoom()
   stopDesktopShell()
   stopCaptionFeed()
   stopEvents()
@@ -2556,8 +2709,8 @@ async function finishRecording() {
   }
 }
 
-/* 暂时离开：会议继续，允许再回来 */
-async function leaveMeeting() {
+/* 暂时离开：会议继续，允许再回来；target 由「确认离开」弹窗传入（默认回会议列表） */
+async function leaveMeeting(target = '/') {
   leaveOpen.value = false
   const current = meeting.value
   await finishRecording()
@@ -2565,7 +2718,7 @@ async function leaveMeeting() {
   armedMeeting.clear()
   if (current) activeMeeting.set(current.id)
   showToast({ message: '已离开会议，会议仍在进行', tone: 'info' })
-  router.push('/')
+  router.push(target || '/')
 }
 
 /* 结束会议：主持人收尾，会议进入已完成状态 */
@@ -2597,6 +2750,9 @@ async function endMeeting() {
 
 let timers = []
 onMounted(() => {
+  /* 离开会议页前的确认弹窗点「离开会议」后，由这里完成保存录音、断开连接再跳转 */
+  registerLeaveHandler((target) => leaveMeeting(target))
+  window.addEventListener('voxnote:settings-updated', onSettingsUpdated)
   bindCaptionModelEvents()
   refreshCaptionModel()
   load()
@@ -2617,6 +2773,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  registerLeaveHandler(null)
+  window.removeEventListener('voxnote:settings-updated', onSettingsUpdated)
   timers.forEach((timer) => clearInterval(timer))
   timers = []
   window.removeEventListener('offline', handleOffline)
@@ -2779,6 +2937,7 @@ onBeforeUnmount(() => {
           class="subs-list"
           :class="`pos-${captionPos}`"
           :style="{ fontSize: `${captionSize}px` }"
+          @scroll.passive="onSubsScroll"
         >
           <template v-if="captions">
             <div v-for="item in subs" :key="item.id" class="sub-item">

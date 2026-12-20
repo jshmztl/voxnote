@@ -599,10 +599,25 @@ html[data-theme="dark"] .seg-tabs { background: rgba(255, 255, 255, 0.06); }
   font-weight: 600;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
 }
-.subs-list { max-height: 508px; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 14px; scrollbar-width: thin; }
+/* 字幕列表：固定高度可上下滚动（滚动条隐藏，滚轮/触摸可滚）。
+ * 注意不能对滚动容器用 justify-content: flex-end：内容超出时顶部会被裁掉且滚不上去，
+ * 底部对齐改用首项的 margin-top: auto，溢出时自动失效、正常滚动 */
+.subs-list {
+  height: min(508px, calc(100vh - 250px));
+  min-height: 220px;
+  max-height: 508px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.subs-list::-webkit-scrollbar { width: 0; height: 0; display: none; }
 /* 字幕位置设置：内容不足一屏时贴着顶部或底部显示 */
-.subs-list.pos-top { justify-content: flex-start; }
-.subs-list.pos-bottom { justify-content: flex-end; }
+.subs-list.pos-bottom > .sub-item:first-child { margin-top: auto; }
 .sub-item { display: grid; grid-template-columns: 26px 1fr; gap: 10px; }
 .sub-item .avatar { width: 26px; height: 26px; font-size: 10px; }
 .sub-meta { display: flex; align-items: baseline; gap: 8px; margin-bottom: 4px; }

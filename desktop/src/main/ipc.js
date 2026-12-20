@@ -3,7 +3,7 @@
  * 数据接口按请求路径复用 server 的 REST 契约，渲染层无需感知 HTTP。
  */
 import { app, BrowserWindow, clipboard, dialog, ipcMain, net, Notification, shell } from 'electron'
-import { createReadStream, createWriteStream, mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { createReadStream, createWriteStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { unlink } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { Readable, Transform } from 'node:stream'
@@ -233,6 +233,44 @@ export function registerIpc() {
     if (!filePath) return false
     shell.showItemInFolder(String(filePath))
     return true
+  })
+
+  /* 导出目录选择：弹系统目录选择框，返回所选目录（导出音频等文件时保存到这里） */
+  ipcMain.handle('export:choose-dir', async (event, currentDir) => {
+    const win = getMainWindow() || BrowserWindow.fromWebContents(event.sender)
+    const preferred = String(currentDir || '').trim()
+    const result = await dialog.showOpenDialog(win, {
+      title: '选择导出目录',
+      buttonLabel: '选择此目录',
+      defaultPath: preferred && existsSync(preferred) ? preferred : app.getPath('downloads'),
+      properties: ['openDirectory', 'createDirectory']
+    })
+    if (result.canceled || !result.filePaths || !result.filePaths.length) return { canceled: true }
+    return { canceled: false, dir: result.filePaths[0] }
+  })
+
+  /* 把渲染层下载好的文件写入所选导出目录；同名文件不覆盖，自动改成「名称 (1).ext」 */
+  ipcMain.handle('export:save-to-dir', async (_event, payload) => {
+    const dir = String((payload && payload.dir) || '').trim()
+    if (!dir) throw new Error('请先选择导出目录')
+    const rawName = basename(String((payload && payload.fileName) || 'export.bin'))
+    const safeName = rawName.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim() || 'export.bin'
+    const data = payload && payload.data
+    if (!data) throw new Error('没有收到文件内容')
+    mkdirSync(dir, { recursive: true })
+    let target = join(dir, safeName)
+    if (existsSync(target)) {
+      const dot = safeName.lastIndexOf('.')
+      const stem = dot > 0 ? safeName.slice(0, dot) : safeName
+      const ext = dot > 0 ? safeName.slice(dot) : ''
+      let index = 1
+      do {
+        target = join(dir, `${stem} (${index})${ext}`)
+        index += 1
+      } while (existsSync(target) && index < 1000)
+    }
+    writeFileSync(target, Buffer.from(data))
+    return { ok: true, path: target, dir, fileName: basename(target) }
   })
 
   ipcMain.handle('media:status', () => getMediaStatus())

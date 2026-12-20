@@ -134,9 +134,14 @@ async function load() {
     if (cancelled) return
 
     duration.value = player.setClips(clips)
-    /* 从详情页「试听」带过来的定位参数 */
+    /* 从详情页「试听」带过来的定位参数：定位后直接开始播放，不用再点一次播放键 */
     const startAt = Number(route.query.t)
-    if (Number.isFinite(startAt) && startAt > 0) seekTo(startAt)
+    if (Number.isFinite(startAt) && startAt > 0) {
+      seekTo(startAt)
+      window.setTimeout(() => {
+        if (!cancelled && !playing.value && hasAudio.value && duration.value) toggle()
+      }, 80)
+    }
   } catch (e) {
     error.value = e.message
   } finally {

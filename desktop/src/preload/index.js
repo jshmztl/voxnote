@@ -75,6 +75,11 @@ contextBridge.exposeInMainWorld('voxnote', {
     save: (meta, chunk) => ipcRenderer.invoke('recording:save', meta, chunk),
     reveal: (filePath) => ipcRenderer.invoke('recording:reveal', filePath)
   },
+  exportDir: {
+    // 导出目录：choose 弹系统目录选择框；save 把渲染层下载好的文件（ArrayBuffer）写进所选目录
+    choose: (currentDir) => ipcRenderer.invoke('export:choose-dir', currentDir || ''),
+    save: (payload) => ipcRenderer.invoke('export:save-to-dir', payload || {})
+  },
   window: {
     // 最小化到托盘（会中同时自动呼出悬浮窗）；托盘不可用时主进程会退回系统最小化并返回 ok:false
     minimize: () => ipcRenderer.invoke('window:minimize'),

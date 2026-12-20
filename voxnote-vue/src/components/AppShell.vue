@@ -1,9 +1,11 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import { auth, displayName, logout } from '../data/auth'
+import { liveRoom } from '../data/liveRoom'
 import HelpCenter from './HelpCenter.vue'
+import SettingsDrawer from './SettingsDrawer.vue'
 import logoUrl from '../assets/logo.png'
 
 const route = useRoute()
@@ -12,11 +14,64 @@ const router = useRouter()
 const logoutOpen = ref(false)
 /* 帮助中心抽屉：不跳转路由，会中打开也不会打断会议 */
 const helpOpen = ref(false)
+/* 会中设置抽屉：在会议页上方打开，不跳路由、不卸载会议页 */
+const settingsOpen = ref(false)
+
+const inRoom = computed(() => route.name === 'room')
+const inLiveMeeting = computed(() => inRoom.value && liveRoom.active)
+
+/* 只要路由不再是会议页，就收起会中设置抽屉 */
+watch(
+  () => route.name,
+  (name) => {
+    if (name !== 'room') settingsOpen.value = false
+  }
+)
+
+/* 会中离开确认：路由守卫拦下离开 /room 的导航后写入 liveRoom.pendingNav，这里弹确认框 */
+const leaveNavOpen = computed({
+  get: () => Boolean(liveRoom.pendingNav),
+  set: (value) => {
+    if (!value) liveRoom.pendingNav = ''
+  }
+})
+const leavingNav = ref(false)
+const leaveNavNote = computed(() =>
+  liveRoom.isHost
+    ? '离开本页将退出当前会议，录音会先保存；主持人离开超过 60 秒会议会自动结束。需要立即结束会议，请留在会议页使用「结束」按钮。'
+    : '离开本页将退出当前会议，录音会先保存，会议继续进行，可用会议号或邀请链接重新加入。'
+)
+
+function cancelNavLeave() {
+  liveRoom.pendingNav = ''
+}
+
+async function confirmNavLeave() {
+  if (leavingNav.value) return
+  const target = liveRoom.pendingNav || '/'
+  liveRoom.pendingNav = ''
+  const handler = liveRoom.leaveHandler
+  if (!handler) {
+    router.push(target)
+    return
+  }
+  leavingNav.value = true
+  try {
+    await handler(target)
+  } finally {
+    leavingNav.value = false
+  }
+}
 
 const userName = computed(() => displayName())
 const userInitial = computed(() => userName.value.charAt(0))
 
 function signOut() {
+  /* 会中不允许直接退出登录，避免把进行中的会议一起带走 */
+  if (inLiveMeeting.value) {
+    showToast({ message: '会议进行中，请先离开或结束会议', tone: 'warning' })
+    return
+  }
   logoutOpen.value = true
 }
 
@@ -85,6 +140,7 @@ function isActive(item) {
         <span>帮助</span>
       </button>
       <RouterLink
+        v-if="!inRoom"
         to="/settings"
         class="nav-util"
         :class="{ active: route.name === 'settings' }"
@@ -92,6 +148,18 @@ function isActive(item) {
         <span class="ico-slot"><Icon name="settings" :size="16" /></span>
         <span>设置</span>
       </RouterLink>
+      <button
+        v-else
+        type="button"
+        class="nav-util nav-util-btn"
+        :class="{ active: settingsOpen }"
+        title="设置（不打断会议）"
+        aria-haspopup="dialog"
+        @click="settingsOpen = true"
+      >
+        <span class="ico-slot"><Icon name="settings" :size="16" /></span>
+        <span>设置</span>
+      </button>
       <div class="nav-status" :class="{ live: isLive }">
         <span class="dot" />{{ statusText }}
       </div>
@@ -112,6 +180,18 @@ function isActive(item) {
   </main>
 
   <HelpCenter v-model:visible="helpOpen" />
+  <SettingsDrawer v-model:visible="settingsOpen" />
+
+  <FpModal v-model:visible="leaveNavOpen" title="离开会议">
+    <template #header>
+      <h3 class="modal-title">会议进行中</h3>
+    </template>
+    <p class="modal-note">{{ leaveNavNote }}</p>
+    <template #footer>
+      <FpButton variant="ghost" @click="cancelNavLeave">留在会议</FpButton>
+      <FpButton variant="danger" :loading="leavingNav" @click="confirmNavLeave">离开会议</FpButton>
+    </template>
+  </FpModal>
 
   <FpModal v-model:visible="logoutOpen" title="退出登录">
     <template #header>

@@ -34,6 +34,82 @@ const translateTo = ref('off')
 const assets = ref([])
 const downloadingAsset = ref('')
 
+/* 音频导出格式：mp4 = AAC 通用兼容（默认），mkv = Opus 无损封装，webm = 原始分轨不转换；
+ * 选择记在本地，下次进来保持上次的格式 */
+const audioFormatOptions = [
+  { value: 'mp4', label: 'MP4', hint: 'MP4 · AAC 编码，Windows / 手机 / 剪辑软件都能直接打开' },
+  { value: 'mkv', label: 'MKV', hint: 'MKV · 无损封装原始 Opus 音质，转换最快' },
+  { value: 'webm', label: 'WebM', hint: 'WebM · 原始分轨格式，不做转换' }
+]
+const audioFormat = ref('mp4')
+try {
+  const savedFormat = localStorage.getItem('voxnote-export-format')
+  if (audioFormatOptions.some((opt) => opt.value === savedFormat)) audioFormat.value = savedFormat
+} catch (e) {
+  /* 隐私模式下用默认 MP4 */
+}
+const audioFormatHint = computed(() => {
+  const found = audioFormatOptions.find((opt) => opt.value === audioFormat.value)
+  return found ? found.hint : audioFormatOptions[0].hint
+})
+
+function setAudioFormat(value) {
+  if (!audioFormatOptions.some((opt) => opt.value === value)) return
+  audioFormat.value = value
+  try {
+    localStorage.setItem('voxnote-export-format', value)
+  } catch (e) {
+    /* 忽略 */
+  }
+}
+
+/* 导出目录（桌面端）：选择后音频等导出文件直接写到该目录；不选则走浏览器 / 系统默认下载 */
+const exportDirCapable =
+  typeof window !== 'undefined' && Boolean(window.voxnote && window.voxnote.exportDir)
+const exportDir = ref('')
+try {
+  exportDir.value = (exportDirCapable && localStorage.getItem('voxnote-export-dir')) || ''
+} catch (e) {
+  exportDir.value = ''
+}
+
+async function chooseExportDir() {
+  if (!exportDirCapable) return
+  try {
+    const picked = await window.voxnote.exportDir.choose(exportDir.value || '')
+    if (!picked || picked.canceled || !picked.dir) return
+    exportDir.value = picked.dir
+    try {
+      localStorage.setItem('voxnote-export-dir', picked.dir)
+    } catch (e) {
+      /* 隐私模式下忽略 */
+    }
+    showToast({ message: '已设置导出目录，音频将保存到这里', tone: 'success' })
+  } catch (e) {
+    showToast({ message: (e && e.message) || '选择目录失败', tone: 'error' })
+  }
+}
+
+function clearExportDir() {
+  exportDir.value = ''
+  try {
+    localStorage.removeItem('voxnote-export-dir')
+  } catch (e) {
+    /* 忽略 */
+  }
+}
+
+/* 选了导出目录时传给下载函数：绕过浏览器下载，直接由主进程写到所选目录，返回保存后的路径 */
+async function saveBlobToDir(blob, fileName) {
+  const buffer = await blob.arrayBuffer()
+  const saved = await window.voxnote.exportDir.save({
+    dir: exportDir.value,
+    fileName,
+    data: buffer
+  })
+  return saved && saved.path ? saved.path : ''
+}
+
 /* 导出保留天数跟着设置页走（7 / 30 天），服务端按这个值算过期时间 */
 const retentionDays = Number(loadSettings().exportRetention) || 7
 
@@ -388,6 +464,14 @@ async function download(item) {
     return
   }
   try {
+    /* 历史里的音频导出跟随「导出目录」设置；文本 / 图片导出仍走浏览器默认下载 */
+    const toDir = exportDirCapable && exportDir.value && item.type === 'AUDIO'
+    let savedPath = ''
+    if (toDir) {
+      savedPath = await API.downloadExport(item, saveBlobToDir)
+      if (savedPath) showToast({ message: `已保存到 ${savedPath}`, tone: 'success' })
+      return
+    }
     await API.downloadExport(item)
   } catch (e) {
     showToast({ message: e.message, tone: 'error' })
@@ -416,9 +500,16 @@ async function downloadAsset(asset) {
   if (downloadingAsset.value) return
   downloadingAsset.value = asset.id
   try {
-    const fileName = `${meeting.value ? meeting.value.title : '会议'}_${pName(asset.pid)}_第${asset.part || 1}段.webm`
-    await API.downloadAsset(meetingId.value, asset.id, fileName)
-    showToast({ message: '已开始下载原始音轨', tone: 'success' })
+    const ext = audioFormat.value
+    const fileName = `${meeting.value ? meeting.value.title : '会议'}_${pName(asset.pid)}_第${asset.part || 1}段.${ext}`
+    if (exportDirCapable && exportDir.value) {
+      /* 选了导出目录：由主进程直接写到该目录（静默覆盖会有副作用，主进程遇到同名会自动加序号） */
+      const savedPath = await API.downloadAsset(meetingId.value, asset.id, fileName, saveBlobToDir, ext)
+      showToast({ message: `已导出到 ${savedPath || exportDir.value}`, tone: 'success' })
+    } else {
+      await API.downloadAsset(meetingId.value, asset.id, fileName, null, ext)
+      showToast({ message: `已开始下载 ${ext.toUpperCase()} 音轨`, tone: 'success' })
+    }
     API.listExports(meetingId.value)
       .then((items) => {
         history.value = items || []
@@ -691,6 +782,35 @@ onMounted(load)
       </div>
       <span class="badge neutral mono">{{ assets.length }} 路</span>
     </div>
+    <div class="export-dir-bar export-format-bar">
+      <span class="export-dir-ico"><Icon name="file-text" :size="15" /></span>
+      <div class="export-dir-meta">
+        <span class="export-dir-label">导出格式</span>
+        <span class="export-dir-value" :title="audioFormatHint">{{ audioFormatHint }}</span>
+      </div>
+      <div class="fmt-chips" role="group" aria-label="音频导出格式">
+        <button
+          v-for="opt in audioFormatOptions"
+          :key="opt.value"
+          type="button"
+          class="fmt-chip"
+          :class="{ on: audioFormat === opt.value }"
+          :aria-pressed="audioFormat === opt.value"
+          @click="setAudioFormat(opt.value)"
+        >{{ opt.label }}</button>
+      </div>
+    </div>
+    <div v-if="exportDirCapable" class="export-dir-bar">
+      <span class="export-dir-ico"><Icon name="folder" :size="15" /></span>
+      <div class="export-dir-meta">
+        <span class="export-dir-label">导出目录</span>
+        <span class="export-dir-value" :title="exportDir || ''">{{ exportDir || '默认（系统下载文件夹）' }}</span>
+      </div>
+      <FpButton size="sm" variant="glass" @click="chooseExportDir">
+        <Icon name="folder" :size="13" />{{ exportDir ? '更换目录' : '选择目录' }}
+      </FpButton>
+      <FpButton v-if="exportDir" size="sm" variant="ghost" @click="clearExportDir">恢复默认</FpButton>
+    </div>
     <div v-if="assets.length" class="audio-list">
       <div v-for="asset in assets" :key="asset.id" class="audio-row">
         <span class="audio-ico"><Icon name="mic" :size="15" /></span>
@@ -716,6 +836,35 @@ onMounted(load)
 
 <style scoped>
 .audio-card { margin-top: 16px; }
+.export-dir-bar {
+  display: flex; align-items: center; gap: 10px;
+  margin: 2px 0 8px; padding: 10px 12px;
+  border-radius: var(--r-lg); background: var(--surface-3);
+  border: 1px solid var(--color-border);
+}
+.export-dir-ico { color: var(--color-accent); display: inline-flex; flex: none; }
+.export-dir-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.export-dir-label { font-size: 11px; color: var(--color-text-tertiary); }
+.export-dir-value {
+  font-size: 12px; color: var(--color-text-primary);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.fmt-chips {
+  display: inline-flex; align-items: center; gap: 2px; padding: 2px; flex: none;
+  border-radius: var(--r-md, 8px); background: var(--color-bg, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--color-border);
+}
+.fmt-chip {
+  appearance: none; border: 0; background: transparent; cursor: pointer;
+  padding: 4px 10px; border-radius: var(--r-sm, 6px);
+  font-size: 12px; font-weight: 600; letter-spacing: 0.02em;
+  color: var(--color-text-secondary);
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.fmt-chip:hover { color: var(--color-text-primary); }
+.fmt-chip.on {
+  background: var(--color-accent); color: #fff;
+}
 .audio-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 0 24px; }
 .audio-row {
   display: flex;

@@ -12,6 +12,11 @@ import { exportDiagnostics as exportDiagnosticLog } from '../data/diagnostics'
 import { testObsConnection } from '../data/obsBridge'
 import { SETTINGS_DEFAULTS, loadSettings, saveSettings } from '../data/settings'
 
+/* embedded = 在会中设置抽屉里渲染：不显示整页页头，内容随抽屉宽度单列排布 */
+defineProps({
+  embedded: { type: Boolean, default: false }
+})
+
 const router = useRouter()
 const defaults = SETTINGS_DEFAULTS
 
@@ -407,6 +412,7 @@ function openPolicy(name) {
 
 <template>
   <PageHeader
+    v-if="!embedded"
     eyebrow="PREFERENCES · 设置"
     title="设置"
   >
@@ -415,7 +421,7 @@ function openPolicy(name) {
     </template>
   </PageHeader>
 
-  <div class="settings-page">
+  <div class="settings-page" :class="{ 'is-embedded': embedded }">
     <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
       <div class="card-head">
         <h2>外观</h2>
@@ -722,6 +728,11 @@ function openPolicy(name) {
 </template>
 
 <style scoped>
+.settings-page.is-embedded {
+  max-width: none;
+  gap: 12px;
+  padding-bottom: 6px;
+}
 .shortcut-warn {
   display: flex;
   align-items: center;

@@ -12,6 +12,7 @@ import LoginView from './views/LoginView.vue'
 import InviteView from './views/InviteView.vue'
 import FloatView from './views/FloatView.vue'
 import { isLoggedIn } from './data/auth'
+import { liveRoom } from './data/liveRoom'
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -39,7 +40,7 @@ const router = createRouter({
   scrollBehavior: () => ({ top: 0 })
 })
 
-router.beforeEach((to) => {
+router.beforeEach((to, from) => {
   if (to.name === 'login') {
     return isLoggedIn() ? { name: 'meetings' } : true
   }
@@ -48,6 +49,13 @@ router.beforeEach((to) => {
   if (to.meta.public === true) return true
   if (!isLoggedIn()) {
     return { name: 'login' }
+  }
+  /* 会议进行中：任何离开 /room 的导航都先拦下，由 AppShell 弹「留在会议 / 离开会议」确认，
+   * 避免点侧边栏设置、会议列表等直接把会议退出（主持人还会把整场会议带崩）。
+   * 会议自己确认后的离场（teardown）会先把 liveRoom.active 置回 false，不会被这里拦住 */
+  if (from.name === 'room' && to.name !== 'room' && liveRoom.active) {
+    liveRoom.pendingNav = to.fullPath
+    return false
   }
   return true
 })
