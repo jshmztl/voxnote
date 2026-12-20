@@ -1,0 +1,38 @@
+name: Sync main to CNB
+
+# 每次 push 到 main 时，把 main 镜像同步到腾讯 CNB 仓库（cnb.cool/<CNB_REPO>），让 CNB 公开镜像与 GitHub 保持同步。
+# 只同步 main 分支；tag 由 Release / Publish to CNB 工作流同步。需要仓库 Secret：CNB_TOKEN；可选 Variable：CNB_REPO。
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-cnb-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push main to CNB
+        shell: bash
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_REPO: ${{ vars.CNB_REPO || 'jshmztl/voxnote' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CNB_TOKEN:-}" ]; then
+            echo "::warning::未配置 CNB_TOKEN，跳过同步 main 到 CNB"
+            exit 0
+          fi
+          AUTH=$(printf 'cnb:%s' "$CNB_TOKEN" | base64 -w0)
+          git -c http.extraheader="Authorization: Basic ${AUTH}" push "https://cnb.cool/${CNB_REPO}.git" "HEAD:refs/heads/main"

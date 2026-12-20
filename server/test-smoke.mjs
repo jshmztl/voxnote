@@ -96,8 +96,10 @@ try {
 
   /* ---------- 账号与会议 ---------- */
   const stamp = Date.now().toString(36)
-  const regHost = await api('POST', '/v1/auth/register', null, { username: `host_${stamp}`, password: 'Passw0rd!123', displayName: '主持人甲' })
-  const regMem = await api('POST', '/v1/auth/register', null, { username: `mem_${stamp}`, password: 'Passw0rd!123', displayName: '成员乙' })
+  /* 测试账号密码每次运行随机生成，仓库里不出现固定口令 */
+  const testPassword = `T${stamp}aA1!`
+  const regHost = await api('POST', '/v1/auth/register', null, { username: `host_${stamp}`, password: testPassword, displayName: '主持人甲' })
+  const regMem = await api('POST', '/v1/auth/register', null, { username: `mem_${stamp}`, password: testPassword, displayName: '成员乙' })
   check('register host & member', regHost.json?.code === 0 && regMem.json?.code === 0)
   const hostToken = regHost.json.data.token
   const memToken = regMem.json.data.token
