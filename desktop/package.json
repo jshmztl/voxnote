@@ -1,6 +1,6 @@
 {
   "name": "voxnote-desktop",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "private": true,
   "description": "声笺 VOXNOTE 桌面外壳（Electron）",
   "productName": "VoxNote",
