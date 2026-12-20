@@ -8,6 +8,7 @@ import { listAudioInputs, deviceLabel } from '../utils/audio'
 import { displayName } from '../data/auth'
 import { API, API_BASE } from '../data/api'
 import { exportDiagnostics as exportDiagnosticLog } from '../data/diagnostics'
+import { testObsConnection } from '../data/obsBridge'
 import { SETTINGS_DEFAULTS, loadSettings, saveSettings } from '../data/settings'
 
 const router = useRouter()
@@ -137,6 +138,42 @@ function resetSettings() {
   themeModel.value = 'auto'
   resetOpen.value = false
   showToast({ message: '已恢复默认设置，主题回到跟随系统', tone: 'success' })
+}
+
+/* ---------- OBS 连接测试 ----------
+ * 用当前表单里的端口与密码做一次真实握手（不依赖「跟随 OBS 录制」开关是否已生效），
+ * 成功会显示 OBS WebSocket 版本与当前录制状态，失败给出具体原因（未启用 / 密码错 / 超时）。 */
+const obsTesting = ref(false)
+const obsTestResult = ref(null)
+watch(
+  () => [settings.obsPort, settings.obsPassword],
+  () => {
+    obsTestResult.value = null
+  }
+)
+async function testObsConnectionClick() {
+  if (obsTesting.value) return
+  obsTesting.value = true
+  obsTestResult.value = null
+  try {
+    const result = await testObsConnection({
+      port: Number(settings.obsPort) || 4455,
+      password: settings.obsPassword || ''
+    })
+    const version = result.obsVersion ? `（WebSocket ${result.obsVersion}）` : ''
+    const record = result.recording.active
+      ? result.recording.paused
+        ? 'OBS 正在录制（已暂停）'
+        : 'OBS 正在录制'
+      : 'OBS 当前未录制'
+    obsTestResult.value = { ok: true, message: `连接成功${version}，${record}` }
+    showToast({ message: 'OBS 连接成功', tone: 'success' })
+  } catch (e) {
+    obsTestResult.value = { ok: false, message: (e && e.message) || '连接失败' }
+    showToast({ message: 'OBS 连接测试失败', tone: 'warning' })
+  } finally {
+    obsTesting.value = false
+  }
 }
 
 function clearCache() {
@@ -366,6 +403,17 @@ function openPolicy(name) {
           <FpInput v-model="settings.obsPassword" size="sm" placeholder="OBS 里设置的密码" />
         </div>
       </div>
+      <div v-if="settings.obsSync" class="settings-row">
+        <div class="settings-label">连接测试</div>
+        <div class="settings-control">
+          <FpButton size="sm" variant="glass" :loading="obsTesting" @click="testObsConnectionClick">
+            {{ obsTesting ? '正在连接…' : '测试 OBS 连接' }}
+          </FpButton>
+        </div>
+      </div>
+      <p v-if="settings.obsSync && obsTestResult" class="obs-test" :class="obsTestResult.ok ? 'ok' : 'fail'">
+        {{ obsTestResult.message }}
+      </p>
       <p v-if="settings.obsSync" class="obs-tip">
         OBS 只负责录画面，音频仍由声笺按人分轨、边录边传。OBS 28 及以上：工具 → WebSocket
         服务器设置 → 启用，端口默认 4455；点录制/暂停/停止会同步到会中录音。
@@ -460,5 +508,21 @@ function openPolicy(name) {
   background: rgba(255, 149, 0, 0.12);
   color: #c77700;
   font-size: 12px;
+}
+.obs-test {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+.obs-test.ok {
+  background: rgba(52, 199, 89, 0.12);
+  color: #1f8a4c;
+}
+.obs-test.fail {
+  background: rgba(255, 59, 48, 0.1);
+  color: #c0392b;
 }
 </style>
