@@ -1,7 +1,7 @@
 {
-  "version": "0.1.13",
-  "url": "https://cnb.cool/jshmztl/voxnote/-/releases/download/v0.1.13/VoxNote-0.1.13-x64-setup.exe",
-  "sha256": "62b0e9629c8704b68ef6cfd5404706170ade22028420ceda5bf4cbc35b98cac9",
-  "size": 125728881,
-  "notes": "版本 v0.1.13：帮助中心改为不透明背景，长文内容更清晰；新增版本更新说明——更新后首次打开自动展示本次更新内容，设置 → 关于与帮助中心底部可查看最近 5 个版本的历史更新记录。"
+  "version": "0.1.14",
+  "url": "https://cnb.cool/jshmztl/voxnote/-/releases/download/v0.1.14/VoxNote-0.1.14-x64-setup.exe",
+  "sha256": "c5e2573b446d87847c1379fa10637ea26ecfd17e45fecd5a9b60a3cef55be4f8",
+  "size": 125742153,
+  "notes": "版本 v0.1.14：会后识别改用与实时字幕相同的 Qwen3-ASR 本地模型，新增 1.7B 高精度模型（可与 0.6B 同时保留并自由分配实时字幕 / 会后识别用途），自动策略按电脑硬件（GPU 与内存）在 0.6B / 1.7B 间优先选择；会后识别进度改为 SSE 实时推送并显示预计剩余时间；设置页新增本地缓存占用显示与一键清理；点击「检查更新」会展示检查中状态与更新源查询进度。"
 }
