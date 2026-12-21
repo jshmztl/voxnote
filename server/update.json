@@ -1,7 +1,7 @@
 {
-  "version": "0.1.12",
-  "url": "https://cnb.cool/jshmztl/voxnote/-/releases/download/v0.1.12/VoxNote-0.1.12-x64-setup.exe",
-  "sha256": "557b7920887369e29a9d797d1784e1436669b4b8ec5d45507eb68550b7c7b6fa",
-  "size": 125725655,
-  "notes": "版本 v0.1.12：下载与自动更新改为腾讯 CNB 国内 CDN 首选，失败自动回退 GitHub / Cloudflare，安装包仍校验 SHA-256；并汇总 0.1.11 的改进——音频导出支持 MP4 / MKV / WebM 与自定义导出目录、混音回放时长与定位修复、实时字幕归属与成员同步修复、会中离开确认、OBS 联动修复、增强降噪单声道修复。"
+  "version": "0.1.13",
+  "url": "https://cnb.cool/jshmztl/voxnote/-/releases/download/v0.1.13/VoxNote-0.1.13-x64-setup.exe",
+  "sha256": "62b0e9629c8704b68ef6cfd5404706170ade22028420ceda5bf4cbc35b98cac9",
+  "size": 125728881,
+  "notes": "版本 v0.1.13：帮助中心改为不透明背景，长文内容更清晰；新增版本更新说明——更新后首次打开自动展示本次更新内容，设置 → 关于与帮助中心底部可查看最近 5 个版本的历史更新记录。"
 }
