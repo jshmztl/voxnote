@@ -308,16 +308,15 @@ async function toggleTodo(todo) {
   }
 }
 
-/* 章节跳转：有录音时进合流回放定位，否则进时间轴定位 */
+/* 章节跳转：统一进入后期工作台定位；有录音时自动开始合流试听 */
 function openChapter(chapter) {
   const id = meeting.value.id
   const t = Math.max(0, Math.floor((Number(chapter.startMs) || 0) / 1000))
   const hasAudio = detail.value && detail.value.assets && detail.value.assets.length
-  if (hasAudio) {
-    router.push({ path: `/meetings/${id}/replay`, query: t > 0 ? { t } : {} })
-  } else {
-    router.push({ path: `/meetings/${id}/timeline`, query: t > 0 ? { t } : {} })
-  }
+  const query = {}
+  if (t > 0) query.t = t
+  if (hasAudio) query.play = '1'
+  router.push({ path: `/meetings/${id}/timeline`, query })
 }
 
 async function refreshPostModel() {
@@ -613,12 +612,14 @@ async function copyInvite() {
   )
 }
 
-/* 试听直接进合流回放，并定位到这一段在时间轴上的位置 */
+/* 试听直接进后期工作台，定位到这一段并开始合流试听 */
 function replay(asset) {
   const offset = Number(asset.offsetMs) || 0
+  const query = { play: '1' }
+  if (offset > 0) query.t = Math.round(offset / 100) / 10
   router.push({
-    path: `/meetings/${meeting.value.id}/replay`,
-    query: offset > 0 ? { t: Math.round(offset / 100) / 10 } : {}
+    path: `/meetings/${meeting.value.id}/timeline`,
+    query
   })
 }
 
@@ -693,24 +694,17 @@ async function confirmDelete() {
       <template v-else-if="meeting.status === 'partial_ready' || meeting.status === 'ended_unexpected'">
         <FpButton variant="glass" :loading="rerunning" @click="retryAsr">重新识别</FpButton>
         <FpButton variant="ghost" @click="router.push(`/meetings/${meeting.id}/timeline`)">
-          时间轴校对
+          后期工作台
         </FpButton>
       </template>
       <template v-else-if="meeting.status === 'ready'">
         <FpButton variant="ghost" @click="router.push(`/meetings/${meeting.id}/timeline`)">
-          时间轴校对
+          <Icon name="headphones" :size="16" />后期工作台
         </FpButton>
         <FpButton variant="primary" @click="router.push(`/meetings/${meeting.id}/export`)">
           <Icon name="download" :size="16" />导出
         </FpButton>
       </template>
-      <FpButton
-        v-if="detail && detail.assets.length && ['ready', 'partial_ready', 'ended_unexpected'].includes(meeting.status)"
-        variant="glass"
-        @click="router.push(`/meetings/${meeting.id}/replay`)"
-      >
-        <Icon name="headphones" :size="16" />合流回放
-      </FpButton>
       <FpButton
         v-if="meeting.status !== 'live'"
         variant="ghost"
@@ -983,7 +977,7 @@ async function confirmDelete() {
         <div class="card-head">
           <div>
             <h2>会议章节</h2>
-            <p>按话题与停顿切分，点击可定位到回放或时间轴</p>
+            <p>按话题与停顿切分，点击可定位到后期工作台试听</p>
           </div>
           <span class="meeting-count">{{ chapters.length }} 章</span>
         </div>

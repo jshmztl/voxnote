@@ -611,7 +611,7 @@ onMounted(load)
         variant="ghost"
         @click="router.push(`/meetings/${route.params.id}/timeline`)"
       >
-        <Icon name="skip-back" :size="16" />返回时间轴
+        <Icon name="skip-back" :size="16" />返回后期工作台
       </FpButton>
     </template>
   </PageHeader>

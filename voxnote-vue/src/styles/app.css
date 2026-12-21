@@ -1483,15 +1483,6 @@ button.nav-util.active { background: var(--color-accent-soft); }
   line-height: 1.7;
   color: var(--color-text-tertiary);
 }
-.caption-preview {
-  margin-top: 14px; padding: 16px;
-  border-radius: 12px;
-  background: rgba(0, 0, 0, 0.28);
-  color: #fff;
-  text-align: center;
-  line-height: 1.6;
-}
-.caption-preview .who { color: var(--color-accent); font-weight: 700; margin-right: 8px; }
 .about-links { gap: 12px; }
 .link-btn {
   border: 0; background: transparent; padding: 0;

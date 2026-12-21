@@ -6,7 +6,6 @@ import PreJoinView from './views/PreJoinView.vue'
 import RoomView from './views/RoomView.vue'
 import TimelineView from './views/TimelineView.vue'
 import ExportView from './views/ExportView.vue'
-import ReplayView from './views/ReplayView.vue'
 import SettingsView from './views/SettingsView.vue'
 import ProfileView from './views/ProfileView.vue'
 import LoginView from './views/LoginView.vue'
@@ -25,11 +24,20 @@ const router = createRouter({
     { path: '/float', name: 'float', component: FloatView, meta: { bare: true, public: true } },
     { path: '/', name: 'meetings', component: MeetingListView },
     { path: '/meetings/:id', name: 'meeting-detail', component: MeetingDetailView },
-    /* 时间轴校对与导出是单场会议内的操作，必须带会议 ID */
+    /* 后期工作台（合流混音 + 字幕校对 + 导出）与导出是单场会议内的操作，必须带会议 ID */
     { path: '/meetings/:id/timeline', name: 'timeline', component: TimelineView },
     { path: '/meetings/:id/export', name: 'export', component: ExportView },
-    /* 合流回放：逐人分轨按偏移对齐后混音播放 */
-    { path: '/meetings/:id/replay', name: 'replay', component: ReplayView },
+    /* 旧版「合流回放」已并入后期工作台：保留旧链接并带上定位 / 自动试听参数 */
+    {
+      path: '/meetings/:id/replay',
+      redirect: (to) => ({
+        path: `/meetings/${to.params.id}/timeline`,
+        query: {
+          ...to.query,
+          ...(to.query.t && to.query.play === undefined ? { play: '1' } : {})
+        }
+      })
+    },
     { path: '/prejoin/:id', name: 'prejoin', component: PreJoinView },
     { path: '/device', name: 'device', component: DeviceView },
     /* 会议室必须带会议 ID，且要先经过会前预览，导航里不再直达 */

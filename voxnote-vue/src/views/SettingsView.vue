@@ -9,7 +9,6 @@ import { LATEST_CHANGELOG_VERSION } from '../data/changelog'
 import { themeModel, themeItems } from '../composables/useAppTheme'
 import { accentItems, accentModel, activeAccent, resetAccent } from '../composables/useAppAccent'
 import { listAudioInputs, deviceLabel } from '../utils/audio'
-import { displayName } from '../data/auth'
 import { API, API_BASE } from '../data/api'
 import { exportDiagnostics as exportDiagnosticLog } from '../data/diagnostics'
 import { testObsConnection } from '../data/obsBridge'
@@ -867,9 +866,6 @@ function openPolicy(name) {
         <div class="settings-control">
           <FpSwitch v-model="settings.sounds" size="sm" />
         </div>
-      </div>
-      <div class="caption-preview" :style="{ fontSize: `${settings.captionSize}px` }">
-        <span class="who">{{ displayName() }}</span>时间轴一定要能看出来是谁在说。
       </div>
     </FpCard>
 

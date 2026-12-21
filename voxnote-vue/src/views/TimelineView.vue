@@ -9,6 +9,7 @@ import { activeMeeting } from '../data/session'
 import { fmtDuration } from '../utils/meeting'
 import { asrStageLabel, effectivePostModel, formatEta } from '../utils/asr'
 import { openMeetingEventStream } from '../data/asrSse'
+import { createMixPlayer } from '../data/mixPlayer'
 
 const route = useRoute()
 const router = useRouter()
@@ -20,6 +21,8 @@ const meeting = ref(null)
 const participants = ref([])
 const segments = ref([])
 const durationSec = ref(0)
+/* 合流混音的总时长：与会议时长取较大值，保证时间轴和播放进度尺始终对得上 */
+const mixDuration = ref(0)
 const loading = ref(true)
 const error = ref('')
 /* 识别中的任务快照与当前设备会后模型（processing 时用 SSE 推送进度，不支持时退回轮询） */
@@ -38,6 +41,53 @@ const playT = ref(0)
 const playing = ref(false)
 const saving = ref(false)
 const rerunning = ref(false)
+
+/* ---------- 合流混音台（原「合流回放」并入后期工作台） ----------
+ * 每个录音分片对应一个 <audio>，按服务端 offsetMs 对齐到同一条时间轴；
+ * 试听、时间轴上的光标、片段点击定位共用同一份播放进度 playT。 */
+const mixHost = ref(null)
+const mixTracks = ref([])
+const mixLoading = ref(false)
+const mixError = ref('')
+const mixLoaded = ref(0)
+const mixTotal = ref(0)
+const mixFormat = ref('mp4')
+const exportingMix = ref(false)
+const mixFormatItems = [
+  { label: 'MP4', value: 'mp4' },
+  { label: 'MKV', value: 'mkv' }
+]
+try {
+  const savedMixFormat = localStorage.getItem('voxnote-mix-format')
+  if (savedMixFormat === 'mp4' || savedMixFormat === 'mkv') mixFormat.value = savedMixFormat
+} catch (e) {
+  /* 隐私模式下用默认 MP4 */
+}
+watch(mixFormat, (value) => {
+  try {
+    localStorage.setItem('voxnote-mix-format', value)
+  } catch (e) {
+    /* 忽略 */
+  }
+})
+let player = createMixPlayer()
+let mixRaf = 0
+let mixToken = 0
+let autoPlayTried = false
+const hasAudio = computed(() => mixTracks.value.some((track) => track.segments.length))
+const mixSummary = computed(() => {
+  if (!hasAudio.value) return ''
+  return `${mixTracks.value.length} 路音轨 · ${fmtDuration(mixDuration.value || duration.value)} · 按录制偏移对齐，可逐人静音或调音量`
+})
+const mixEmptyText = computed(() => {
+  const m = meeting.value
+  if (!m) return '没有可回放的录音'
+  if (m.status === 'expired') return '这场会议的录音已按保留策略清理，仍可继续校对字幕与导出文稿'
+  if (m.status === 'scheduled') return '会议还没开始，暂无录音'
+  if (mixTracks.value.length && !hasAudio.value) return '录音文件暂时读不出来，可能是上传未完成，请稍后重试'
+  if (m.status === 'live') return '会议进行中，录音上传后即可在这里合流试听'
+  return '这场会议没有可回放的录音（主持人未开启录音或分片尚未上传），仍可继续校对字幕与导出文稿'
+})
 
 /* ---------- 校对增强（P1-6）：多选、撤销重做、说话人、词表、修订历史 ---------- */
 const GLOSSARY_KEY = 'voxnote-glossary'
@@ -65,7 +115,7 @@ const sourceItems = [
   { label: '实时识别', value: 'realtime' }
 ]
 
-const duration = computed(() => durationSec.value || 1)
+const duration = computed(() => Math.max(durationSec.value, mixDuration.value) || 1)
 const scale = computed(() => CANVAS_W / duration.value)
 
 const processingPercent = computed(() => {
@@ -207,10 +257,7 @@ function segStyle(seg) {
 function selectSeg(id) {
   selectedId.value = id
   const seg = segments.value.find((item) => item.id === id)
-  if (seg) {
-    playT.value = seg.start
-    playing.value = false
-  }
+  if (seg) seekMix(seg.start)
 }
 
 function parseTime(value) {
@@ -254,7 +301,7 @@ async function persistTime(start, end) {
   ])
   saving.value = false
   if (result && result.updated.length) {
-    playT.value = start
+    seekMix(start)
     showToast({ message: '时间已更新', tone: 'success' })
   }
 }
@@ -769,6 +816,11 @@ function onKeydown(e) {
     return
   }
   if (interactive) return
+  if (e.key === ' ' || e.code === 'Space') {
+    e.preventDefault()
+    togglePlay()
+    return
+  }
   if (e.key === 'j' || e.key === 'J' || e.key === 'ArrowDown') {
     e.preventDefault()
     goNext()
@@ -823,22 +875,222 @@ function goPrev() {
   else showToast({ message: '已经是第一段', tone: 'info' })
 }
 
-function togglePlay() {
-  playing.value = !playing.value
-  if (playing.value) {
-    if (selected.value) playT.value = selected.value.start
-    schedulePlay()
+/* ---------- 合流混音播放控制 ---------- */
+function waitMixReady(element) {
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (ok) => {
+      if (settled) return
+      settled = true
+      element.onloadedmetadata = null
+      element.onerror = null
+      resolve(ok)
+    }
+    element.onloadedmetadata = () => finish(true)
+    element.onerror = () => finish(false)
+    window.setTimeout(() => finish(element.readyState >= 1), 8000)
+  })
+}
+
+function resetMix() {
+  mixToken += 1
+  window.cancelAnimationFrame(mixRaf)
+  mixRaf = 0
+  playing.value = false
+  player.destroy()
+  player = createMixPlayer()
+  mixTracks.value = []
+  mixDuration.value = 0
+  mixLoaded.value = 0
+  mixTotal.value = 0
+  mixError.value = ''
+  autoPlayTried = false
+  if (mixHost.value) mixHost.value.innerHTML = ''
+}
+
+function reloadMix() {
+  const id = meetingId.value
+  resetMix()
+  loadMix(id)
+}
+
+async function loadMix(id) {
+  const token = mixToken
+  mixLoading.value = true
+  mixError.value = ''
+  try {
+    const detail = await API.fetchMeetingDetail(id)
+    if (token !== mixToken) return
+    const list = (detail.assets || []).filter((item) => item && item.id)
+    mixTotal.value = list.length
+    if (!list.length) return
+
+    /* 同一个人可能有多段，按 participantId 合成一路音轨 */
+    const groups = new Map()
+    list.forEach((asset) => {
+      const key = asset.participantId || asset.id
+      if (!groups.has(key)) {
+        groups.set(key, {
+          id: key,
+          name: asset.name || '参会者',
+          avatar: asset.avatar || '',
+          color: asset.color || '#0A84FF'
+        })
+      }
+    })
+    mixTracks.value = [...groups.values()].map((group) => ({
+      ...group,
+      muted: false,
+      volume: 1,
+      failed: 0,
+      segments: []
+    }))
+    const byId = new Map(mixTracks.value.map((track) => [track.id, track]))
+
+    const clips = []
+    for (const asset of list) {
+      if (token !== mixToken) return
+      const track = byId.get(asset.participantId || asset.id)
+      if (!track) continue
+      const element = new Audio()
+      element.preload = 'metadata'
+      element.src = API.assetStreamUrl(id, asset.id)
+      if (mixHost.value) mixHost.value.appendChild(element)
+      const ready = await waitMixReady(element)
+      if (token !== mixToken) return
+      mixLoaded.value += 1
+      if (!ready) {
+        track.failed += 1
+        continue
+      }
+      const start = Math.max(0, Number(asset.offsetMs) || 0) / 1000
+      const declared = Math.max(0, Number(asset.durationMs) || 0) / 1000
+      const actual = Number.isFinite(element.duration) ? element.duration : 0
+      const length = declared || actual
+      clips.push({ pid: track.id, start, length, element, active: false })
+      track.segments.push({ id: asset.id, start, sec: length || actual || 0 })
+    }
+    if (token !== mixToken) return
+    mixDuration.value = player.setClips(clips)
+    seekMix(playT.value)
+  } catch (e) {
+    if (token === mixToken) mixError.value = (e && e.message) || '音轨加载失败'
+  } finally {
+    if (token === mixToken) {
+      mixLoading.value = false
+      maybeAutoPlay()
+    }
   }
 }
 
-function schedulePlay() {
-  if (!playing.value) return
-  playT.value = Math.min(duration.value, playT.value + 0.5)
-  if (playT.value >= duration.value) {
-    playing.value = false
+function maybeAutoPlay() {
+  if (autoPlayTried) return
+  if (loading.value || mixLoading.value || !hasAudio.value) return
+  if (route.query.play !== '1') {
+    autoPlayTried = true
     return
   }
-  setTimeout(schedulePlay, 500)
+  autoPlayTried = true
+  window.setTimeout(() => {
+    if (!playing.value && hasAudio.value) togglePlay()
+  }, 100)
+}
+
+function pctMix(seconds) {
+  const total = mixDuration.value || duration.value || 1
+  return `${Math.max(0, Math.min(100, ((Number(seconds) || 0) / total) * 100))}%`
+}
+
+function seekMix(seconds) {
+  const limit = hasAudio.value && mixDuration.value ? mixDuration.value : duration.value
+  const value = Math.max(0, Math.min(Number(seconds) || 0, limit || 0))
+  if (hasAudio.value && mixDuration.value) player.seek(value)
+  playT.value = value
+}
+
+function scrubMix(event) {
+  const rect = event.currentTarget.getBoundingClientRect()
+  if (!rect.width) return
+  seekMix(((event.clientX - rect.left) / rect.width) * (mixDuration.value || duration.value))
+}
+
+/* 点击时间尺空白处直接定位，不用先选片段 */
+function seekFromRuler(event) {
+  const rect = event.currentTarget.getBoundingClientRect()
+  if (!rect.width) return
+  seekMix(((event.clientX - rect.left) / rect.width) * duration.value)
+}
+
+function mixLoop() {
+  mixRaf = 0
+  if (!playing.value) return
+  const pos = player.position()
+  playT.value = pos
+  const end = mixDuration.value || duration.value
+  if (pos >= end - 0.03) {
+    player.pause()
+    playing.value = false
+    playT.value = end
+    return
+  }
+  mixRaf = window.requestAnimationFrame(mixLoop)
+}
+
+function togglePlay() {
+  if (!hasAudio.value || !mixDuration.value) {
+    showToast({ message: '这场会议没有可回放的音频，无法试听', tone: 'info' })
+    return
+  }
+  if (playing.value) {
+    player.pause()
+    playing.value = false
+    window.cancelAnimationFrame(mixRaf)
+    mixRaf = 0
+    playT.value = Math.min(player.position(), mixDuration.value)
+    return
+  }
+  const end = mixDuration.value
+  const from = playT.value >= end - 0.05 ? 0 : playT.value
+  player.play(from)
+  playing.value = true
+  playT.value = from
+  mixRaf = window.requestAnimationFrame(mixLoop)
+}
+
+function skipBy(seconds) {
+  seekMix(playT.value + seconds)
+}
+
+function toggleTrackMute(track) {
+  track.muted = !track.muted
+  player.setTrackVolume(track.id, track.muted ? 0 : track.volume)
+}
+
+function changeTrackVolume(track) {
+  if (track.muted && track.volume > 0) track.muted = false
+  player.setTrackVolume(track.id, track.muted ? 0 : track.volume)
+}
+
+/* 工作台快捷导出：把全部参会者音轨合并成一个多音轨 MP4 / MKV（主持人） */
+async function exportMix() {
+  if (!isHostRole.value || exportingMix.value) return
+  if (!hasAudio.value) {
+    showToast({ message: '这场会议没有可合并的音轨', tone: 'warning' })
+    return
+  }
+  exportingMix.value = true
+  try {
+    const ext = mixFormat.value
+    const raw = String((meeting.value && meeting.value.title) || '会议').split('·')[0].trim()
+    const base = raw.replace(/[\\/:*?"<>|]/g, '') || '会议'
+    const fileName = `${base}_多音轨.${ext}`
+    await API.downloadAudioMix(meetingId.value, fileName, null, ext)
+    showToast({ message: `已开始下载多音轨 ${ext.toUpperCase()} 文件`, tone: 'success' })
+  } catch (e) {
+    showToast({ message: (e && e.message) || '导出失败', tone: 'error' })
+  } finally {
+    exportingMix.value = false
+  }
 }
 
 async function rerun() {
@@ -975,6 +1227,10 @@ async function load() {
   }
   meetingId.value = id
   activeMeeting.set(id)
+  /* 时间轴与合流音轨并行加载：字幕先出来可先校对，音轨就绪后即可试听 */
+  resetMix()
+  playT.value = 0
+  loadMix(id)
   try {
     const data = await API.fetchTimeline(meetingId.value, 'post')
     meeting.value = data.meeting
@@ -1008,14 +1264,16 @@ async function load() {
     }
     const first = target || segments.value.find((item) => isLow(item)) || segments.value[0]
     selectedId.value = first ? first.id : ''
-    if (Number.isFinite(atSec) && atSec > 0) playT.value = atSec
+    if (Number.isFinite(atSec) && atSec > 0) seekMix(atSec)
   } catch (e) {
     error.value = e.message
     meeting.value = null
     participants.value = []
     segments.value = []
+    resetMix()
   } finally {
     loading.value = false
+    maybeAutoPlay()
   }
 }
 
@@ -1044,6 +1302,9 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   playing.value = false
+  mixToken += 1
+  window.cancelAnimationFrame(mixRaf)
+  player.destroy()
   closeProcessingStream()
   window.removeEventListener('keydown', onKeydown)
 })
@@ -1055,13 +1316,13 @@ onBeforeUnmount(() => {
   </RouterLink>
 
   <PageHeader
-    eyebrow="MEETING · 校对"
-    title="时间轴校对"
-    :sub="meeting ? `${meeting.title} · ${segments.length} 段字幕，${segments.length - pending} 段已定稿` : ''"
+    eyebrow="MEETING · 后期"
+    title="后期工作台"
+    :sub="meeting ? `${meeting.title} · 合流试听 · 字幕校对 · 导出` : ''"
   >
     <template #actions>
       <FpButton variant="glass" :loading="rerunning" :disabled="!meetingId" @click="rerun">
-        <Icon name="refresh-cw" :size="16" />重跑识别
+        <Icon name="refresh-cw" :size="16" />重新生成字幕
       </FpButton>
       <FpButton
         variant="primary"
@@ -1072,6 +1333,8 @@ onBeforeUnmount(() => {
       </FpButton>
     </template>
   </PageHeader>
+
+  <div ref="mixHost" class="mix-audio-host" aria-hidden="true" />
 
   <div v-if="loading" class="state-panel">
     <span class="spinner" />
@@ -1115,6 +1378,123 @@ onBeforeUnmount(() => {
       <div class="stat hot"><span>待确认</span><strong>{{ pending }}<em>段</em></strong></div>
     </div>
 
+    <FpCard class="glass-card work-mix reveal" :bordered="false" shadow="never">
+      <div class="card-head">
+        <div>
+          <h2>合流混音</h2>
+          <p v-if="hasAudio">{{ mixSummary }}</p>
+          <p v-else>把所有参会者音轨按录制偏移对齐，边听边校对字幕</p>
+        </div>
+        <div class="wm-head-actions">
+          <FpSegmented v-model="mixFormat" :items="mixFormatItems" size="sm" />
+          <FpButton
+            v-if="isHostRole"
+            size="sm"
+            variant="primary"
+            :loading="exportingMix"
+            :disabled="!hasAudio || exportingMix || meeting.status === 'expired'"
+            title="合并全部参会者音轨并下载 MP4 / MKV（多音轨、严格等长）"
+            @click="exportMix"
+          >
+            <Icon name="download" :size="13" />{{ exportingMix ? '正在合并…' : '导出多音轨' }}
+          </FpButton>
+          <span v-else class="wm-export-hint">仅主持人可导出合并音轨</span>
+        </div>
+      </div>
+
+      <div v-if="mixLoading" class="wm-state">
+        <span class="spinner" />
+        <span>正在载入音轨 {{ mixLoaded }}/{{ mixTotal || '…' }}…</span>
+      </div>
+      <div v-else-if="mixError" class="wm-state error">
+        <Icon name="alert-triangle" :size="16" />
+        <span>音轨加载失败：{{ mixError }}</span>
+        <FpButton size="sm" variant="glass" @click="reloadMix">重试</FpButton>
+      </div>
+      <div v-else-if="!hasAudio" class="wm-state">
+        <Icon name="headphones" :size="16" />
+        <span>{{ mixEmptyText }}</span>
+      </div>
+      <template v-else>
+        <div class="mix-transport">
+          <button class="play-btn" type="button" :aria-label="playing ? '暂停' : '播放试听'" @click="togglePlay">
+            <Icon :name="playing ? 'pause' : 'play'" :size="20" />
+          </button>
+          <div class="mix-time">
+            <strong class="mono">{{ fmtTime(playT) }}</strong>
+            <span class="mono">/ {{ fmtDuration(mixDuration) }}</span>
+          </div>
+          <div class="spacer" />
+          <span class="wm-tip">点击片段或时间尺可定位</span>
+          <FpButton size="sm" variant="glass" @click="skipBy(-5)">
+            <Icon name="skip-back" :size="13" />5 秒
+          </FpButton>
+          <FpButton size="sm" variant="glass" @click="skipBy(5)">
+            5 秒<Icon name="skip-forward" :size="13" />
+          </FpButton>
+        </div>
+
+        <div
+          class="mix-scrub"
+          role="slider"
+          tabindex="0"
+          aria-label="播放进度"
+          :aria-valuemin="0"
+          :aria-valuemax="Math.round(mixDuration)"
+          :aria-valuenow="Math.round(playT)"
+          @click="scrubMix"
+          @keydown.left.prevent="skipBy(-2)"
+          @keydown.right.prevent="skipBy(2)"
+        >
+          <span class="mix-fill" :style="{ width: pctMix(playT) }" />
+          <span class="mix-knob" :style="{ left: pctMix(playT) }" />
+        </div>
+
+        <div class="wm-tracks">
+          <div v-for="track in mixTracks" :key="track.id" class="wm-track">
+            <div class="wm-track-head">
+              <UserAvatar size="sm" :name="track.name" :src="track.avatar" :color="track.color" />
+              <strong class="wm-name">{{ track.name }}</strong>
+              <span class="wm-meta">
+                {{ track.segments.length }} 段
+                <template v-if="track.failed"> · {{ track.failed }} 段读取失败</template>
+              </span>
+              <span class="spacer" />
+              <input
+                class="wm-vol"
+                type="range"
+                min="0"
+                max="100"
+                step="1"
+                :value="Math.round(track.volume * 100)"
+                :aria-label="`${track.name} 音量`"
+                @input="track.volume = Number($event.target.value) / 100; changeTrackVolume(track)"
+              />
+              <button
+                type="button"
+                class="wm-mute"
+                :class="{ on: track.muted }"
+                :title="track.muted ? '取消静音' : '静音'"
+                :aria-label="`${track.name} ${track.muted ? '取消静音' : '静音'}`"
+                @click="toggleTrackMute(track)"
+              >
+                <Icon :name="track.muted ? 'mic-off' : 'headphones'" :size="13" />{{ track.muted ? '已静音' : '静音' }}
+              </button>
+            </div>
+            <div class="wm-line">
+              <span
+                v-for="seg in track.segments"
+                :key="seg.id"
+                class="wm-seg"
+                :style="{ left: pctMix(seg.start), width: pctMix(seg.sec), background: track.color }"
+              />
+              <span class="wm-head" :style="{ left: pctMix(playT) }" />
+            </div>
+          </div>
+        </div>
+      </template>
+    </FpCard>
+
     <div class="tl-toolbar reveal">
       <div class="chips">
         <button
@@ -1148,7 +1528,7 @@ onBeforeUnmount(() => {
       </FpButton>
       <FpButton size="sm" variant="glass" @click="glossaryOpen = true">词表</FpButton>
       <FpButton size="sm" variant="ghost" title="快捷键说明" @click="helpOpen = true">?</FpButton>
-      <FpButton size="sm" variant="glass" @click="togglePlay">
+      <FpButton size="sm" variant="glass" title="试听合流音频（空格）" @click="togglePlay">
         <Icon :name="playing ? 'pause' : 'play'" :size="14" />{{ playing ? '暂停' : '试听' }}
       </FpButton>
       <span class="mono play-clock">{{ fmtTime(playT) }}</span>
@@ -1200,7 +1580,7 @@ onBeforeUnmount(() => {
 
         <div class="tl-scroll">
           <div class="tl-canvas" :style="{ width: `${CANVAS_W}px` }">
-            <div class="ruler">
+            <div class="ruler" title="点击时间尺定位试听" @click="seekFromRuler">
               <div
                 v-for="tick in ticks"
                 :key="tick.t"
@@ -1443,6 +1823,7 @@ onBeforeUnmount(() => {
       <h3 class="modal-title">校对快捷键</h3>
     </template>
     <div class="shortcut-list">
+      <div><kbd>空格</kbd><span>播放 / 暂停试听</span></div>
       <div><kbd>J</kbd><span>下一段（也可用 ↓）</span></div>
       <div><kbd>K</kbd><span>上一段（也可用 ↑）</span></div>
       <div><kbd>Enter</kbd><span>定稿当前片段</span></div>
@@ -1457,3 +1838,83 @@ onBeforeUnmount(() => {
     </template>
   </FpModal>
 </template>
+
+<style scoped>
+.mix-audio-host { position: absolute; width: 0; height: 0; overflow: hidden; opacity: 0; pointer-events: none; }
+.ruler { cursor: pointer; }
+
+.work-mix { margin-bottom: 16px; }
+.wm-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.wm-export-hint { font-size: 11px; color: var(--color-text-tertiary); }
+.wm-state {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 10px 0 4px;
+  color: var(--color-text-tertiary); font-size: 12px;
+}
+.wm-state.error { color: var(--color-danger); }
+
+.mix-transport { display: flex; align-items: center; gap: 14px; margin-top: 4px; flex-wrap: wrap; }
+.mix-transport .spacer { flex: 1; }
+.play-btn {
+  width: 52px; height: 52px; border: 0; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--color-accent); color: #fff; cursor: pointer;
+  box-shadow: 0 8px 20px var(--accent-glow, rgba(0, 122, 255, 0.28));
+  transition: transform var(--motion-standard) ease;
+}
+.play-btn:hover { transform: scale(1.04); }
+.play-btn:active { transform: scale(0.97); }
+.mix-time { display: flex; align-items: baseline; gap: 6px; }
+.mix-time strong { font-size: 17px; color: var(--color-text-primary); }
+.mix-time span { font-size: 12px; color: var(--color-text-tertiary); }
+.wm-tip { font-size: 11px; color: var(--color-text-tertiary); }
+
+.mix-scrub {
+  position: relative; height: 8px; margin: 18px 0 20px;
+  border-radius: 999px; background: var(--surface-3); cursor: pointer;
+}
+.mix-scrub:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 4px; }
+.mix-fill {
+  position: absolute; top: 0; bottom: 0; left: 0;
+  border-radius: 999px; background: var(--color-accent);
+}
+.mix-knob {
+  position: absolute; top: 50%; width: 13px; height: 13px;
+  border-radius: 50%; background: #fff; transform: translate(-50%, -50%);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.24);
+}
+
+.wm-tracks {
+  display: flex; flex-direction: column; gap: 10px;
+  max-height: 340px; overflow-y: auto; scrollbar-width: thin;
+}
+.wm-track { display: flex; flex-direction: column; gap: 6px; }
+.wm-track-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.wm-track-head .spacer { flex: 1; }
+.wm-name {
+  font-size: 12.5px; font-weight: 600; color: var(--color-text-primary);
+  max-width: 170px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.wm-meta { font-size: 10.5px; color: var(--color-text-tertiary); white-space: nowrap; }
+.wm-vol { width: 116px; accent-color: var(--color-accent); cursor: pointer; }
+.wm-mute {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 26px; padding: 0 10px; border-radius: var(--r-pill);
+  border: 1px solid var(--color-border); background: transparent;
+  color: var(--color-text-secondary); font: inherit; font-size: 11px; cursor: pointer;
+  transition: background-color var(--motion-standard) ease, color var(--motion-standard) ease,
+    border-color var(--motion-standard) ease;
+}
+.wm-mute:hover { background: var(--surface-3); color: var(--color-text-primary); }
+.wm-mute.on {
+  color: var(--color-danger);
+  border-color: color-mix(in srgb, var(--color-danger) 45%, transparent);
+  background: color-mix(in srgb, var(--color-danger) 10%, transparent);
+}
+.wm-line {
+  position: relative; height: 22px;
+  border-radius: 6px; background: rgba(120, 120, 128, 0.12); overflow: hidden;
+}
+.wm-seg { position: absolute; top: 5px; bottom: 5px; border-radius: 4px; opacity: 0.78; }
+.wm-head { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--color-text-primary); }
+</style>

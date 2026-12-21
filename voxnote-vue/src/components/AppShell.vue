@@ -118,7 +118,7 @@ const navItems = [
 const statusText = computed(() => {
   if (route.name === 'room') return '会议进行中'
   if (route.name === 'prejoin') return '会前预览'
-  if (route.name === 'timeline') return '时间轴校对'
+  if (route.name === 'timeline') return '后期工作台'
   if (route.name === 'export') return '字幕导出'
   if (route.name === 'device') return '设备检测'
   if (route.name === 'meeting-detail') return '会议详情'
