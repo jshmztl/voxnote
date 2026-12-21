@@ -114,13 +114,21 @@ TRTC 凭据不要写进仓库：本地放在 `trtc.md`（已在 `.gitignore`）�
 
 ### 管理后台（可选）
 
-`server/admin.js` 是独立部署的管理进程，只监听回环地址 `127.0.0.1:8788`，用于管理注册用户与会议状态（重置用户密码、结束 / 清理 / 删除会议、查看审计日志），不提供录音与字幕内容查看。与接口服务共用同一个 SQLite 数据库，生产环境建议通过 SSH 本地端口转发访问：
+`server/admin.js` 是独立部署的管理进程，**只监听回环地址 `127.0.0.1:8788`，不暴露公网**，用于管理注册用户与会议状态（重置用户密码、结束 / 清理 / 删除会议、查看审计日志），不提供录音与字幕内容查看。与接口服务共用同一个 SQLite 数据库；生产环境通过 SSH 本地端口转发访问（链路全程由 SSH 加密，不要在防火墙直接放行 8788）：
 
 ```bash
 cd server
-ADMIN_INIT_USER=admin ADMIN_INIT_PASSWORD='<强密码>' node admin.js --init
+ADMIN_INIT_USER=admin ADMIN_INIT_PASSWORD='<12-128 位，含字母和数字>' node admin.js --init
 node admin.js
 ```
+
+安全设计：
+- 管理员密码 scrypt 加盐哈希；会话令牌只存 SHA-256 摘要；Cookie 为 `HttpOnly + SameSite=Strict`；写操作要求 `X-CSRF-Token`，并校验 `Host / Origin`；严格 CSP 且页面不加载任何外部资源
+- 单账号登录失败 5 次锁 15 分钟；同一来源 IP 全局失败 20 次锁 15 分钟，防止换用户名绕过
+- 管理员重置用户密码时会递增该用户的令牌版本号，让该用户已登录的设备全部失效、必须用新密码重新登录；管理员改密会让其它设备的管理会话失效
+- 修改管理员密码要求 12-128 位且同时包含字母和数字
+- ECS 上的 `voxnote-admin.service` 额外使用 systemd 沙箱（`ProtectSystem=strict`、`ProtectHome=true`、只允许写 `/opt/voxnote-server`、`RestrictAddressFamilies` 等）
+- 如以后放到 HTTPS 反向代理后：通过环境变量配置 `ADMIN_PUBLIC_ORIGIN`（或 `ADMIN_ALLOWED_HOSTS` / `ADMIN_ALLOWED_ORIGINS`）、`ADMIN_COOKIE_SECURE=1`（自动给 Cookie 加 `Secure` 与 HSTS）、`ADMIN_TRUST_PROXY=1`；没有 HTTPS 与域名时保持默认的回环 + SSH 隧道方式
 
 ## 一次完整流程
 

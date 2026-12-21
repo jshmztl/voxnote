@@ -1,9 +1,12 @@
 /* 声笺 · 管理后台服务（独立进程）
- * - 只监听 127.0.0.1:8788，不暴露公网；通过 SSH 本地端口转发访问（链路全程由 SSH 加密）
+ * - 默认只监听 127.0.0.1:8788，不暴露公网；通过 SSH 本地端口转发访问（链路全程由 SSH 加密）
  * - 只管理「注册用户」与「会议状态」，不提供字幕 / 录音 / 纪要等内容查看与下载
  * - 管理员密码 scrypt 加盐哈希；会话令牌仅存 SHA-256 摘要；Cookie 为 HttpOnly + SameSite=Strict
  * - 所有写操作要求 X-CSRF-Token；校验 Host / Origin 防 DNS Rebinding 与跨站请求
- * - 登录失败锁定 + 审计日志
+ * - 单账号失败锁定 + 单 IP 全局失败限速 + 审计日志
+ * - 重置用户密码会递增其令牌版本，让该用户已登录的设备全部下线
+ * - 若以后放在 HTTPS 反向代理后：设置 ADMIN_PUBLIC_ORIGIN 或 ADMIN_ALLOWED_HOSTS /
+ *   ADMIN_ALLOWED_ORIGINS、ADMIN_COOKIE_SECURE=1、ADMIN_TRUST_PROXY=1；默认保持回环 + 隧道
  * 初始化管理员：ADMIN_INIT_USER=admin ADMIN_INIT_PASSWORD='...' node admin.js --init
  */
 import http from 'node:http'
@@ -41,10 +44,27 @@ const MAX_BODY_BYTES = 32 * 1024
 const LOGIN_WINDOW_MS = 10 * 60 * 1000
 const LOGIN_MAX_FAILS = 5
 const LOGIN_LOCK_MS = 15 * 60 * 1000
+/* 单 IP 全局失败上限：防止用不同用户名绕过单账号锁定（SSH 隧道下所有请求同源 IP） */
+const GLOBAL_LOGIN_MAX_FAILS = 20
+const GLOBAL_LOGIN_LOCK_MS = 15 * 60 * 1000
 
-const ALLOWED_HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`])
+function envFlag(name) {
+  return /^(1|true|yes|on)$/i.test(String(process.env[name] || '').trim())
+}
+function envList(name) {
+  return String(process.env[name] || '').split(',').map((item) => item.trim().toLowerCase()).filter(Boolean)
+}
+
+const COOKIE_SECURE = envFlag('ADMIN_COOKIE_SECURE')
+const TRUST_PROXY = envFlag('ADMIN_TRUST_PROXY')
+const ALLOWED_HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`, ...envList('ADMIN_ALLOWED_HOSTS')])
 if (PORT === 80) { ALLOWED_HOSTS.add('127.0.0.1'); ALLOWED_HOSTS.add('localhost') }
-const ALLOWED_ORIGINS = new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`])
+const ALLOWED_ORIGINS = new Set([
+  `http://127.0.0.1:${PORT}`,
+  `http://localhost:${PORT}`,
+  ...envList('ADMIN_ALLOWED_ORIGINS'),
+  ...envList('ADMIN_PUBLIC_ORIGIN')
+])
 
 /* ---------- 数据库（与业务服务同库，独立连接；WAL 支持并发） ---------- */
 
@@ -113,7 +133,19 @@ function genPassword(length = 12) {
 }
 
 function clientIp(req) {
+  if (TRUST_PROXY) {
+    const raw = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
+    if (/^[0-9a-fA-F:.]{2,45}$/.test(raw)) return raw
+  }
   return String((req.socket && req.socket.remoteAddress) || '')
+}
+
+/* 管理员密码强度：12-128 位且同时包含字母与数字 */
+function adminPasswordProblem(password) {
+  const value = String(password || '')
+  if (value.length < 12 || value.length > 128) return '密码长度需为 12-128 位'
+  if (!/[A-Za-z]/.test(value) || !/[0-9]/.test(value)) return '密码需同时包含字母和数字'
+  return ''
 }
 
 function parseCookies(header) {
@@ -175,6 +207,8 @@ function setSecurityHeaders(res) {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
+  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none')
+  if (COOKIE_SECURE) res.setHeader('Strict-Transport-Security', 'max-age=31536000')
 }
 
 function sendJson(res, status, data, extraHeaders = {}) {
@@ -281,7 +315,7 @@ function sessionFromRequest(req) {
 }
 
 function cookieHeader(token, maxAgeSec) {
-  return `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSec}`
+  return `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict${COOKIE_SECURE ? '; Secure' : ''}; Max-Age=${maxAgeSec}`
 }
 
 function pruneSessions() {
@@ -323,6 +357,38 @@ function recordLoginFail(key) {
   if (loginAttempts.size > 500) {
     for (const [k, v] of loginAttempts) {
       if (now - v.firstAt > LOGIN_WINDOW_MS && (!v.lockedUntil || v.lockedUntil <= now)) loginAttempts.delete(k)
+    }
+  }
+}
+
+/* 单 IP 全局失败计数（防止换用户名绕过锁定） */
+const globalLoginAttempts = new Map()
+
+function globalLockRemaining(ip) {
+  const entry = globalLoginAttempts.get(ip)
+  if (!entry) return 0
+  const now = Date.now()
+  if (entry.lockedUntil && entry.lockedUntil > now) return entry.lockedUntil - now
+  if (entry.lockedUntil && entry.lockedUntil <= now) globalLoginAttempts.delete(ip)
+  return 0
+}
+
+function recordGlobalLoginFail(ip) {
+  const now = Date.now()
+  let entry = globalLoginAttempts.get(ip)
+  if (!entry || now - entry.firstAt > LOGIN_WINDOW_MS) {
+    entry = { fails: 0, firstAt: now, lockedUntil: 0 }
+  }
+  entry.fails += 1
+  if (entry.fails >= GLOBAL_LOGIN_MAX_FAILS) {
+    entry.lockedUntil = now + GLOBAL_LOGIN_LOCK_MS
+    entry.fails = 0
+    entry.firstAt = now
+  }
+  globalLoginAttempts.set(ip, entry)
+  if (globalLoginAttempts.size > 200) {
+    for (const [k, v] of globalLoginAttempts) {
+      if (now - v.firstAt > LOGIN_WINDOW_MS && (!v.lockedUntil || v.lockedUntil <= now)) globalLoginAttempts.delete(k)
     }
   }
 }
@@ -422,6 +488,12 @@ async function handleApi(req, res, url) {
     if (!username || !password) return sendJson(res, 400, { error: '请输入账号和密码' })
 
     const key = attemptKey(req, username)
+    const globalLocked = globalLockRemaining(ip)
+    if (globalLocked > 0) {
+      const minutes = Math.ceil(globalLocked / 60000)
+      audit('', 'login_locked', username, `来源 IP 全局锁定中，剩余约 ${minutes} 分钟`, ip)
+      return sendJson(res, 429, { error: `尝试次数过多，请 ${minutes} 分钟后再试` })
+    }
     const locked = lockRemaining(key)
     if (locked > 0) {
       const minutes = Math.ceil(locked / 60000)
@@ -432,12 +504,14 @@ async function handleApi(req, res, url) {
     const admin = verifyAdmin(username, password)
     if (!admin) {
       recordLoginFail(key)
+      recordGlobalLoginFail(ip)
       await sleep(350)
       audit('', 'login_fail', username, '账号或密码错误', ip)
       return sendJson(res, 401, { error: '账号或密码不正确' })
     }
 
     loginAttempts.delete(key)
+    globalLoginAttempts.delete(ip)
     pruneSessions()
     const { token, session } = createSession(admin, ip)
     audit(admin.username, 'login_ok', admin.username, '登录后台', ip)
@@ -469,7 +543,8 @@ async function handleApi(req, res, url) {
     if (parsed.error) return sendJson(res, 400, { error: parsed.error })
     const current = String(parsed.body.current || '')
     const next = String(parsed.body.next || '')
-    if (next.length < 12 || next.length > 128) return sendJson(res, 400, { error: '新密码需 12-128 位' })
+    const problem = adminPasswordProblem(next)
+    if (problem) return sendJson(res, 400, { error: `新密码需${problem}` })
     if (next === current) return sendJson(res, 400, { error: '新密码不能与当前密码相同' })
     const admin = db.prepare('SELECT * FROM admin_users WHERE id = ?').get(session.adminId)
     const provided = Buffer.from(hashPassword(current, admin.salt), 'hex')
@@ -484,7 +559,8 @@ async function handleApi(req, res, url) {
       .run(salt, hashPassword(next, salt), new Date().toISOString(), admin.id)
     /* 其它设备上的会话全部失效，只保留当前会话 */
     db.prepare('DELETE FROM admin_sessions WHERE admin_id = ? AND id != ?').run(admin.id, session.id)
-    audit(actor, 'password_change', actor, '修改管理员密码', ip)
+    globalLoginAttempts.delete(ip)
+    audit(actor, 'password_change', actor, '修改管理员密码（其它设备会话已失效）', ip)
     return sendJson(res, 200, { ok: true })
   }
 
@@ -513,11 +589,12 @@ async function handleApi(req, res, url) {
     if (parsed.error) return sendJson(res, 400, { error: parsed.error })
     const custom = parsed.body.password === undefined ? '' : String(parsed.body.password)
     const next = custom || genPassword(12)
-    if (next.length < 6 || next.length > 64) return sendJson(res, 400, { error: '密码长度需为 6-64 位' })
+    if (next.length < 8 || next.length > 64) return sendJson(res, 400, { error: '密码长度需为 8-64 位' })
     const salt = newSalt()
-    db.prepare('UPDATE users SET salt = ?, password_hash = ? WHERE id = ?')
+    /* 重置密码同时递增令牌版本：该用户已登录的设备会全部下线，需用新密码重新登录 */
+    db.prepare('UPDATE users SET salt = ?, password_hash = ?, token_version = COALESCE(token_version, 0) + 1 WHERE id = ?')
       .run(salt, hashPassword(next, salt), target.id)
-    audit(actor, 'user_reset_password', target.username, '重置用户密码', ip)
+    audit(actor, 'user_reset_password', target.username, '重置用户密码，并让该用户已有登录全部失效', ip)
     return sendJson(res, 200, { ok: true, username: target.username, password: next })
   }
 
@@ -636,7 +713,7 @@ function serveStatic(req, res, pathname) {
 const server = http.createServer(async (req, res) => {
   try {
     setSecurityHeaders(res)
-    const host = String(req.headers.host || '')
+    const host = String(req.headers.host || '').trim().toLowerCase()
     if (!ALLOWED_HOSTS.has(host)) return sendJson(res, 421, { error: 'Host 不被允许' })
 
     const url = new URL(String(req.url || '/'), 'http://127.0.0.1')
@@ -666,7 +743,8 @@ if (process.argv.includes('--init')) {
   const username = String(process.env.ADMIN_INIT_USER || '').trim()
   const password = String(process.env.ADMIN_INIT_PASSWORD || '')
   if (username.length < 3 || username.length > 32) { console.error('ADMIN_INIT_USER 需 3-32 个字符'); process.exit(1) }
-  if (password.length < 12 || password.length > 128) { console.error('ADMIN_INIT_PASSWORD 需 12-128 位'); process.exit(1) }
+  const passwordProblem = adminPasswordProblem(password)
+  if (passwordProblem) { console.error(`ADMIN_INIT_PASSWORD ${passwordProblem}`); process.exit(1) }
   if (db.prepare('SELECT count(*) AS c FROM admin_users').get().c > 0) { console.error('管理员已存在，未修改'); process.exit(2) }
   createAdmin(username, password)
   console.log(`admin initialized: ${username}`)

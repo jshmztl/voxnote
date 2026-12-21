@@ -45,7 +45,7 @@
       </label>
       <p id="login-error" class="form-error" role="alert"></p>
       <button id="login-btn" class="btn primary block" type="submit">登录</button>
-      <p class="login-note"><svg class="ico"><use href="#i-shield"/></svg><span>仅本机回环地址可访问，请通过 SSH 隧道打开</span></p>
+      <p class="login-note"><svg class="ico"><use href="#i-shield"/></svg><span>仅监听回环地址，请通过 SSH 隧道加密访问；不加载任何外部资源</span></p>
     </form>
   </div>
 
@@ -131,7 +131,7 @@
 
     <footer class="foot">
       <svg class="ico"><use href="#i-shield"/></svg>
-      <span>仅监听 127.0.0.1 · 通过 SSH 隧道加密访问 · 页面不加载任何外部资源</span>
+      <span>仅监听 127.0.0.1 · SSH 隧道加密 · 登录限速 / CSRF / CSP · 页面不加载任何外部资源</span>
     </footer>
   </div>
 
@@ -156,7 +156,7 @@
         <input id="pw-current" type="password" autocomplete="current-password" maxlength="128" required>
       </label>
       <label class="field">
-        <span>新密码（12-128 位）</span>
+        <span>新密码（12-128 位，需含字母和数字）</span>
         <input id="pw-next" type="password" autocomplete="new-password" minlength="12" maxlength="128" required>
       </label>
       <label class="field">
@@ -182,7 +182,7 @@
           <svg class="ico"><use href="#i-copy"/></svg>
         </button>
       </div>
-      <p class="dlg-hint">请立即把新密码告知用户；关闭后将无法再次查看。</p>
+      <p class="dlg-hint">请立即把新密码告知用户；该用户已登录的设备会全部下线，需用新密码重新登录。关闭后将无法再次查看。</p>
       <div class="dlg-actions">
         <button type="button" class="btn primary" id="reset-close">我已保存</button>
       </div>

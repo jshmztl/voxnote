@@ -12,6 +12,8 @@ export const DB_FILE = process.env.VOXNOTE_DB || path.join(DIR, 'voxnote.db')
 const LEGACY_FILE = path.join(DIR, 'data.json')
 
 const db = new DatabaseSync(DB_FILE)
+/* 先设置等待锁的时间：主服务与后台服务同时启动做旧库迁移时，避免直接报 database is locked */
+db.exec('PRAGMA busy_timeout = 5000')
 db.exec('PRAGMA journal_mode = WAL')
 db.exec('PRAGMA synchronous = NORMAL')
 db.exec('PRAGMA foreign_keys = ON')
@@ -28,6 +30,7 @@ db.exec(`
     display_name TEXT NOT NULL,
     salt TEXT NOT NULL,
     password_hash TEXT NOT NULL,
+    token_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   );
   CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(lower(username));
@@ -298,6 +301,10 @@ const userColumns = db.prepare('PRAGMA table_info(users)').all().map((col) => co
 if (!userColumns.includes('retention_days')) {
   db.exec('ALTER TABLE users ADD COLUMN retention_days INTEGER NOT NULL DEFAULT 90')
 }
+/* 旧库升级：令牌版本号，管理员重置密码后旧登录令牌立即失效 */
+if (!userColumns.includes('token_version')) {
+  db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0')
+}
 
 /* ---------- meta ---------- */
 
@@ -322,6 +329,7 @@ function rowToUser(row) {
     displayName: row.display_name,
     salt: row.salt,
     passwordHash: row.password_hash,
+    tokenVersion: Number(row.token_version) || 0,
     createdAt: row.created_at
   }
 }

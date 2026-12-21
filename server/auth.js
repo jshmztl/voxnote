@@ -67,7 +67,7 @@ export function register({ username, password, displayName }) {
     createdAt: new Date().toISOString()
   }
   insertUser(user)
-  return { user: publicUser(user), token: sign({ sub: user.id, exp: Date.now() + TOKEN_TTL_SEC * 1000 }) }
+  return { user: publicUser(user), token: sign({ sub: user.id, ver: 0, exp: Date.now() + TOKEN_TTL_SEC * 1000 }) }
 }
 
 export function login({ username, password }) {
@@ -85,7 +85,7 @@ export function login({ username, password }) {
     error.status = 401
     throw error
   }
-  return { user: publicUser(user), token: sign({ sub: user.id, exp: Date.now() + TOKEN_TTL_SEC * 1000 }) }
+  return { user: publicUser(user), token: sign({ sub: user.id, ver: Number(user.tokenVersion) || 0, exp: Date.now() + TOKEN_TTL_SEC * 1000 }) }
 }
 
 /* 校验 Authorization: Bearer <token>，失败返回 null */
@@ -109,5 +109,8 @@ export function userFromToken(authorization) {
   if (!payload || !payload.sub || Number(payload.exp) < Date.now()) return null
 
   const user = findUserById(payload.sub)
-  return user ? publicUser(user) : null
+  if (!user) return null
+  /* 管理员重置密码会递增 token_version，旧令牌随之失效 */
+  if ((Number(payload.ver) || 0) !== (Number(user.tokenVersion) || 0)) return null
+  return publicUser(user)
 }
