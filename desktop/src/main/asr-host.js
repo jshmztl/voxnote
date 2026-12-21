@@ -4,14 +4,14 @@
  * 之后通过 stdin/stdout 的 JSON 行协议发送 PCM、接收文本。stdout 只读协议，stderr 写日志文件。 */
 import { spawn } from 'node:child_process'
 import { createWriteStream, mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 export class AsrHost {
-  constructor({ runtimeDir, modelDir, logPath, device = 'auto' }) {
+  constructor({ runtimeDir, modelPath, modelDir, logPath, device = 'auto' }) {
     this.runtimeDir = runtimeDir
-    this.modelDir = modelDir
+    this.modelPath = modelPath || join(modelDir || '', 'Qwen3-ASR-0.6B-Q8_0.gguf')
+    this.modelDir = modelDir || dirname(this.modelPath)
     this.exePath = join(runtimeDir, 'asr-host.exe')
-    this.modelPath = join(modelDir, 'Qwen3-ASR-0.6B-Q8_0.gguf')
     this.logPath = logPath
     this.device = device
     this.child = null
@@ -152,17 +152,32 @@ export class AsrHost {
     this.pending.clear()
   }
 
-  /* 发送一条命令并等待同 id 的响应；sidecar 串行处理，调用方自行控制并发 */
-  run(payload) {
+  /* 发送一条命令并等待同 id 的响应；sidecar 串行处理，调用方自行控制并发。
+   * timeoutMs > 0 时超时返回 { ok:false, error:'识别超时' }，避免长时间卡住会后识别队列 */
+  run(payload, { timeoutMs = 0 } = {}) {
     if (!this.alive || !this.child) return Promise.reject(new Error('识别引擎未就绪'))
     const id = this.nextId++
     return new Promise((resolvePromise) => {
-      this.pending.set(id, { resolve: resolvePromise })
+      let timer = null
+      const entry = {
+        resolve: (message) => {
+          if (timer) clearTimeout(timer)
+          resolvePromise(message)
+        }
+      }
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (!this.pending.has(id)) return
+          this.pending.delete(id)
+          resolvePromise({ ok: false, error: '识别超时' })
+        }, timeoutMs)
+      }
+      this.pending.set(id, entry)
       try {
         this.child.stdin.write(`${JSON.stringify({ ...payload, id })}\n`)
       } catch (e) {
         this.pending.delete(id)
-        resolvePromise({ ok: false, error: (e && e.message) || '写入识别引擎失败' })
+        entry.resolve({ ok: false, error: (e && e.message) || '写入识别引擎失败' })
       }
     })
   }

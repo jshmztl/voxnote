@@ -51,7 +51,7 @@ export function buildMeetingDetail(meeting, participants = [], extra = {}) {
   const segmentRows = Array.isArray(extra.segments) ? extra.segments : []
   const eventRows = Array.isArray(extra.events) ? extra.events : []
   const trackStatus = new Map(
-    (Array.isArray(extra.trackStatuses) ? extra.trackStatuses : []).map((item) => [item.assetId, item.status])
+    (Array.isArray(extra.trackStatuses) ? extra.trackStatuses : []).map((item) => [item.assetId, item])
   )
 
   const base = {
@@ -166,7 +166,8 @@ export function buildMeetingDetail(meeting, participants = [], extra = {}) {
     perPerson.get(person.id).push(row)
 
     /* 资产状态：录制中 → 识别中 → 已完成 / 识别失败，看的是真实任务状态 */
-    const state = trackStatus.get(row.id)
+    const track = trackStatus.get(row.id)
+    const state = track ? track.status : ''
     const status = isLive
       ? 'recording'
       : state === 'failed'
@@ -186,6 +187,8 @@ export function buildMeetingDetail(meeting, participants = [], extra = {}) {
       offsetMs: Number(row.offsetMs) || 0,
       durationMs: Number(row.durationMs) || 0,
       status,
+      progress: status === 'processing' ? Number(track && track.progress) || 0 : status === 'uploaded' || status === 'failed' ? 100 : 0,
+      stage: status === 'processing' ? String((track && track.stage) || '') : '',
       key: `recordings/${meeting.id}/${row.pid || person.id}_${Number(row.part) || 1}.webm`,
       size: fmtSize(row.sizeBytes)
     })

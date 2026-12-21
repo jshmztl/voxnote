@@ -16,7 +16,8 @@
 | 能力 | 说明 |
 |---|---|
 | 逐人分轨录音 | 一路音轨一个文件，分片直传、幂等追加、失败退避重传 |
-| 本机实时字幕 | 主持人端 Qwen3-ASR-0.6B 本地模型按人分轨识别：滚动草稿 + 句末定稿，SSE 实时推送给房内所有人（含发言人自己），带发言人姓名头像；模型包由用户按界面提供的地址自行下载后导入（支持 `.gguf` 或整包 `.zip`，校验大小与 SHA-256，约 0.9GB），可删除 |
+| 本机实时字幕 | 主持人端 Qwen3-ASR 本地模型（默认 0.6B，可在设置切换 1.7B）按人分轨识别：滚动草稿 + 句末定稿，SSE 实时推送给房内所有人（含发言人自己），带发言人姓名头像；模型包由用户按界面提供的地址自行下载后导入（支持 `.gguf` 或整包 `.zip`，校验大小与 SHA-256），可删除 |
+| 会后识别 | 与实时字幕同一套 Qwen3-ASR 本地模型（自动策略按电脑硬件：有可用 GPU 且内存 ≥ 8GB 时优先 1.7B，否则优先 0.6B）：主持人客户端下载音轨 → 重采样 16 kHz → 离线能量 VAD 按停顿切句（单句 ≤12 秒）→ 逐句交给 `asr-host` 识别，按采样位置回推起止时间写回时间轴；任务分阶段上报进度与吞吐（下载 / 解码 / 加载模型 / 识别 / 写回），服务端估算整体预计剩余时间，会议详情与时间轴通过 SSE 实时显示百分比、当前阶段、预计剩余时间与正在处理的音轨 |
 | 合流回放 | 多轨按偏移对齐，支持逐人静音、音量、拖动定位 |
 | 时间轴校对 | 定稿锁定、时间微调、批量定稿、撤销重做、快捷键、说话人纠错、词表、修订历史 |
 | 多格式导出 | SRT / ASS / PNG / TXT / Markdown，支持「原文 / 中→英 / 英→中」双语（译文缓存）、逐人拆分、仅导出当前段、7 天导出历史；音频导出支持 MP4（AAC）/ MKV（无损封装）/ WebM（原始分轨）与导出目录 |
@@ -46,13 +47,15 @@
 - 服务端：Node 内置模块 + `node:sqlite`，单进程，无第三方运行时依赖
 - 实时音视频：TRTC（仅用免费额度，不启用云端录制 / 云端 ASR / TRTC 付费 AI 降噪；增强降噪走本地 WASM 模型）
 - 本地 AI：会议纪要、章节与双语翻译走本机 Ollama（`OLLAMA_BASE_URL` / `OLLAMA_MODEL` / `OLLAMA_TIMEOUT_MS` 可配，默认 `qwen2.5:7b`）；模型未启动时纪要提示失败可重试、章节走规则兜底、翻译退回原文导出，不影响录制、字幕与原文导出
-- 实时字幕识别：Qwen3-ASR-0.6B（GGUF Q8_0，Apache-2.0）+ transcribe.cpp v0.6.0 运行时（MIT，CPU / Vulkan GPU 自适应）；
-  sidecar `asr-host.exe` 与运行时 DLL/预热片段随安装包分发（`desktop/resources/asr-runtime/` → 安装包 `resources/asr-runtime/`，约 55MB）；
-  模型文件（`Qwen3-ASR-0.6B-Q8_0.gguf`，850,423,456 字节，sha256 `f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8`）**不再由应用下载**：
-  界面提供官方 / 国内地址（Cloudflare 代理整包 zip `dl.jshmztl.de5.net`、hf-mirror 单文件 GGUF、HuggingFace 官方源），
-  用户浏览器下载后在应用内点「选择模型文件」导入（支持 `.gguf` 或整包 `.zip`），校验大小与 SHA-256 后放到
-  `%APPDATA%/VoxNote/models/asr/qwen3-asr-0.6b/`；历史整包 `voxnote-asr-qwen3-0.6b-q8-v1.zip` 仍托管在 GitHub Release `asr-model-qwen3-0.6b-v1`
-- 会后识别：暂沿用 System.Speech（Windows，二期换本地大模型）
+- 语音识别模型（实时字幕与会后识别共用一套运行时，模型由用户自行下载导入，不随安装包分发）：
+  Qwen3-ASR（GGUF Q8_0，Apache-2.0）+ transcribe.cpp v0.6.0 运行时（MIT，CPU / Vulkan GPU 自适应）；
+  两档模型供自由选择：**Qwen3-ASR-0.6B**（`Qwen3-ASR-0.6B-Q8_0.gguf`，850,423,456 字节，sha256 `f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8`，快、省资源，适合实时字幕）与
+  **Qwen3-ASR-1.7B**（`Qwen3-ASR-1.7B-Q8_0.gguf`，2,185,030,624 字节，sha256 `9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7`，更准确、加载与解码更慢，适合会后识别）；
+  sidecar `asr-host.exe` 与运行时 DLL/预热片段随安装包分发（`desktop/resources/asr-runtime/` → 安装包 `resources/asr-runtime/`，约 55MB）。
+  界面提供官方 / 国内地址（0.6B：Cloudflare 代理整包 zip `dl.jshmztl.de5.net`、hf-mirror、HuggingFace；1.7B：hf-mirror、HuggingFace 单文件 GGUF），
+  用户浏览器下载后在应用内点「选择模型文件」导入（支持 `.gguf` 或含模型的整包 `.zip`），校验大小与 SHA-256 后分别放到
+  `%APPDATA%/VoxNote/models/asr/qwen3-asr-0.6b/` 与 `%APPDATA%/VoxNote/models/asr/qwen3-asr-1.7b/`；历史整包 `voxnote-asr-qwen3-0.6b-q8-v1.zip` 仍托管在 GitHub Release `asr-model-qwen3-0.6b-v1`
+- 会后识别：主持人客户端使用与实时字幕相同的 Qwen3-ASR 本地模型（模型分工在 `active.json` 保存：实时字幕按选择，默认 0.6B；会后识别默认「自动」按电脑硬件调整——通过 Electron `app.getGPUInfo('basic')` 与系统内存检测，有可用 GPU（排除 Microsoft Basic Render / SwiftShader 等软件渲染）且内存 ≥ 8GB 时优先已安装的 1.7B，否则优先 0.6B，没有首选档位时退回另一档）
 
 ### 会中实时字幕链路（v0.1.8 起，v0.1.11 起改为「手动下载 + 导入模型」）
 
@@ -61,6 +64,15 @@
 3. 主进程 `caption-engine.js` 每路独立能量 VAD 切句：说话过程中滚动解码草稿（GPU 约 0.6s 一次 / CPU 约 1.05s 一次），句末静音约 0.5s 或单句满 12s 定稿；`asr-host.exe` 常驻加载模型，GPU（Vulkan）启动时按多档长度预热。
 4. 主持人端串行调用 `POST /v1/meetings/:id/caption-stream`：草稿 → 服务端只广播 `caption_draft`（不落库）；定稿 → 落库并广播 `caption`（带 `draftId`）；空结果 → `caption_discard` 撤稿。
 5. 所有参会者（含发言人自己）通过 SSE 收到草稿并按 `draftId` 原地更新字幕行（带发言人姓名/头像/时间），定稿到达后原地替换为正式字幕；主持人端先把识别文本做简繁转换（OpenCC），词表（`voxnote-glossary` 的「正确词」）作为热词传给模型。
+
+### 会后识别链路（Qwen3-ASR 本地模型）
+
+1. 会议结束时主持人客户端收完剩余分片并调用 `/end`，再调用 `POST /v1/meetings/:id/asr/rerun`；服务端按录音资产建 `asr_jobs` 与逐路 `asr_tracks`，会议状态切为 `processing`。
+2. 主持人桌面端后台 worker（`voxnote-vue/src/data/asrWorker.js`）每 5 秒向 `GET /v1/asr/next` 领一路待识别音轨；没有安装可用模型时不领任务，导入后自动继续。服务端只允许领当前账号主持的会议，超过 10 分钟停在 `running` 的音轨自动放回待处理。
+3. worker 流式下载音轨并上报 `downloading` 进度（0–12%），用 Web Audio `decodeAudioData` 重采样为 16 kHz 单声道（`decoding` 12–15%）；按 300 秒分段编码成 16 kHz 16bit WAV 交给主进程。
+4. 主进程 `post-asr.js` 先做离线能量 VAD 切句（与实时字幕同一套阈值：20ms 帧、开口前保留 300ms、静音 500ms 句末、单句最长 12 秒），再逐句把 PCM 交给常驻 `asr-host.exe` 解码；识别前推送 `loading`（首次加载模型与 GPU 预热），每句识别完推送 `recognizing` 百分比。Qwen3-ASR 不输出时间戳，片段的起止时间由 VAD 切句的采样位置回推；一句里出现多个句末标点时按字数比例拆分。词表「正确词」同样作为热词传入。
+5. worker 把片段加上音轨 `offsetMs` 后调用 `POST /v1/asr/result` 回执，服务端按 `assetId` 替换旧片段并写全文索引；每段进度通过 `POST /v1/asr/progress` 上报（阶段 `starting / downloading / decoding / loading / recognizing / saving`，0–99%，识别阶段附带 `etaSec` 当前音轨预计剩余秒数与 `speed` 吞吐 = 已处理音频秒 / 实际耗时秒），服务端按「已完成音轨 100% + 当前音轨进度」计算整体进度，并用「当前音轨剩余 + 待处理音轨时长 / 当前吞吐」估算整体 `etaSec`，通过 SSE 广播 `asr` 事件（含分轨快照 `tracks`）。
+6. 会议详情页（处理状态卡片、录音资产逐路状态）与时间轴页（顶部识别进度条）通过 SSE `asr` 事件实时刷新，展示总进度、当前阶段、预计剩余时间、正在处理的音轨与识别模型（仅当环境不支持 EventSource 或连接被彻底关闭时才退回 1.5 秒静默轮询）；建连/重连时补拉一次快照，避免错过建连瞬间的进度。当前设备没装模型时会提示去设置导入。全部音轨结束后会议切为 `ready / partial_ready`，随后自动排队调用 Ollama 生成纪要与章节。
 
 ## 目录
 
@@ -197,7 +209,7 @@ cd server && npm test
 - 默认明文 HTTP，公网使用时建议在前置反向代理上启用 HTTPS
 - 多端同时编辑同一段字幕的实时提示尚未实现，冲突以版本号 409 拦截
 - 会议纪要、章节与双语翻译依赖本机运行的 Ollama（默认 `qwen2.5:7b`），未安装或未启动时相关功能降级
-- 会后识别仍使用 Windows `System.Speech`，与实时字幕的 Qwen3-ASR 模型是两套链路
+- 会后识别由主持人客户端执行：主持人设备离线或未安装可用模型时任务会保持等待；1.7B 模型约 2.2GB，首次加载与解码都比 0.6B 慢，CPU 或内存不足 8GB 的电脑会自动优先 0.6B，也可以在设置页固定指定模型
 
 ## 许可
 

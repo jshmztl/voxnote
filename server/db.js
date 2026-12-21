@@ -171,6 +171,10 @@ db.exec(`
     asset_id TEXT NOT NULL,
     status TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
+    progress INTEGER NOT NULL DEFAULT 0,
+    stage TEXT,
+    eta_sec REAL,
+    speed REAL,
     error TEXT,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (job_id, asset_id)
@@ -304,6 +308,22 @@ if (!userColumns.includes('retention_days')) {
 /* 旧库升级：令牌版本号，管理员重置密码后旧登录令牌立即失效 */
 if (!userColumns.includes('token_version')) {
   db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0')
+}
+
+/* 旧库升级：会后识别增加分轨进度与当前阶段，会议详情可展示识别进度 */
+const asrTrackColumns = db.prepare('PRAGMA table_info(asr_tracks)').all().map((col) => col.name)
+if (!asrTrackColumns.includes('progress')) {
+  db.exec('ALTER TABLE asr_tracks ADD COLUMN progress INTEGER NOT NULL DEFAULT 0')
+}
+if (!asrTrackColumns.includes('stage')) {
+  db.exec('ALTER TABLE asr_tracks ADD COLUMN stage TEXT')
+}
+/* 旧库升级：预计剩余时间与识别吞吐（音频秒/墙钟秒），由 worker 上报、服务端汇总 */
+if (!asrTrackColumns.includes('eta_sec')) {
+  db.exec('ALTER TABLE asr_tracks ADD COLUMN eta_sec REAL')
+}
+if (!asrTrackColumns.includes('speed')) {
+  db.exec('ALTER TABLE asr_tracks ADD COLUMN speed REAL')
 }
 
 /* ---------- meta ---------- */
@@ -872,7 +892,9 @@ function rowToJob(row) {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     tracks: db
-      .prepare('SELECT asset_id AS assetId, status, attempts, error FROM asr_tracks WHERE job_id = ? ORDER BY rowid')
+      .prepare(
+        'SELECT asset_id AS assetId, status, attempts, progress, stage, eta_sec AS etaSec, speed, error, updated_at AS updatedAt FROM asr_tracks WHERE job_id = ? ORDER BY rowid'
+      )
       .all(row.id)
   }
 }
@@ -912,7 +934,7 @@ export function createAsrJob(meetingId) {
        VALUES (?, ?, 'queued', ?, 0, 0, ?, ?)`
     ).run(jobId, meetingId, assets.length, now, now)
     const insertTrack = db.prepare(
-      "INSERT INTO asr_tracks (job_id, asset_id, status, attempts, updated_at) VALUES (?, ?, 'pending', 0, ?)"
+      "INSERT INTO asr_tracks (job_id, asset_id, status, attempts, progress, stage, updated_at) VALUES (?, ?, 'pending', 0, 0, 'queued', ?)"
     )
     assets.forEach((asset) => insertTrack.run(jobId, asset.id, now))
     db.exec('COMMIT')
@@ -927,10 +949,9 @@ export function createAsrJob(meetingId) {
 export function claimAsrTrack(userId) {
   const now = Date.now()
   /* worker 崩溃或断网时音轨会停在 running，超过 10 分钟重新放回待处理 */
-  db.prepare("UPDATE asr_tracks SET status = 'pending', updated_at = ? WHERE status = 'running' AND updated_at < ?").run(
-    now,
-    now - 10 * 60 * 1000
-  )
+  db.prepare(
+    "UPDATE asr_tracks SET status = 'pending', progress = 0, stage = 'queued', eta_sec = NULL, speed = NULL, updated_at = ? WHERE status = 'running' AND updated_at < ?"
+  ).run(now, now - 10 * 60 * 1000)
   const row = db
     .prepare(`
       SELECT t.job_id AS jobId, t.asset_id AS assetId, j.meeting_id AS meetingId
@@ -947,11 +968,9 @@ export function claimAsrTrack(userId) {
 
   db.exec('BEGIN')
   try {
-    db.prepare("UPDATE asr_tracks SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE job_id = ? AND asset_id = ?").run(
-      now,
-      row.jobId,
-      row.assetId
-    )
+    db.prepare(
+      "UPDATE asr_tracks SET status = 'running', attempts = attempts + 1, progress = 0, stage = 'starting', eta_sec = NULL, speed = NULL, updated_at = ? WHERE job_id = ? AND asset_id = ?"
+    ).run(now, row.jobId, row.assetId)
     db.prepare("UPDATE asr_jobs SET status = 'running', updated_at = ? WHERE id = ?").run(now, row.jobId)
     db.exec('COMMIT')
   } catch (err) {
@@ -959,6 +978,28 @@ export function claimAsrTrack(userId) {
     throw err
   }
   return row
+}
+
+/* 分轨进度回执：worker 在下载 / 解码 / 识别 / 写回各阶段上报 0-99，完成由 finishAsrTrack 置 100；
+ * etaSec 为当前音轨预计剩余秒数，speed 为识别吞吐（音频秒 / 实际耗时秒），没有传时清空 */
+export function updateAsrProgress(jobId, assetId, { progress, stage, etaSec, speed } = {}) {
+  const job = getAsrJob(jobId)
+  if (!job) return null
+  const track = job.tracks.find((item) => item.assetId === assetId)
+  if (!track || track.status !== 'running') return null
+
+  const allowedStages = ['starting', 'downloading', 'decoding', 'loading', 'recognizing', 'saving']
+  const nextStage = allowedStages.includes(stage) ? stage : 'recognizing'
+  const raw = Number(progress)
+  const nextProgress = Number.isFinite(raw) ? Math.max(0, Math.min(99, Math.round(raw))) : Number(track.progress) || 0
+  const rawEta = etaSec === null || etaSec === undefined || etaSec === '' ? NaN : Number(etaSec)
+  const nextEta = Number.isFinite(rawEta) ? Math.max(0, Math.min(604800, rawEta)) : null
+  const rawSpeed = speed === null || speed === undefined || speed === '' ? NaN : Number(speed)
+  const nextSpeed = Number.isFinite(rawSpeed) && rawSpeed > 0 ? Math.max(0.001, Math.min(1000, rawSpeed)) : null
+  db.prepare(
+    'UPDATE asr_tracks SET progress = ?, stage = ?, eta_sec = ?, speed = ?, updated_at = ? WHERE job_id = ? AND asset_id = ?'
+  ).run(nextProgress, nextStage, nextEta, nextSpeed, Date.now(), String(jobId), String(assetId))
+  return getAsrJob(jobId)
 }
 
 /* 音轨回执：done 或 failed；全部音轨都有结果时把任务收尾 */
@@ -972,7 +1013,10 @@ export function finishAsrTrack(jobId, assetId, { error } = {}) {
   const now = Date.now()
   db.exec('BEGIN')
   try {
-    db.prepare('UPDATE asr_tracks SET status = ?, error = ?, updated_at = ? WHERE job_id = ? AND asset_id = ?').run(
+    db.prepare(
+      'UPDATE asr_tracks SET status = ?, progress = 100, stage = ?, eta_sec = NULL, speed = NULL, error = ?, updated_at = ? WHERE job_id = ? AND asset_id = ?'
+    ).run(
+      failed ? 'failed' : 'done',
       failed ? 'failed' : 'done',
       failed ? String(error || '识别失败').slice(0, 200) : null,
       now,

@@ -2,8 +2,17 @@
  * 桌面壳契约：应用信息 + 窗口控制 + 数据接口（voxnote:api）+ 媒体权限状态 + POC 配置。
  * 数据接口按请求路径复用 server 的 REST 契约，渲染层无需感知 HTTP。
  */
-import { app, BrowserWindow, clipboard, dialog, ipcMain, net, Notification, shell } from 'electron'
-import { createReadStream, createWriteStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, net, Notification, session, shell } from 'electron'
+import {
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
 import { unlink } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { Readable, Transform } from 'node:stream'
@@ -14,10 +23,22 @@ import { getMainWindow, hideMainWindowToTray } from './window.js'
 import { handleApiRequest } from './api.js'
 import { getMediaStatus } from './permissions.js'
 import { getDatabase } from './db.js'
-import { recognizeWaveFile } from './speech.js'
-import { importModelFile, isModelInstalled, modelDir, modelStatus, removeModel, runtimeDir } from './asr-model.js'
+import {
+  ensureHardwareProfile,
+  findModel,
+  importModelFile,
+  isModelInstalled,
+  modelFilePath,
+  modelStatus,
+  removeModel,
+  resolveCaptionModel,
+  resolvePostModel,
+  runtimeDir,
+  setModelPrefs
+} from './asr-model.js'
 import { AsrHost } from './asr-host.js'
 import { CaptionEngine } from './caption-engine.js'
+import { recognizePostAudio } from './post-asr.js'
 import {
   registerShortcuts,
   unregisterShortcuts,
@@ -178,6 +199,158 @@ export function stopCaptionEngineSync() {
   }
 }
 
+/* ---------- 会后识别：Qwen3-ASR 本地模型（与会中字幕共用 asr-host 运行时，独立宿主进程） ---------- */
+let postSession = null
+let postIdleTimer = null
+const POST_IDLE_MS = 120000
+
+function schedulePostIdleStop() {
+  if (postIdleTimer) clearTimeout(postIdleTimer)
+  postIdleTimer = setTimeout(() => {
+    postIdleTimer = null
+    stopPostEngine().catch(() => {})
+  }, POST_IDLE_MS)
+}
+
+async function stopPostEngine() {
+  if (postIdleTimer) {
+    clearTimeout(postIdleTimer)
+    postIdleTimer = null
+  }
+  const current = postSession
+  postSession = null
+  if (!current) return
+  try {
+    await current.host.stop()
+  } catch {
+    /* 忽略 */
+  }
+}
+
+export function stopPostEngineSync() {
+  if (postIdleTimer) {
+    clearTimeout(postIdleTimer)
+    postIdleTimer = null
+  }
+  const current = postSession
+  postSession = null
+  if (!current) return
+  try {
+    current.host.kill()
+  } catch {
+    /* 忽略 */
+  }
+}
+
+async function ensurePostHost(modelId, onWarming) {
+  if (postSession && postSession.modelId === modelId && postSession.host && postSession.host.alive) {
+    return postSession.host
+  }
+  await stopPostEngine()
+  const host = new AsrHost({
+    runtimeDir: runtimeDir(),
+    modelPath: modelFilePath(modelId),
+    logPath: join(app.getPath('userData'), 'logs', 'asr-host-post.log'),
+    device: process.env.VOXNOTE_ASR_DEVICE || 'auto'
+  })
+  host.onExit = () => {
+    if (postSession && postSession.host === host) postSession = null
+  }
+  postSession = { modelId, host }
+  try {
+    await host.start(onWarming)
+  } catch (e) {
+    if (postSession && postSession.host === host) postSession = null
+    await host.stop().catch(() => {})
+    throw e
+  }
+  return host
+}
+
+function toBuffer(value) {
+  if (Buffer.isBuffer(value)) return value
+  if (value instanceof ArrayBuffer) return Buffer.from(new Uint8Array(value))
+  if (ArrayBuffer.isView(value)) return Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+  return Buffer.from(value || [])
+}
+
+/* ---------- 本地缓存统计与清理：Chromium 各类缓存目录 + 历史更新安装包 ----------
+ * 不动账号登录态、localStorage 设置与已导入的语音识别模型（模型在设置页单独管理）。 */
+const CHROMIUM_CACHE_DIRS = [
+  'Cache',
+  'Code Cache',
+  'GPUCache',
+  'GrShaderCache',
+  'GraphiteDawnCache',
+  'DawnGraphiteCache',
+  'DawnWebGPUCache',
+  'ShaderCache',
+  'GPUPersistentCache',
+  'Dictionaries',
+  'Shared Dictionary'
+]
+
+function dirBytes(dir) {
+  let total = 0
+  try {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) total += dirBytes(full)
+      else if (entry.isFile()) {
+        try {
+          total += statSync(full).size
+        } catch {
+          /* 文件被占用或已删除 */
+        }
+      }
+    }
+  } catch {
+    /* 目录不存在 */
+  }
+  return total
+}
+
+function chromiumCacheBytes() {
+  const base = app.getPath('userData')
+  return CHROMIUM_CACHE_DIRS.reduce((sum, name) => sum + dirBytes(join(base, name)), 0)
+}
+
+function updateInstallers() {
+  const dir = join(app.getPath('userData'), 'updates')
+  const list = []
+  try {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !/\.exe$/i.test(entry.name)) continue
+      try {
+        list.push({ path: join(dir, entry.name), size: statSync(join(dir, entry.name)).size })
+      } catch {
+        /* 忽略刚被移走的文件 */
+      }
+    }
+  } catch {
+    /* 目录不存在 */
+  }
+  return list
+}
+
+async function cacheInfo() {
+  let httpCache = 0
+  try {
+    httpCache = await session.defaultSession.getCacheSize()
+  } catch {
+    /* 会话尚未就绪 */
+  }
+  const browserCache = Math.max(Number(httpCache) || 0, chromiumCacheBytes())
+  const installers = updateInstallers()
+  const installerBytes = installers.reduce((sum, item) => sum + item.size, 0)
+  return {
+    sizeBytes: browserCache + installerBytes,
+    browserCache,
+    installerBytes,
+    installerCount: installers.length
+  }
+}
+
 export function registerIpc() {
   ipcMain.handle('app:info', () => ({
     name: app.getName(),
@@ -189,6 +362,43 @@ export function registerIpc() {
     chrome: process.versions.chrome,
     node: process.versions.node
   }))
+
+  ipcMain.handle('cache:info', () => cacheInfo())
+  ipcMain.handle('cache:clear', async () => {
+    const before = await cacheInfo()
+    try {
+      await session.defaultSession.clearCache()
+    } catch {
+      /* 忽略清理失败，后面继续删目录 */
+    }
+    try {
+      await session.defaultSession.clearStorageData({ storages: ['cachestorage', 'shadercache'] })
+    } catch {
+      /* 忽略 */
+    }
+    const base = app.getPath('userData')
+    for (const name of CHROMIUM_CACHE_DIRS) {
+      try {
+        rmSync(join(base, name), { recursive: true, force: true })
+      } catch {
+        /* 正在占用的缓存文件下次再清 */
+      }
+    }
+    for (const item of updateInstallers()) {
+      try {
+        rmSync(item.path, { force: true })
+      } catch {
+        /* 安装包被占用时跳过 */
+      }
+    }
+    const after = await cacheInfo()
+    return {
+      ok: true,
+      beforeBytes: before.sizeBytes,
+      afterBytes: after.sizeBytes,
+      clearedBytes: Math.max(0, before.sizeBytes - after.sizeBytes)
+    }
+  })
 
   ipcMain.handle('voxnote:api', (_event, payload) => handleApiRequest(payload || {}))
 
@@ -409,17 +619,29 @@ export function registerIpc() {
     return true
   })
 
-  /* ---------- 会中实时字幕：Qwen3-ASR-0.6B 本地模型（应用不下载；界面给官方/国内地址，用户下载后自行导入，可删除） ---------- */
-  ipcMain.handle('captions:model-status', () => modelStatus())
+  /* ---------- 语音识别模型管理（Qwen3-ASR 0.6B / 1.7B，应用不下载；界面给地址，用户下载后自行导入，可删除） ---------- */
+  const modelStatusReady = async () => {
+    await ensureHardwareProfile()
+    return modelStatus()
+  }
+  ipcMain.handle('captions:model-status', modelStatusReady)
+  ipcMain.handle('asr:model-status', modelStatusReady)
 
-  /* 选择并导入模型文件（.gguf 或整包 .zip：自动取出其中的 GGUF，校验大小与 SHA-256 后放进用户模型目录）；
+  /* 选择并导入模型文件（.gguf 或整包 .zip：自动取出其中的 GGUF，校验大小与 SHA-256 后放进对应模型目录）；
    * presetPath 仅供自动化测试直接传文件路径，界面调用时不传参、弹系统文件选择框 */
-  ipcMain.handle('captions:model-import', async (_event, presetPath) => {
+  ipcMain.handle('captions:model-import', async (_event, modelId, presetPath) => {
+    let targetId = findModel(modelId) ? modelId : resolveCaptionModel().id
     let filePath = typeof presetPath === 'string' && presetPath ? presetPath : ''
+    /* 兼容旧调用：第二个参数位置直接传了文件路径 */
+    if (!findModel(modelId) && typeof modelId === 'string' && modelId) {
+      filePath = modelId
+    }
+    const model = findModel(targetId)
+    if (!model) return { canceled: false, ok: false, error: '未知的语音识别模型', status: modelStatus() }
     if (!filePath) {
       const win = getMainWindow()
       const result = await dialog.showOpenDialog(win, {
-        title: '选择语音识别模型文件',
+        title: `选择 ${model.displayName} 模型文件`,
         buttonLabel: '导入',
         properties: ['openFile'],
         filters: [{ name: '模型文件 (*.gguf; *.zip)', extensions: ['gguf', 'zip'] }]
@@ -427,27 +649,80 @@ export function registerIpc() {
       if (result.canceled || !result.filePaths || !result.filePaths.length) return { canceled: true }
       filePath = result.filePaths[0]
     }
+    await ensureHardwareProfile()
     /* 导入前停掉正在运行的识别引擎，避免替换它正在加载的模型 */
     await stopCaptionEngine()
+    await stopPostEngine()
     try {
-      const res = await importModelFile(filePath)
-      return { canceled: false, ...res, status: modelStatus() }
+      const res = await importModelFile(filePath, model.id)
+      return { canceled: false, modelId: model.id, ...res, status: modelStatus() }
     } catch (e) {
-      return { canceled: false, ok: false, error: (e && e.message) || String(e), status: modelStatus() }
+      return { canceled: false, modelId: model.id, ok: false, error: (e && e.message) || String(e), status: modelStatus() }
     }
   })
 
-  ipcMain.handle('captions:model-remove', async () => {
+  ipcMain.handle('captions:model-remove', async (_event, modelId) => {
+    const target = findModel(modelId) || resolveCaptionModel()
+    await ensureHardwareProfile()
     await stopCaptionEngine()
-    return removeModel()
+    await stopPostEngine()
+    return removeModel(target.id)
   })
 
-  /* 启动识别引擎：校验模型已安装 → 起 sidecar（加载 + GPU 预热）→ 等 ready 后返回；
+  /* 切换模型分工：captionModelId = 实时字幕模型；postModelId = 会后识别模型（'auto' 优先高精度） */
+  ipcMain.handle('captions:model-select', async (_event, selection) => {
+    await ensureHardwareProfile()
+    const patch = {}
+    if (selection && selection.captionModelId !== undefined) {
+      const model = findModel(selection.captionModelId)
+      if (!model) throw new Error('未知的语音识别模型')
+      if (!isModelInstalled(model.id)) throw new Error(`请先导入 ${model.displayName} 模型`)
+      patch.captionModelId = model.id
+    }
+    if (selection && selection.postModelId !== undefined) {
+      if (selection.postModelId === 'auto') {
+        patch.postModelId = 'auto'
+      } else {
+        const model = findModel(selection.postModelId)
+        if (!model) throw new Error('未知的语音识别模型')
+        if (!isModelInstalled(model.id)) throw new Error(`请先导入 ${model.displayName} 模型`)
+        patch.postModelId = model.id
+      }
+    }
+    const switchingCaption =
+      patch.captionModelId !== undefined &&
+      captionSession &&
+      captionSession.modelId &&
+      captionSession.modelId !== patch.captionModelId
+    setModelPrefs(patch)
+    if (switchingCaption) {
+      const sender = captionSession.sender
+      await stopCaptionEngine()
+      try {
+        if (sender && !sender.isDestroyed()) {
+          sender.send('captions:event', {
+            type: 'status',
+            state: 'error',
+            message: '已切换语音识别模型，请重新开启实时字幕'
+          })
+        }
+      } catch {
+        /* 窗口已关闭时忽略 */
+      }
+    }
+    return modelStatus()
+  })
+
+  /* 启动实时字幕引擎：校验实时字幕模型已安装 → 起 sidecar（加载 + GPU 预热）→ 等 ready 后返回；
    * 阶段与结果通过 captions:event（status/draft/final/discard）推回渲染层 */
   ipcMain.handle('captions:start', async (event, options) => {
-    if (!isModelInstalled()) throw new Error('尚未下载语音识别模型，请先下载（约 0.9GB）')
-    if (captionSession && captionSession.host && captionSession.host.alive) {
-      return { ok: true, already: true, ...captionInfo(captionSession.host) }
+    const model = resolveCaptionModel()
+    if (!isModelInstalled(model.id)) {
+      const sizeText = (model.sizeBytes / 1024 / 1024).toFixed(1)
+      throw new Error(`尚未安装语音识别模型 ${model.displayName}（约 ${sizeText} MB），请先下载并导入`)
+    }
+    if (captionSession && captionSession.host && captionSession.host.alive && captionSession.modelId === model.id) {
+      return { ok: true, already: true, ...captionInfo(captionSession.host), modelId: model.id, modelName: model.displayName }
     }
     await stopCaptionEngine()
     const sender = event.sender
@@ -461,11 +736,11 @@ export function registerIpc() {
     const logPath = join(app.getPath('userData'), 'logs', 'asr-host.log')
     const host = new AsrHost({
       runtimeDir: runtimeDir(),
-      modelDir: modelDir(),
+      modelPath: modelFilePath(model.id),
       logPath,
       device: process.env.VOXNOTE_ASR_DEVICE || 'auto'
     })
-    send({ type: 'status', state: 'starting', message: '正在加载语音识别模型…' })
+    send({ type: 'status', state: 'starting', message: `正在加载 ${model.displayName} 模型…` })
     host.onExit = (code) => {
       if (captionSession && captionSession.host === host) {
         const current = captionSession
@@ -500,10 +775,10 @@ export function registerIpc() {
       onEvent: (payload) => send(payload),
       onLog: (line) => console.warn(line)
     })
-    captionSession = { host, engine, sender }
+    captionSession = { host, engine, sender, modelId: model.id }
     const info = captionInfo(host)
     send({ type: 'status', state: 'ready', ...info })
-    return { ok: true, ...info }
+    return { ok: true, ...info, modelId: model.id, modelName: model.displayName }
   })
 
   ipcMain.handle('captions:stop', async () => {
@@ -521,10 +796,47 @@ export function registerIpc() {
     }
   })
 
-  /* 会后识别：渲染层把重采样好的 16 kHz WAV 交过来，主进程调离线引擎逐句识别 */
-  ipcMain.handle('asr:recognize', (_event, buffer, options) =>
-    recognizeWaveFile(buffer, { sampleRate: Number((options && options.sampleRate) || 16000) })
-  )
+  /* 会后识别：渲染层把重采样好的 16 kHz WAV 交过来，主进程用 Qwen3-ASR 本地模型离线 VAD 切句识别；
+   * 阶段与进度通过 asr:progress 推回渲染层（loading / recognizing），worker 再上报服务端展示 */
+  ipcMain.handle('asr:recognize', async (event, buffer, options) => {
+    const requested = findModel(options && options.modelId)
+    const model = requested || resolvePostModel()
+    if (!model) throw new Error('尚未安装会后识别模型，请到「设置 → 语音识别模型」下载并导入')
+    if (!isModelInstalled(model.id)) {
+      const sizeText = (model.sizeBytes / 1024 / 1024).toFixed(1)
+      throw new Error(`尚未安装 ${model.displayName}（约 ${sizeText} MB），请到「设置 → 语音识别模型」下载并导入`)
+    }
+    const requestId = String((options && options.requestId) || randomUUID())
+    const sender = event.sender
+    const emit = (payload) => {
+      try {
+        if (sender && !sender.isDestroyed()) sender.send('asr:progress', { requestId, modelId: model.id, ...payload })
+      } catch {
+        /* 窗口关闭后忽略 */
+      }
+    }
+    const wav = toBuffer(buffer)
+    /* 本次识别期间不能让空闲回收把模型停掉 */
+    if (postIdleTimer) {
+      clearTimeout(postIdleTimer)
+      postIdleTimer = null
+    }
+    emit({ phase: 'loading', percent: 0 })
+    try {
+      const host = await ensurePostHost(model.id, (warming) => {
+        emit({ phase: 'loading', step: warming.step, total: warming.total, percent: 0 })
+      })
+      const result = await recognizePostAudio({
+        host,
+        wavBuffer: wav,
+        vocabulary: options && Array.isArray(options.vocabulary) ? options.vocabulary : [],
+        onProgress: (payload) => emit(payload)
+      })
+      return { ...result, engine: 'qwen3-asr', modelId: model.id, modelName: model.displayName }
+    } finally {
+      schedulePostIdleStop()
+    }
+  })
 
   /* 诊断结果落盘是可选项：只有显式给了路径才写，默认仍然只在页面内展示 */
   ipcMain.handle('poc:report', (_event, report) => {

@@ -14,6 +14,7 @@ import { createObsBridge } from '../data/obsBridge'
 import { createEnhancedMic, normalizeDenoiseMode, DENOISE_LABELS, DENOISE_MODES } from '../data/denoise'
 import { recordDiagnostic } from '../data/diagnostics'
 import { avatarColor, fmtMeetingNo, inviteUrl } from '../utils/meeting'
+import { effectivePostModel } from '../utils/asr'
 import { copyText } from '../utils/clipboard'
 import { playTestTone } from '../utils/audio'
 import { qrSvg } from '../utils/qrcode'
@@ -172,12 +173,22 @@ const seenCaptions = new Set()
 let captionPostChain = Promise.resolve()
 let captionEventOff = null
 let captionModelOff = null
-/* 语音识别模型（Qwen3-ASR-0.6B，约 0.9GB）：首次开启实时字幕时下载，可在设置页删除 */
+/* 语音识别模型（Qwen3-ASR 0.6B / 1.7B）：首次开启实时字幕时引导导入，可在设置页切换或删除 */
 const captionModelOpen = ref(false)
-const captionModel = ref({ installed: false, importing: false, sizeBytes: 0, sources: [] })
+const captionModel = ref({ captionModelId: '', effectiveCaptionId: '', models: [] })
 const captionModelProgress = ref(null)
 const captionModelError = ref('')
 const captionModelBusy = ref(false)
+/* 当前实时字幕所用的模型（未安装时也返回该模型对象，用于展示大小与下载地址） */
+const captionTarget = computed(() => {
+  const status = captionModel.value || {}
+  const list = status.models || []
+  const id = status.effectiveCaptionId || status.captionModelId
+  return (
+    list.find((item) => item.id === id) ||
+    list[0] || { id: '', displayName: 'Qwen3-ASR-0.6B', installed: false, sizeBytes: 850423456, fileName: 'Qwen3-ASR-0.6B-Q8_0.gguf', sources: [] }
+  )
+})
 const captionEngineState = ref({ state: 'idle', message: '' })
 /* 主持人端字幕音频采集：pid -> { ctx, source, processor, sink, stream, ... } */
 const captionTaps = new Map()
@@ -1060,8 +1071,8 @@ async function load() {
     if (captions.value) {
       if (isHost.value && window.voxnote && window.voxnote.captions) {
         const modelInfo = await window.voxnote.captions.modelStatus().catch(() => null)
-        if (modelInfo) captionModel.value = { ...captionModel.value, ...modelInfo }
-        if (modelInfo && modelInfo.installed) {
+        if (modelInfo) captionModel.value = modelInfo
+        if (modelInfo && captionTarget.value.installed) {
           await startCaptionFeed()
         } else {
           /* 会前勾选了字幕但本机还没有模型：引导下载，下载完成后自动开启 */
@@ -2026,7 +2037,7 @@ function togglePauseRecording() {
   }
 }
 
-/* ---------- 实时字幕：模型下载引导 + 主持人端识别（Qwen3-ASR-0.6B 本地模型） ---------- */
+/* ---------- 实时字幕：模型下载引导 + 主持人端识别（Qwen3-ASR 本地模型，0.6B / 1.7B） ---------- */
 
 function formatModelSize(bytes) {
   const n = Number(bytes) || 0
@@ -2043,7 +2054,7 @@ function formatModelSpeed(bytesPerSec) {
 
 const captionModelImporting = computed(() => {
   const p = captionModelProgress.value
-  if (captionModel.value.importing) return true
+  if (captionTarget.value.importing) return true
   return Boolean(p && ['preparing', 'extracting', 'importing', 'verifying'].includes(p.phase))
 })
 
@@ -2075,7 +2086,7 @@ const captionModelStatusText = computed(() => {
 async function refreshCaptionModel() {
   if (!window.voxnote || !window.voxnote.captions) return
   const status = await window.voxnote.captions.modelStatus().catch(() => null)
-  if (status) captionModel.value = { ...captionModel.value, ...status }
+  if (status) captionModel.value = status
 }
 
 function bindCaptionModelEvents() {
@@ -2107,9 +2118,9 @@ async function importCaptionModel() {
   captionModelBusy.value = true
   bindCaptionModelEvents()
   try {
-    const result = await window.voxnote.captions.importModel()
+    const result = await window.voxnote.captions.importModel(captionTarget.value.id)
     if (!result || result.canceled) return
-    if (result.status) captionModel.value = { ...captionModel.value, ...result.status }
+    if (result.status) captionModel.value = result.status
     if (result.ok === false) captionModelError.value = result.error || '导入失败'
   } catch (e) {
     captionModelError.value = (e && e.message) || '导入失败'
@@ -2508,8 +2519,8 @@ async function setCaptions(next) {
   if (!isHost.value) return
   if (next) {
     const status = await window.voxnote.captions.modelStatus().catch(() => null)
-    if (status) captionModel.value = { ...captionModel.value, ...status }
-    if (!status || !status.installed) {
+    if (status) captionModel.value = status
+    if (!status || !captionTarget.value.installed) {
       /* 首次开启/模型已被删除：先引导下载，下载完成后自动开启字幕 */
       captions.value = false
       captionModelError.value = ''
@@ -2737,7 +2748,17 @@ async function endMeeting() {
     /* 录音资产都在服务端，结束后直接把会后识别任务排上，由主持人这台设备领任务 */
     try {
       await API.rerunAsr(current.id)
-      showToast({ message: '会议已结束，会后识别已排队', tone: 'success' })
+      let postReady = true
+      if (window.voxnote && window.voxnote.asr && window.voxnote.asr.modelStatus) {
+        const status = await window.voxnote.asr.modelStatus().catch(() => null)
+        postReady = Boolean(effectivePostModel(status))
+      }
+      showToast({
+        message: postReady
+          ? '会议已结束，会后识别已排队'
+          : '会议已结束；尚未安装会后识别模型，请到「设置 → 语音识别模型」导入后自动继续',
+        tone: postReady ? 'success' : 'warning'
+      })
     } catch (e) {
       showToast({ message: '会议已结束，录音与文字稿已保存', tone: 'success' })
     }
@@ -3173,11 +3194,12 @@ onBeforeUnmount(() => {
       <h3 class="modal-title">开启实时字幕需要先导入语音识别模型</h3>
     </template>
     <p class="modal-note">
-      实时字幕由主持人电脑上的本地模型 Qwen3-ASR-0.6B 识别，所有参会者都能实时看到带发言人姓名的字幕。
-      模型文件约 {{ formatModelSize(captionModel.sizeBytes || 850423456) }}（{{ captionModel.fileName || 'Qwen3-ASR-0.6B-Q8_0.gguf' }}）。
-      应用不再内置下载：请复制下面任一地址到浏览器下载（推荐第一个国内加速地址），下载后点「选择模型文件」导入，应用会自动校验并放到模型目录，导入成功后自动开启字幕。
+      实时字幕由主持人电脑上的本地模型 {{ captionTarget.displayName }} 识别，所有参会者都能实时看到带发言人姓名的字幕。
+      模型文件约 {{ formatModelSize(captionTarget.sizeBytes || 850423456) }}（{{ captionTarget.fileName || 'Qwen3-ASR-0.6B-Q8_0.gguf' }}）。
+      应用不内置模型：请复制下面任一地址到浏览器下载（推荐第一个国内加速地址），下载后点「选择模型文件」导入，应用会自动校验并放到模型目录，导入成功后自动开启字幕。
+      如需更高精度的 Qwen3-ASR-1.7B，可在「设置 → 语音识别模型」导入并设为实时字幕模型。
     </p>
-    <AsrModelSources :sources="captionModel.sources || []" />
+    <AsrModelSources :sources="captionTarget.sources || []" />
     <div v-if="captionModelImporting" class="caption-model-progress">
       <div class="update-progress-track">
         <div class="update-progress-bar" :style="{ width: `${captionModelPercent}%` }" />

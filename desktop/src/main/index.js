@@ -2,7 +2,8 @@
 import { app, Menu, session } from 'electron'
 import { appendFileSync } from 'node:fs'
 import { createMainWindow, getMainWindow, isDevRuntimeMode } from './window.js'
-import { registerIpc, stopCaptionEngineSync } from './ipc.js'
+import { registerIpc, stopCaptionEngineSync, stopPostEngineSync } from './ipc.js'
+import { ensureHardwareProfile } from './asr-model.js'
 import { initDatabase, closeDatabase } from './db.js'
 import { registerAppScheme, serveAppProtocol } from './protocol.js'
 import { configurePermissions } from './permissions.js'
@@ -70,6 +71,8 @@ if (!hasLock) {
     configurePermissions()
     initDatabase()
     registerIpc()
+    /* 后台检测一次 GPU / 内存，供会后识别「自动」策略选择 0.6B 或 1.7B，不阻塞窗口创建 */
+    ensureHardwareProfile().catch(() => {})
     createMainWindow()
     attachMainWindowHooks()
 
@@ -93,6 +96,7 @@ if (!hasLock) {
   app.on('will-quit', () => {
     shutdownShell()
     stopCaptionEngineSync()
+    stopPostEngineSync()
     stopServer()
     closeDatabase()
   })

@@ -196,8 +196,45 @@ async function testObsConnectionClick() {
   }
 }
 
-function clearCache() {
-  showToast({ message: '已清理 128 MB 本地缓存', tone: 'success' })
+/* 本地缓存：Chromium 网页缓存 + 历史更新安装包，进入设置页时统计真实大小，清理后刷新 */
+const cacheInfo = ref(null)
+const cacheBusy = ref(false)
+const cacheText = computed(() => {
+  if (!window.voxnote || !window.voxnote.cache) return '网页版无需清理'
+  if (!cacheInfo.value) return '正在统计…'
+  const info = cacheInfo.value
+  const parts = [`网页缓存 ${formatBytes(info.browserCache || 0)}`]
+  if (info.installerBytes > 0) {
+    parts.push(`历史更新安装包 ${formatBytes(info.installerBytes)}（${info.installerCount || 0} 个）`)
+  }
+  return `当前占用 ${formatBytes(info.sizeBytes || 0)}（${parts.join(' · ')}）`
+})
+
+async function refreshCache() {
+  if (!window.voxnote || !window.voxnote.cache) {
+    cacheInfo.value = null
+    return
+  }
+  cacheInfo.value = await window.voxnote.cache.info().catch(() => null)
+}
+
+async function clearCache() {
+  if (cacheBusy.value) return
+  if (!window.voxnote || !window.voxnote.cache) {
+    showToast({ message: '网页版无需清理本地缓存', tone: 'info' })
+    return
+  }
+  cacheBusy.value = true
+  try {
+    const result = await window.voxnote.cache.clear()
+    await refreshCache()
+    const cleared = result && result.clearedBytes ? formatBytes(result.clearedBytes) : ''
+    showToast({ message: cleared ? `已清理本地缓存 ${cleared}` : '本地缓存已清理', tone: 'success' })
+  } catch (e) {
+    showToast({ message: `清理失败：${(e && e.message) || e}`, tone: 'error' })
+  } finally {
+    cacheBusy.value = false
+  }
 }
 
 /* 检查更新：桌面端并发读取 GitHub / Cloudflare 代理 / 自建服务的 update.json，有新版可下载安装；网页版随服务端发布 */
@@ -264,30 +301,64 @@ onBeforeUnmount(() => {
   offUpdateProgress = null
 })
 
-/* ---------- 语音识别模型（Qwen3-ASR-0.6B，本地实时字幕用；应用不下载，给官方/国内地址自行下载后导入，可删除） ---------- */
-const asrModel = ref({ installed: false, importing: false, sizeBytes: 0, sources: [] })
+/* ---------- 语音识别模型（Qwen3-ASR 0.6B / 1.7B；应用不下载，自行下载后导入，可自由选择分工） ---------- */
+const asrStatus = ref({
+  captionModelId: '',
+  postModelId: 'auto',
+  effectiveCaptionId: '',
+  effectivePostId: '',
+  hardware: null,
+  models: []
+})
 const asrProgress = ref(null)
-const asrModelBusy = ref(false)
+/* '' | modelId | 'select' */
+const asrModelBusy = ref('')
 const asrModelError = ref('')
 let offAsrProgress = null
 
-const asrImporting = computed(() => {
-  const p = asrProgress.value
-  if (asrModel.value.importing) return true
-  return Boolean(p && ['preparing', 'extracting', 'importing', 'verifying'].includes(p.phase))
+const asrModels = computed(() => asrStatus.value.models || [])
+const captionModelName = computed(() => {
+  const model = asrModels.value.find((item) => item.id === asrStatus.value.effectiveCaptionId)
+  if (!model) return '未安装'
+  return model.installed ? model.displayName : `${model.displayName}（未安装）`
+})
+const effectivePostLabel = computed(() => {
+  const model = asrModels.value.find((item) => item.id === asrStatus.value.effectivePostId && item.installed)
+  return model ? model.displayName : '未安装可用模型'
+})
+const postPreferenceLabel = computed(() => {
+  if (asrStatus.value.postModelId === 'auto') {
+    const hw = asrStatus.value.hardware
+    if (!hw || hw.pending) return '自动：按电脑硬件选择（优先标准 0.6B）'
+    if (hw.preferModelId === 'qwen3-asr-1.7b') {
+      const gpu = hw.gpuName ? `（${hw.gpuName}）` : ''
+      return `自动：检测到可用 GPU${gpu} · ${hw.memoryGb} GB 内存，优先高精度 1.7B`
+    }
+    return `自动：${hw.reason}，优先标准 0.6B`
+  }
+  const model = asrModels.value.find((item) => item.id === asrStatus.value.postModelId)
+  return model ? `固定使用 ${model.displayName}` : '自动'
 })
 
-const asrPercent = computed(() => {
+function isImportingModel(model) {
   const p = asrProgress.value
-  if (!p) return 0
+  if (model.importing) return true
+  return Boolean(
+    p && p.modelId === model.id && ['preparing', 'extracting', 'importing', 'verifying'].includes(p.phase)
+  )
+}
+
+function modelPercent(model) {
+  const p = asrProgress.value
+  if (!p || p.modelId !== model.id) return 0
   if (typeof p.percent === 'number' && Number.isFinite(p.percent)) return Math.max(0, Math.min(100, p.percent))
   if (p.phase === 'verifying' || p.phase === 'extracting' || p.phase === 'done') return 100
   return 0
-})
+}
 
-const asrProgressText = computed(() => {
+function modelProgressText(model) {
   const p = asrProgress.value
-  if (!p) return ''
+  if (!p || p.modelId !== model.id) return ''
   if (p.phase === 'preparing') return '正在准备导入…'
   if (p.phase === 'extracting') return '正在从压缩包中提取模型文件…'
   if (p.phase === 'importing') {
@@ -299,58 +370,90 @@ const asrProgressText = computed(() => {
   }
   if (p.phase === 'verifying') return '正在校验模型文件（SHA-256）…'
   if (p.phase === 'failed') return `导入失败：${p.message || ''}`
-  if (p.phase === 'done') return '语音识别模型已导入'
+  if (p.phase === 'done') return '模型已导入'
   return p.message || ''
-})
+}
 
 async function refreshAsrModel() {
   if (!window.voxnote || !window.voxnote.captions) return
   const status = await window.voxnote.captions.modelStatus().catch(() => null)
-  if (status) asrModel.value = { ...asrModel.value, ...status }
+  if (status) asrStatus.value = status
 }
 
 /* 选择用户自行下载的模型文件（.gguf 单文件，或整包 .zip）导入 */
-async function importAsrModel() {
+async function importAsrModel(model) {
   if (!window.voxnote || !window.voxnote.captions || asrModelBusy.value) return
   asrModelError.value = ''
-  asrModelBusy.value = true
+  asrModelBusy.value = model.id
   try {
-    const result = await window.voxnote.captions.importModel()
+    const result = await window.voxnote.captions.importModel(model.id)
     if (!result || result.canceled) return
-    if (result.status) asrModel.value = { ...asrModel.value, ...result.status }
+    if (result.status) asrStatus.value = result.status
     if (result.ok === false) asrModelError.value = result.error || '导入失败'
+    else if (result.ok) showToast({ message: `${model.displayName} 模型已导入`, tone: 'success' })
   } catch (e) {
     asrModelError.value = (e && e.message) || '导入失败'
   } finally {
-    asrModelBusy.value = false
+    asrModelBusy.value = ''
   }
 }
 
-async function removeAsrModel() {
-  if (!window.voxnote || !window.voxnote.captions) return
-  asrModelBusy.value = true
+async function removeAsrModel(model) {
+  if (!window.voxnote || !window.voxnote.captions || asrModelBusy.value) return
+  asrModelBusy.value = model.id
   asrModelError.value = ''
   try {
-    const status = await window.voxnote.captions.removeModel()
-    asrModel.value = { ...asrModel.value, ...(status || { installed: false }) }
+    const status = await window.voxnote.captions.removeModel(model.id)
+    if (status) asrStatus.value = status
     asrProgress.value = null
-    showToast({ message: '语音识别模型已删除，再次开启实时字幕时需要重新导入', tone: 'success' })
+    showToast({ message: `${model.displayName} 模型已删除`, tone: 'success' })
   } catch (e) {
     showToast({ message: `删除失败：${(e && e.message) || e}`, tone: 'error' })
   } finally {
-    asrModelBusy.value = false
+    asrModelBusy.value = ''
   }
+}
+
+async function selectAsrModel(patch, message) {
+  if (!window.voxnote || !window.voxnote.captions || !window.voxnote.captions.selectModel || asrModelBusy.value) return
+  asrModelBusy.value = 'select'
+  asrModelError.value = ''
+  try {
+    const status = await window.voxnote.captions.selectModel(patch)
+    if (status) asrStatus.value = status
+    if (message) showToast({ message, tone: 'success' })
+  } catch (e) {
+    showToast({ message: (e && e.message) || '切换失败', tone: 'error' })
+  } finally {
+    asrModelBusy.value = ''
+  }
+}
+
+function setCaptionModel(model) {
+  selectAsrModel({ captionModelId: model.id }, `实时字幕模型已切换为 ${model.displayName}`)
+}
+
+function setPostModel(model) {
+  selectAsrModel({ postModelId: model.id }, `会后识别模型已设为 ${model.displayName}`)
+}
+
+function setPostAuto() {
+  selectAsrModel({ postModelId: 'auto' }, '会后识别已恢复自动选择（按电脑硬件调整）')
 }
 
 onMounted(() => {
   refreshAsrModel()
+  refreshCache()
   if (window.voxnote && window.voxnote.captions && window.voxnote.captions.onModelProgress) {
     offAsrProgress = window.voxnote.captions.onModelProgress((payload) => {
       asrProgress.value = payload
       if (payload && payload.phase === 'done') {
-        refreshAsrModel().then(() => showToast({ message: '语音识别模型已就绪', tone: 'success' }))
+        refreshAsrModel()
       }
-      if (payload && payload.phase === 'failed') refreshAsrModel()
+      if (payload && payload.phase === 'failed') {
+        asrModelError.value = payload.message || '导入失败'
+        refreshAsrModel()
+      }
     })
   }
 })
@@ -611,40 +714,131 @@ function openPolicy(name) {
       <div class="card-head">
         <h2>语音识别模型</h2>
       </div>
+      <p class="obs-tip">
+        模型文件不随安装包分发，可按需自行下载导入：<strong>Qwen3-ASR-0.6B</strong> 速度快、占用低，适合实时字幕；
+        <strong>Qwen3-ASR-1.7B</strong> 识别更准确，适合会后识别。两个模型可同时保留，按需分工。
+      </p>
       <div class="settings-row">
-        <div class="settings-label">实时字幕模型（Qwen3-ASR-0.6B）</div>
-        <div class="settings-control">
-          <FpTag :type="asrModel.installed ? 'success' : asrImporting ? 'warning' : undefined" size="sm">
-            {{ asrModel.installed ? '已安装' : asrImporting ? `导入中 ${asrPercent.toFixed(0)}%` : '未安装' }}
-          </FpTag>
+        <div class="settings-label">当前分工</div>
+        <div class="settings-control asr-assignment">
+          <FpTag type="success" size="sm">实时字幕 · {{ captionModelName }}</FpTag>
+          <FpTag type="success" size="sm">会后识别 · {{ effectivePostLabel }}</FpTag>
         </div>
       </div>
-      <div v-if="asrImporting" class="update-progress">
-        <div class="update-progress-track">
-          <div class="update-progress-bar" :style="{ width: `${asrPercent}%` }" />
+      <div class="asr-model-list">
+        <div
+          v-for="model in asrModels"
+          :key="model.id"
+          class="asr-model-card"
+          :class="{
+            active:
+              model.id === asrStatus.effectiveCaptionId || model.id === asrStatus.effectivePostId
+          }"
+        >
+          <div class="asr-model-head">
+            <div class="asr-model-title">
+              <strong>{{ model.displayName }}</strong>
+              <FpTag size="sm">{{ model.badge }}</FpTag>
+              <FpTag
+                size="sm"
+                :type="model.installed ? 'success' : isImportingModel(model) ? 'warning' : undefined"
+              >
+                {{
+                  model.installed
+                    ? '已安装'
+                    : isImportingModel(model)
+                      ? `导入中 ${modelPercent(model).toFixed(0)}%`
+                      : '未安装'
+                }}
+              </FpTag>
+            </div>
+            <span class="asr-model-size">约 {{ formatBytes(model.sizeBytes) }} · {{ model.fileName }}</span>
+          </div>
+          <p class="asr-model-desc">{{ model.description }}</p>
+          <div class="asr-model-roles">
+            <span v-if="model.id === asrStatus.effectiveCaptionId" class="asr-role-tag">
+              {{ model.installed ? '实时字幕使用中' : '实时字幕待安装' }}
+            </span>
+            <span v-if="model.id === asrStatus.postModelId" class="asr-role-tag">会后识别指定使用</span>
+            <span
+              v-if="asrStatus.postModelId === 'auto' && model.id === asrStatus.effectivePostId"
+              class="asr-role-tag"
+            >
+              会后识别自动选用
+            </span>
+          </div>
+          <div v-if="isImportingModel(model)" class="update-progress">
+            <div class="update-progress-track">
+              <div class="update-progress-bar" :style="{ width: `${modelPercent(model)}%` }" />
+            </div>
+            <div class="update-progress-text">{{ modelProgressText(model) }}</div>
+          </div>
+          <template v-if="!model.installed">
+            <p class="obs-tip">
+              复制下面任一地址到浏览器下载，下载完成后点「选择模型文件」导入，应用会自动校验大小与
+              SHA-256；含模型的整包 zip 也可直接导入。
+            </p>
+            <AsrModelSources :sources="model.sources || []" />
+          </template>
+          <div class="asr-model-actions">
+            <template v-if="model.installed">
+              <FpButton
+                size="sm"
+                variant="glass"
+                :disabled="model.id === asrStatus.captionModelId || asrModelBusy === 'select'"
+                @click="setCaptionModel(model)"
+              >
+                {{ model.id === asrStatus.captionModelId ? '当前实时字幕模型' : '用于实时字幕' }}
+              </FpButton>
+              <FpButton
+                size="sm"
+                variant="glass"
+                :disabled="model.id === asrStatus.postModelId || asrModelBusy === 'select'"
+                @click="setPostModel(model)"
+              >
+                {{ model.id === asrStatus.postModelId ? '当前会后识别模型' : '用于会后识别' }}
+              </FpButton>
+              <FpButton
+                size="sm"
+                variant="ghost"
+                :loading="asrModelBusy === model.id"
+                @click="removeAsrModel(model)"
+              >
+                删除模型
+              </FpButton>
+            </template>
+            <FpButton
+              v-else
+              size="sm"
+              variant="primary"
+              :loading="asrModelBusy === model.id || isImportingModel(model)"
+              @click="importAsrModel(model)"
+            >
+              <Icon name="upload" :size="14" />选择模型文件
+            </FpButton>
+          </div>
         </div>
-        <div class="update-progress-text">{{ asrProgressText }}</div>
       </div>
       <p v-if="asrModelError" class="obs-test fail">{{ asrModelError }}</p>
-      <template v-if="!asrModel.installed">
-        <p class="obs-tip">
-          应用不再内置下载模型（约 {{ formatBytes(asrModel.sizeBytes || 850423456) }}，{{ asrModel.fileName || 'Qwen3-ASR-0.6B-Q8_0.gguf' }}）。
-          复制下面任一地址到浏览器下载（推荐国内加速地址），下载完成后点「选择模型文件」导入，应用会自动校验并放到模型目录；整包 zip 可直接导入。
-        </p>
-        <AsrModelSources :sources="asrModel.sources || []" />
-      </template>
       <div class="settings-row">
-        <div class="settings-label">模型文件（约 {{ formatBytes(asrModel.sizeBytes || 850423456) }}）</div>
+        <div class="settings-label">会后识别模型策略</div>
         <div class="settings-control">
-          <FpButton v-if="!asrModel.installed" size="sm" variant="primary" :loading="asrImporting || asrModelBusy" @click="importAsrModel">
-            <Icon name="upload" :size="14" />选择模型文件
+          <span class="asr-post-mode">{{ postPreferenceLabel }}</span>
+          <FpButton
+            v-if="asrStatus.postModelId !== 'auto'"
+            size="sm"
+            variant="ghost"
+            :disabled="asrModelBusy === 'select'"
+            @click="setPostAuto"
+          >
+            恢复自动
           </FpButton>
-          <FpButton v-if="asrModel.installed" size="sm" variant="glass" :loading="asrModelBusy" @click="removeAsrModel">删除模型</FpButton>
         </div>
       </div>
       <p class="obs-tip">
-        实时字幕由主持人电脑的本地模型识别；也可在会中首次开启实时字幕时按弹窗引导导入。删除后可释放约
-        {{ formatBytes(asrModel.sizeBytes || 850423456) }} 空间，但实时字幕将不可用，再次开启需重新导入。
+        实时字幕与会后识别都在主持人电脑本机运行。实时字幕需要低延迟，建议使用 0.6B；会后识别不要求实时，
+        自动策略会按电脑硬件调整：检测到可用 GPU 且内存不低于 8 GB 时优先已安装的 1.7B，否则优先 0.6B。
+        切换实时字幕模型会中断正在运行的实时字幕，需要重新开启。
       </p>
     </FpCard>
 
@@ -665,9 +859,14 @@ function openPolicy(name) {
         </div>
       </div>
       <div class="settings-row">
-        <div class="settings-label">本地缓存</div>
+        <div class="settings-label">
+          本地缓存
+          <span class="settings-hint">
+            {{ cacheText }}。清理网页缓存与历史更新安装包，不会影响账号登录、设置和已导入的语音识别模型。
+          </span>
+        </div>
         <div class="settings-control">
-          <FpButton size="sm" variant="glass" @click="clearCache">清理</FpButton>
+          <FpButton size="sm" variant="glass" :loading="cacheBusy" @click="clearCache">清理</FpButton>
         </div>
       </div>
       <div class="settings-row">
@@ -802,5 +1001,83 @@ function openPolicy(name) {
   line-height: 1.5;
   color: var(--fp-text-2, #666);
   word-break: break-word;
+}
+.asr-assignment {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.asr-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+.asr-model-card {
+  padding: 12px 14px;
+  border: 1px solid var(--color-border);
+  border-radius: 14px;
+  background: var(--surface-3, rgba(127, 127, 127, 0.06));
+}
+.asr-model-card.active {
+  border-color: var(--color-accent-soft, rgba(10, 132, 255, 0.35));
+  background: var(--color-accent-soft, rgba(10, 132, 255, 0.06));
+}
+.asr-model-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.asr-model-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.asr-model-title strong {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.asr-model-size {
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+  color: var(--color-text-tertiary, #888);
+  line-height: 1.5;
+  word-break: break-all;
+}
+.asr-model-desc {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--color-text-secondary, #666);
+}
+.asr-model-roles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.asr-role-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(10, 132, 255, 0.12);
+  color: var(--color-accent, #0a84ff);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.asr-model-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.asr-post-mode {
+  font-size: 12px;
+  color: var(--color-text-secondary, #666);
 }
 </style>

@@ -895,7 +895,7 @@
         <article class="flow-step reveal">
           <div class="flow-num">03</div>
           <h3>会后识别</h3>
-          <p>结束会议自动排队，在主持人电脑上补齐识别，进度与失败原因都能看到。</p>
+          <p>结束会议自动排队，用与实时字幕相同的 Qwen3-ASR 本地模型补齐识别，下载、加载、识别各阶段进度与失败原因都能看到。</p>
         </article>
         <article class="flow-step reveal">
           <div class="flow-num">04</div>
@@ -934,7 +934,7 @@
             <div><dt>系统</dt><dd>Windows 10 / 11（x64）</dd></div>
             <div><dt>麦克风</dt><dd>任意输入设备，支持热插拔</dd></div>
             <div><dt>实时识别</dt><dd>优先 Vulkan GPU，自动回退 CPU</dd></div>
-            <div><dt>识别模型</dt><dd>Qwen3-ASR-0.6B · 约 0.8 GB · 应用内导入</dd></div>
+            <div><dt>识别模型</dt><dd>Qwen3-ASR-0.6B（约 0.8 GB，标准）/ 1.7B（约 2.2 GB，高精度）· 自选导入</dd></div>
             <div><dt>更新</dt><dd>启动 / 每 4 小时自动检查，弹窗一键更新</dd></div>
             <div><dt>签名</dt><dd>未签名，如遇提示选择「仍要运行」</dd></div>
             <div><dt>费用</dt><dd>免费，无云端算力账单</dd></div>
@@ -963,7 +963,7 @@
         </details>
         <details>
           <summary>实时字幕的模型怎么准备？</summary>
-          <p>首次开启实时字幕时，按弹窗提示从官方地址或国内镜像下载 Qwen3-ASR-0.6B 模型（约 0.8 GB），在应用内手动选择文件导入并校验即可。模型只在主持人电脑上加载，语音不会上传。</p>
+          <p>在「设置 → 语音识别模型」或首次开启实时字幕时按弹窗提示，从官方地址或国内镜像下载 Qwen3-ASR 模型后在应用内手动选择文件导入并校验即可：0.6B（约 0.8 GB）速度快，适合实时字幕；1.7B（约 2.2 GB）更准确，适合会后识别，会后识别会自动按电脑硬件调整（有可用 GPU 且内存 ≥ 8GB 时优先 1.7B，否则优先 0.6B）。模型只在主持人电脑上加载，语音不会上传。</p>
         </details>
         <details>
           <summary>网页版还能开会吗？</summary>

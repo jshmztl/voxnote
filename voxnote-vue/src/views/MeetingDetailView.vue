@@ -8,6 +8,8 @@ import { activeMeeting } from '../data/session'
 import { loadSettings } from '../data/settings'
 import { statusMeta, fmtDuration, fmtMeetingNo, inviteUrl } from '../utils/meeting'
 import { copyText } from '../utils/clipboard'
+import { asrStageLabel, effectivePostModel, formatEta } from '../utils/asr'
+import { openMeetingEventStream } from '../data/asrSse'
 
 const route = useRoute()
 const router = useRouter()
@@ -16,6 +18,10 @@ const meeting = ref(null)
 const detail = ref(null)
 const loading = ref(true)
 const error = ref('')
+/* 会后识别任务快照（详情接口返回）：progress / current.stage / current.progress 用于展示实时进度 */
+const job = ref(null)
+/* 当前设备可用的会后识别模型：undefined = 未查询/不适用，null = 未安装，对象 = 已安装 */
+const postModel = ref(undefined)
 
 const tab = ref('overview')
 const tabItems = [
@@ -38,19 +44,118 @@ const agenda = ref({ items: [], index: -1, startedAtMs: 0 })
 let pollTimer = null
 let chapterTimer = null
 let chapterTries = 0
+/* 会后识别进度：SSE 推送；环境不支持 EventSource 时退回 1.5 秒静默轮询 */
+let asrStream = null
+let sseFallback = false
+let asrFallbackTimer = null
 
-/* 会后识别在主持人设备上跑，详情页在 processing 时每 3 秒静默刷新一次进度；
- * 纪要在排队 / 生成中时每 2 秒刷新一次，完成后章节可能还在生成，再补拉几次 */
+/* 纪要仍在排队 / 生成中时每 2 秒静默刷新一次（会后识别进度已改为 SSE 推送） */
 function schedulePoll() {
   window.clearTimeout(pollTimer)
   if (!meeting.value) return
-  if (meeting.value.status === 'processing') {
-    pollTimer = window.setTimeout(() => load(true), 3000)
-    return
-  }
   const status = minutes.value ? minutes.value.status : ''
   if (status === 'pending' || status === 'running') {
     pollTimer = window.setTimeout(() => load(true), 2000)
+  }
+}
+
+/* SSE 推来的分轨状态逐路更新到录音资产表，避免为了刷新进度再拉整份详情 */
+function applyTrackProgress(tracks) {
+  const assets = detail.value && detail.value.assets
+  if (!Array.isArray(assets) || !Array.isArray(tracks)) return
+  const map = new Map(tracks.map((item) => [item.assetId, item]))
+  detail.value = {
+    ...detail.value,
+    assets: assets.map((asset) => {
+      const track = map.get(asset.id)
+      if (!track) return asset
+      const status = track.status === 'failed' ? 'failed' : track.status === 'done' ? 'uploaded' : 'processing'
+      return {
+        ...asset,
+        status,
+        progress: status === 'processing' ? Number(track.progress) || 0 : 100,
+        stage: status === 'processing' ? String(track.stage || '') : ''
+      }
+    })
+  }
+}
+
+function closeAsrStream() {
+  if (asrStream) {
+    asrStream.close()
+    asrStream = null
+  }
+  sseFallback = false
+  if (asrFallbackTimer) {
+    window.clearTimeout(asrFallbackTimer)
+    asrFallbackTimer = null
+  }
+}
+
+function handleAsrEvent(payload) {
+  if (!payload || !meeting.value) return
+  job.value = { ...(job.value || {}), ...payload }
+  const nextStatus = payload.meetingStatus || meeting.value.status
+  meeting.value = {
+    ...meeting.value,
+    status: nextStatus,
+    progress: payload.progress !== undefined ? payload.progress : meeting.value.progress,
+    doneTracks: payload.tracksDone !== undefined ? payload.tracksDone : meeting.value.doneTracks,
+    totalTracks: payload.tracksTotal !== undefined ? payload.tracksTotal : meeting.value.totalTracks,
+    tracksFailed: payload.tracksFailed !== undefined ? payload.tracksFailed : meeting.value.tracksFailed
+  }
+  if (Array.isArray(payload.tracks)) applyTrackProgress(payload.tracks)
+  if (nextStatus !== 'processing') {
+    closeAsrStream()
+    postModel.value = undefined
+    load(true)
+  }
+}
+
+function scheduleAsrFallback() {
+  if (asrFallbackTimer) window.clearTimeout(asrFallbackTimer)
+  if (!meeting.value || meeting.value.status !== 'processing') return
+  asrFallbackTimer = window.setTimeout(async () => {
+    asrFallbackTimer = null
+    await load(true)
+    if (meeting.value && meeting.value.status === 'processing' && sseFallback) scheduleAsrFallback()
+  }, 1500)
+}
+
+function openAsrStream() {
+  if (asrStream || sseFallback) return
+  if (!meeting.value || meeting.value.status !== 'processing') return
+  const stream = openMeetingEventStream(meeting.value.id, {
+    /* 连接建立 / 重连时补拉一次快照，补上建连瞬间可能错过的进度 */
+    onOpen: () => {
+      load(true)
+    },
+    onAsr: handleAsrEvent,
+    onError: (state) => {
+      /* 彻底关闭（如登录失效）时退回轮询；普通断线 EventSource 会自己重连 */
+      if (state === 2) {
+        if (asrStream) {
+          asrStream.close()
+          asrStream = null
+        }
+        sseFallback = true
+        scheduleAsrFallback()
+      }
+    }
+  })
+  if (stream) {
+    asrStream = stream
+    return
+  }
+  sseFallback = true
+  scheduleAsrFallback()
+}
+
+function syncAsrStream() {
+  if (meeting.value && meeting.value.status === 'processing') {
+    if (!asrStream && !sseFallback) openAsrStream()
+  } else {
+    closeAsrStream()
   }
 }
 
@@ -211,6 +316,16 @@ function openChapter(chapter) {
   }
 }
 
+async function refreshPostModel() {
+  /* 只有主持人这台设备会执行会后识别；参会者端不检查本机模型，也不提示去导入 */
+  if (!isHostRole.value || !window.voxnote || !window.voxnote.asr || !window.voxnote.asr.modelStatus) {
+    postModel.value = undefined
+    return
+  }
+  const status = await window.voxnote.asr.modelStatus().catch(() => null)
+  postModel.value = effectivePostModel(status)
+}
+
 async function load(silent = false) {
   if (!silent) loading.value = true
   error.value = ''
@@ -226,6 +341,9 @@ async function load(silent = false) {
     }
     meeting.value = data.meeting
     detail.value = data
+    job.value = data.job || null
+    if (data.meeting.status === 'processing') refreshPostModel()
+    else postModel.value = undefined
     agenda.value = data.agenda || { items: [], index: -1, startedAtMs: 0 }
     chapters.value = data.chapters || []
     minutes.value = data.minutes || null
@@ -245,6 +363,7 @@ async function load(silent = false) {
     }
   } finally {
     if (!silent) loading.value = false
+    syncAsrStream()
     schedulePoll()
   }
 }
@@ -252,9 +371,17 @@ async function load(silent = false) {
 onUnmounted(() => {
   window.clearTimeout(pollTimer)
   window.clearTimeout(chapterTimer)
+  closeAsrStream()
 })
 
-watch(() => route.params.id, () => load(), { immediate: true })
+watch(
+  () => route.params.id,
+  () => {
+    closeAsrStream()
+    load()
+  },
+  { immediate: true }
+)
 
 const rerunning = ref(false)
 
@@ -332,11 +459,22 @@ const statusRows = computed(() => {
     ]
   }
   if (m.status === 'processing') {
+    const current = job.value && job.value.current
     return [
-      { label: '当前阶段', value: '会后重识别' },
+      { label: '当前阶段', value: current ? `${asrStageLabel(current.stage)} ${current.progress}%` : '等待领取任务' },
       { label: '已完成音轨', value: `${m.doneTracks || 0}/${m.totalTracks || 0} 路` },
       { label: '字幕', value: `已生成 ${detail.value.stats.segments} 段` },
-      { label: '缺口', value: `${detail.value.stats.gaps} 处` }
+      { label: '缺口', value: `${detail.value.stats.gaps} 处` },
+      {
+        label: '识别模型',
+        value: !isHostRole.value
+          ? '由主持人设备识别'
+          : postModel.value
+            ? postModel.value.displayName
+            : postModel.value === null
+              ? '未安装'
+              : '—'
+      }
     ]
   }
   if (m.status === 'partial_ready') {
@@ -404,12 +542,60 @@ function fmtOffset(ms) {
   return fmtDuration(ms / 1000)
 }
 
-function assetStatus(status) {
+function assetStatus(asset) {
+  const status = typeof asset === 'string' ? asset : asset.status
   if (status === 'uploaded') return { label: '已识别', type: 'success' }
-  if (status === 'processing') return { label: '识别中', type: 'warning' }
+  if (status === 'processing') {
+    const percent = typeof asset === 'object' && asset ? Number(asset.progress) || 0 : 0
+    const stage = typeof asset === 'object' && asset ? asset.stage : ''
+    if (percent > 0) return { label: `${asrStageLabel(stage)} ${percent}%`, type: 'warning' }
+    return { label: '等待识别', type: 'warning' }
+  }
   if (status === 'failed') return { label: '识别失败', type: 'danger' }
   return { label: '录制中', type: 'danger' }
 }
+
+const processingPercent = computed(() => {
+  const raw = meeting.value && meeting.value.progress !== undefined && meeting.value.progress !== null
+    ? meeting.value.progress
+    : job.value
+      ? job.value.progress
+      : 0
+  return Math.max(0, Math.min(100, Math.round(Number(raw) || 0)))
+})
+
+const isHostRole = computed(() => Boolean(meeting.value && meeting.value.role === 'host'))
+
+const processingStageText = computed(() => {
+  const current = job.value && job.value.current
+  if (!current) {
+    if (isHostRole.value && postModel.value === null) return '当前设备还没有可用的会后识别模型，任务保持等待'
+    return '等待主持人设备领取识别任务…'
+  }
+  return `${asrStageLabel(current.stage)} ${current.progress}%`
+})
+
+const processingEtaText = computed(() => {
+  const jobValue = job.value
+  if (!jobValue) return ''
+  const eta =
+    jobValue.etaSec !== undefined && jobValue.etaSec !== null
+      ? jobValue.etaSec
+      : jobValue.current && jobValue.current.etaSec
+  const text = formatEta(eta)
+  return text ? `预计剩余 ${text}` : ''
+})
+
+const processingTrackText = computed(() => {
+  const current = job.value && job.value.current
+  if (!current) return ''
+  const assets = (detail.value && detail.value.assets) || []
+  const asset = assets.find((item) => item.id === current.assetId)
+  const who = asset ? `${asset.name}${Number(asset.part) > 1 ? ` 片段 ${asset.part}` : ''}` : '音轨'
+  const done = job.value.tracksDone || (meeting.value && meeting.value.doneTracks) || 0
+  const total = job.value.tracksTotal || (meeting.value && meeting.value.totalTracks) || 0
+  return `正在处理 ${who} · 已完成 ${done}/${total} 路`
+})
 
 async function copyInvite() {
   const m = meeting.value
@@ -587,9 +773,22 @@ async function confirmDelete() {
           </FpTag>
         </div>
 
-        <div v-if="meeting.status === 'processing'" class="detail-progress">
-          <FpProgress :value="meeting.progress" :stroke-width="6" :show-info="false" />
-          <span>{{ meeting.doneTracks }}/{{ meeting.totalTracks }} 路音轨</span>
+        <div v-if="meeting.status === 'processing'" class="detail-progress-wrap">
+          <div class="detail-progress">
+            <FpProgress :value="processingPercent" :stroke-width="6" :show-info="false" />
+            <span class="detail-progress-pct">{{ processingPercent }}%</span>
+          </div>
+          <div class="detail-progress-meta">
+            <span>{{ processingStageText }}</span>
+            <span v-if="processingEtaText" class="detail-eta">{{ processingEtaText }}</span>
+            <span v-if="processingTrackText">{{ processingTrackText }}</span>
+            <span v-if="isHostRole && postModel">识别模型：{{ postModel.displayName }}</span>
+          </div>
+          <div v-if="isHostRole && postModel === null" class="detail-model-warn">
+            <Icon name="alert-triangle" :size="14" />
+            <span>当前设备未安装会后识别模型，任务会保持等待，到设置里导入后自动继续。</span>
+            <FpButton size="sm" variant="glass" @click="router.push('/settings')">去设置导入模型</FpButton>
+          </div>
         </div>
 
         <div class="desc-row" v-for="row in statusRows" :key="row.label">
@@ -889,8 +1088,8 @@ async function confirmDelete() {
               <span class="asset-key" :title="asset.key">{{ asset.key }}</span>
               <span class="mono">{{ fmtOffset(asset.offsetMs) }}</span>
               <span class="mono">{{ fmtDuration(asset.durationMs / 1000) }}</span>
-              <FpTag :type="assetStatus(asset.status).type" size="sm">
-                {{ assetStatus(asset.status).label }}
+              <FpTag :type="assetStatus(asset).type" size="sm">
+                {{ assetStatus(asset).label }}
               </FpTag>
               <FpButton size="sm" variant="ghost" @click="replay(asset)">
                 <Icon name="play" :size="13" />试听

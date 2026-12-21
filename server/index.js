@@ -70,6 +70,7 @@ import {
   setMemberConsent,
   setMemberMuted,
   setUserRetention,
+  updateAsrProgress,
   updateMeeting,
   updateSegment
 } from './db.js'
@@ -453,7 +454,60 @@ function segmentView(segment) {
   }
 }
 
-/* 任务 → 返回给客户端的最小结构 */
+/* 任务总进度：已完成音轨按 100 计，正在识别的音轨按分轨进度计入，其余 0 */
+function jobProgress(job) {
+  if (!job) return 0
+  if (job.status === 'done' || job.status === 'partial' || job.status === 'failed') return 100
+  const total = job.tracksTotal || 0
+  const tracks = Array.isArray(job.tracks) ? job.tracks : []
+  if (!total || !tracks.length) return 0
+  const sum = tracks.reduce((acc, track) => {
+    if (track.status === 'done' || track.status === 'failed') return acc + 100
+    if (track.status === 'running') return acc + Math.max(0, Math.min(100, Number(track.progress) || 0))
+    return acc
+  }, 0)
+  /* 尚未收尾时最多显示 99%，避免最后一路完成前进度条先到 100% */
+  return Math.max(0, Math.min(99, Math.round(sum / total)))
+}
+
+/* 当前正在识别的那一路音轨（供详情页展示阶段与百分比） */
+function jobCurrent(job) {
+  if (!job || !Array.isArray(job.tracks)) return null
+  const track = job.tracks.find((item) => item.status === 'running')
+  if (!track) return null
+  return {
+    assetId: track.assetId,
+    progress: Number(track.progress) || 0,
+    stage: track.stage || '',
+    etaSec: track.etaSec === null || track.etaSec === undefined ? null : Number(track.etaSec)
+  }
+}
+
+/* 整体预计剩余时间：当前音轨剩余秒数 + 待处理音轨按当前识别吞吐（音频秒/墙钟秒）折算，
+ * 没有当前吞吐或当前音轨还没进入可估算阶段时返回 null */
+function jobEta(job) {
+  if (!job) return null
+  if (job.status === 'done' || job.status === 'partial' || job.status === 'failed') return null
+  const tracks = Array.isArray(job.tracks) ? job.tracks : []
+  const current = tracks.find((item) => item.status === 'running')
+  if (!current || current.etaSec === null || current.etaSec === undefined) return null
+  const currentEta = Number(current.etaSec)
+  if (!Number.isFinite(currentEta)) return null
+  let total = Math.max(0, currentEta)
+  const pending = tracks.filter((item) => item.status === 'pending')
+  if (pending.length) {
+    const speed = Number(current.speed) || 0
+    if (speed <= 0.02) return null
+    const durationById = new Map(listAssets(job.meetingId).map((asset) => [asset.id, Number(asset.durationMs) || 0]))
+    let pendingMs = 0
+    for (const track of pending) pendingMs += durationById.get(track.assetId) || 0
+    /* 待处理音轨按当前吞吐折算，每路再预留约 1 秒下载 / 解码 / 写回开销 */
+    total += pendingMs / 1000 / speed + pending.length
+  }
+  return Math.max(0, Math.round(total))
+}
+
+/* 任务 → 返回给客户端的最小结构（含分轨快照，便于 SSE 直接刷新每一路录音资产的状态） */
 function jobSummary(job) {
   if (!job) return null
   return {
@@ -462,6 +516,16 @@ function jobSummary(job) {
     tracksTotal: job.tracksTotal,
     tracksDone: job.tracksDone,
     tracksFailed: job.tracksFailed,
+    progress: jobProgress(job),
+    etaSec: jobEta(job),
+    current: jobCurrent(job),
+    tracks: (Array.isArray(job.tracks) ? job.tracks : []).map((track) => ({
+      assetId: track.assetId,
+      status: track.status,
+      progress: Number(track.progress) || 0,
+      stage: track.stage || '',
+      error: track.error || null
+    })),
     error: job.error
   }
 }
@@ -474,7 +538,7 @@ function applyJobToMeeting(job) {
   const finished = job.status === 'done' || job.status === 'partial' || job.status === 'failed'
   return updateMeeting(job.meetingId, {
     status: job.status === 'done' ? 'ready' : finished ? 'partial_ready' : 'processing',
-    progress: finished ? 100 : total ? Math.round((done / total) * 100) : 0,
+    progress: finished ? 100 : jobProgress(job),
     doneTracks: done,
     totalTracks: total
   })
@@ -854,7 +918,14 @@ async function handleMeetings(req, res, rest, url, user) {
         assets: listAssets(meeting.id),
         segments: listSegments(meeting.id),
         events: listTrackEvents(meeting.id),
-        trackStatuses: job ? job.tracks.map((item) => ({ assetId: item.assetId, status: item.status })) : []
+        trackStatuses: job
+          ? job.tracks.map((item) => ({
+              assetId: item.assetId,
+              status: item.status,
+              progress: Number(item.progress) || 0,
+              stage: item.stage || ''
+            }))
+          : []
       })
       return sendOk(res, {
         meeting: forUser(meeting, user),
@@ -1078,7 +1149,8 @@ async function handleMeetings(req, res, rest, url, user) {
         meeting: forUser(meeting, user),
         participants: meetingParticipants(meeting, listParticipants()),
         segments: listSegments(meeting.id),
-        durationSec
+        durationSec,
+        job: jobSummary(getLatestAsrJob(meeting.id))
       })
     }
 
@@ -1950,6 +2022,43 @@ const server = http.createServer(async (req, res) => {
             url: `/v1/meetings/${claimed.meetingId}/assets/${claimed.assetId}/file`
           }
         })
+      }
+
+      /* POST /v1/asr/progress —— 回执一路音轨的阶段与进度（0-99）
+       * 阶段：starting / downloading / decoding / loading / recognizing / saving */
+      if (rest.length === 1 && rest[0] === 'progress') {
+        if (req.method !== 'POST') return methodNotAllowed(res)
+        const body = await readBody(req)
+        if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+
+        const jobId = String(body.jobId || '')
+        const assetId = String(body.assetId || '')
+        const job = getAsrJob(jobId)
+        if (!job) return sendError(res, 404, 40401, '识别任务不存在')
+        const meeting = getMeeting(job.meetingId)
+        if (!meeting) return sendError(res, 404, 40401, '会议不存在')
+        if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以上报识别进度')
+
+        const track = job.tracks.find((item) => item.assetId === assetId)
+        if (!track) return sendError(res, 404, 40401, '这一路音轨不在任务里')
+        /* 已结束的音轨忽略迟到进度，避免把进度回退 */
+        if (track.status !== 'running') {
+          return sendOk(res, { job: jobSummary(job), meeting: forUser(meeting, user), ignored: true })
+        }
+
+        const updatedJob = updateAsrProgress(jobId, assetId, {
+          progress: body.progress,
+          stage: body.stage,
+          etaSec: body.etaSec,
+          speed: body.speed
+        })
+        if (!updatedJob) {
+          return sendOk(res, { job: jobSummary(getAsrJob(jobId)), meeting: forUser(meeting, user), ignored: true })
+        }
+        const updatedMeeting = applyJobToMeeting(updatedJob)
+        const summary = jobSummary(updatedJob)
+        publish(meeting.id, 'asr', { ...summary, meetingStatus: updatedMeeting.status })
+        return sendOk(res, { job: summary, meeting: forUser(updatedMeeting, user) })
       }
 
       /* POST /v1/asr/result —— 回执一路音轨的识别结果（text 或 error 二选一） */

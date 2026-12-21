@@ -37,13 +37,20 @@ contextBridge.exposeInMainWorld('voxnote', {
     // 系统通知：应用最小化或失焦时提示会后识别结果，点击聚焦主窗口
     show: (payload) => ipcRenderer.invoke('notify', payload || {})
   },
+  cache: {
+    // 本地缓存大小：{ sizeBytes, browserCache, installerBytes, installerCount }
+    info: () => ipcRenderer.invoke('cache:info'),
+    // 清理 Chromium 缓存与历史更新安装包（不动账号、设置与已导入模型）
+    clear: () => ipcRenderer.invoke('cache:clear')
+  },
   captions: {
-    // 会中实时字幕（主持人端）：Qwen3-ASR-0.6B 本地模型，按人分轨 VAD + 滚动草稿 + 句末定稿
+    // 会中实时字幕（主持人端）：Qwen3-ASR 本地模型（0.6B / 1.7B 可选），按人分轨 VAD + 滚动草稿 + 句末定稿
     // 应用不下载模型：界面展示官方/国内下载地址，用户自行下载后 importModel 选择文件导入（.gguf 或整包 .zip，自动校验并放到模型目录）
     modelStatus: () => ipcRenderer.invoke('captions:model-status'),
-    importModel: (filePath) => ipcRenderer.invoke('captions:model-import', filePath),
-    removeModel: () => ipcRenderer.invoke('captions:model-remove'),
-    // 导入进度：{ phase: preparing/extracting/importing/verifying/done/failed, loaded, total, percent, speed, message }
+    importModel: (modelId, filePath) => ipcRenderer.invoke('captions:model-import', modelId, filePath),
+    removeModel: (modelId) => ipcRenderer.invoke('captions:model-remove', modelId),
+    selectModel: (selection) => ipcRenderer.invoke('captions:model-select', selection || {}),
+    // 导入进度：{ modelId, phase: preparing/extracting/importing/verifying/done/failed, loaded, total, percent, speed, message }
     onModelProgress: (handler) => {
       const listener = (_event, payload) => handler(payload)
       ipcRenderer.on('asrModel:progress', listener)
@@ -61,8 +68,17 @@ contextBridge.exposeInMainWorld('voxnote', {
     }
   },
   asr: {
-    // 会后识别：渲染层传 16 kHz WAV，主进程返回逐句 { text, confidence, start, end }
-    recognize: (buffer, options) => ipcRenderer.invoke('asr:recognize', buffer, options || {})
+    // 会后识别模型状态（与 captions.modelStatus 同源，实时字幕 / 会后识别各有选择）
+    modelStatus: () => ipcRenderer.invoke('asr:model-status'),
+    // 会后识别：渲染层传 16 kHz WAV，主进程用 Qwen3-ASR 离线 VAD 切句识别，返回 { segments, modelId, modelName }
+    // options: { modelId, requestId, vocabulary }；识别进度通过 onProgress 推送
+    recognize: (buffer, options) => ipcRenderer.invoke('asr:recognize', buffer, options || {}),
+    // 进度：{ requestId, modelId, phase: 'loading' | 'recognizing', percent, current, total, step }
+    onProgress: (handler) => {
+      const listener = (_event, payload) => handler(payload)
+      ipcRenderer.on('asr:progress', listener)
+      return () => ipcRenderer.removeListener('asr:progress', listener)
+    }
   },
   poc: {
     // 仅兼容性诊断页使用：运行环境信息 + 环境变量注入的 TRTC 凭据

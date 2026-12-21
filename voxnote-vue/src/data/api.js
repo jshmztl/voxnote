@@ -211,6 +211,15 @@ export const API = {
     return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/asr/rerun`, { method: 'POST' })
   },
 
+  /* POST /v1/asr/progress —— 上报当前音轨的识别阶段与进度（0-99），可附带预计剩余时间 etaSec 与吞吐 speed */
+  reportAsrProgress(jobId, assetId, payload = {}) {
+    return serverRequest('/v1/asr/progress', {
+      method: 'POST',
+      body: { jobId, assetId, ...payload },
+      timeout: 8000
+    })
+  },
+
   /* POST /v1/meetings/:id/consent —— 录音告知确认，服务端落 consent_at */
   consentRecording(id) {
     return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/consent`, {

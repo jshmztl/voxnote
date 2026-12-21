@@ -1,6 +1,6 @@
 # asr-host（本地语音识别 sidecar）
 
-`asr-host.exe` 是声笺会中实时字幕的本地识别宿主进程：常驻加载 `Qwen3-ASR-0.6B-Q8_0.gguf`（transcribe.cpp C API），
+`asr-host.exe` 是声笺本地语音识别宿主进程，会中实时字幕与会后识别共用：常驻加载 Qwen3-ASR GGUF 模型（0.6B / 1.7B 由运行时按模型路径识别，transcribe.cpp C API），
 通过 stdin/stdout 的 JSON 行协议接收 16 kHz 单声道 PCM，返回识别文本。源码见 `asr-host.cpp`。
 
 - `transcribe.h` / `json.hpp`：随源码携带的头文件（transcribe.cpp 为 MIT，nlohmann/json 为 MIT）。

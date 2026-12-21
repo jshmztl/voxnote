@@ -7,6 +7,8 @@ import { API } from '../data/api'
 import { auth } from '../data/auth'
 import { activeMeeting } from '../data/session'
 import { fmtDuration } from '../utils/meeting'
+import { asrStageLabel, effectivePostModel, formatEta } from '../utils/asr'
+import { openMeetingEventStream } from '../data/asrSse'
 
 const route = useRoute()
 const router = useRouter()
@@ -20,6 +22,12 @@ const segments = ref([])
 const durationSec = ref(0)
 const loading = ref(true)
 const error = ref('')
+/* 识别中的任务快照与当前设备会后模型（processing 时用 SSE 推送进度，不支持时退回轮询） */
+const job = ref(null)
+const postModel = ref(undefined)
+let progressTimer = null
+let progressStream = null
+let sseFallback = false
 
 const selectedId = ref('')
 const source = ref('post')
@@ -59,6 +67,42 @@ const sourceItems = [
 
 const duration = computed(() => durationSec.value || 1)
 const scale = computed(() => CANVAS_W / duration.value)
+
+const processingPercent = computed(() => {
+  const raw =
+    meeting.value && meeting.value.progress !== undefined && meeting.value.progress !== null
+      ? meeting.value.progress
+      : job.value
+        ? job.value.progress
+        : 0
+  return Math.max(0, Math.min(100, Math.round(Number(raw) || 0)))
+})
+
+const processingStageText = computed(() => {
+  const current = job.value && job.value.current
+  if (!current) {
+    if (isHostRole.value && postModel.value === null) return '当前设备还没有可用的会后识别模型，任务保持等待'
+    return '等待主持人设备领取识别任务…'
+  }
+  const done = job.value.tracksDone || (meeting.value && meeting.value.doneTracks) || 0
+  const total = job.value.tracksTotal || (meeting.value && meeting.value.totalTracks) || 0
+  return `${asrStageLabel(current.stage)} ${current.progress}% · 已完成 ${done}/${total} 路`
+})
+
+const processingModelText = computed(() =>
+  isHostRole.value && postModel.value ? `识别模型：${postModel.value.displayName}` : ''
+)
+
+const processingEtaText = computed(() => {
+  const jobValue = job.value
+  if (!jobValue) return ''
+  const eta =
+    jobValue.etaSec !== undefined && jobValue.etaSec !== null
+      ? jobValue.etaSec
+      : jobValue.current && jobValue.current.etaSec
+  const text = formatEta(eta)
+  return text ? `预计剩余 ${text}` : ''
+})
 
 const selected = computed(() => segments.value.find((item) => item.id === selectedId.value) || null)
 const pending = computed(() => segments.value.filter((item) => isLow(item) && !item.final).length)
@@ -802,6 +846,12 @@ async function rerun() {
   rerunning.value = true
   try {
     const data = await API.rerunAsr(meetingId.value)
+    if (meeting.value) {
+      meeting.value = { ...meeting.value, status: 'processing', progress: 0, doneTracks: 0, totalTracks: data.queued }
+    }
+    job.value = { status: 'queued', progress: 0, tracksDone: 0, tracksTotal: data.queued, current: null, tracks: [] }
+    checkPostModel()
+    openProcessingStream()
     showToast({
       message: `重识别任务已排队：${data.queued} 路音轨，完成后会通知`,
       tone: 'success'
@@ -811,6 +861,107 @@ async function rerun() {
   } finally {
     rerunning.value = false
   }
+}
+
+async function checkPostModel() {
+  /* 会后识别只在主持人设备上跑；参会者端无需检查本机模型 */
+  if (!isHostRole.value || !window.voxnote || !window.voxnote.asr || !window.voxnote.asr.modelStatus) {
+    postModel.value = undefined
+    return
+  }
+  const status = await window.voxnote.asr.modelStatus().catch(() => null)
+  postModel.value = effectivePostModel(status)
+}
+
+/* 补拉一次详情快照（SSE 建连瞬间或断线重连后使用）；返回是否已离开 processing */
+async function refreshProcessingSnapshot() {
+  try {
+    const data = await API.fetchMeetingDetail(meetingId.value)
+    if (meeting.value) meeting.value = { ...meeting.value, ...data.meeting }
+    job.value = data.job || null
+    checkPostModel()
+    return !data.meeting || data.meeting.status !== 'processing'
+  } catch (e) {
+    return false
+  }
+}
+
+function closeProcessingStream() {
+  if (progressStream) {
+    progressStream.close()
+    progressStream = null
+  }
+  sseFallback = false
+  if (progressTimer) {
+    window.clearTimeout(progressTimer)
+    progressTimer = null
+  }
+}
+
+function handleAsrEvent(payload) {
+  if (!payload || !meeting.value) return
+  job.value = { ...(job.value || {}), ...payload }
+  const nextStatus = payload.meetingStatus || meeting.value.status
+  meeting.value = {
+    ...meeting.value,
+    status: nextStatus,
+    progress: payload.progress !== undefined ? payload.progress : meeting.value.progress,
+    doneTracks: payload.tracksDone !== undefined ? payload.tracksDone : meeting.value.doneTracks,
+    totalTracks: payload.tracksTotal !== undefined ? payload.tracksTotal : meeting.value.totalTracks,
+    tracksFailed: payload.tracksFailed !== undefined ? payload.tracksFailed : meeting.value.tracksFailed
+  }
+  if (nextStatus !== 'processing') {
+    closeProcessingStream()
+    load()
+  }
+}
+
+function scheduleProcessingFallback() {
+  if (progressTimer) window.clearTimeout(progressTimer)
+  if (!meeting.value || meeting.value.status !== 'processing') return
+  progressTimer = window.setTimeout(async () => {
+    progressTimer = null
+    const finished = await refreshProcessingSnapshot()
+    if (finished) {
+      closeProcessingStream()
+      await load()
+      return
+    }
+    if (sseFallback) scheduleProcessingFallback()
+  }, 1500)
+}
+
+function openProcessingStream() {
+  if (progressStream || sseFallback) return
+  if (!meeting.value || meeting.value.status !== 'processing') return
+  const stream = openMeetingEventStream(meeting.value.id, {
+    onOpen: () => {
+      refreshProcessingSnapshot().then((finished) => {
+        if (finished && meeting.value) {
+          closeProcessingStream()
+          load()
+        }
+      })
+    },
+    onAsr: handleAsrEvent,
+    onError: (state) => {
+      /* 连接彻底关闭（如登录失效）时退回轮询；普通断线 EventSource 会自动重连 */
+      if (state === 2) {
+        if (progressStream) {
+          progressStream.close()
+          progressStream = null
+        }
+        sseFallback = true
+        scheduleProcessingFallback()
+      }
+    }
+  })
+  if (stream) {
+    progressStream = stream
+    return
+  }
+  sseFallback = true
+  scheduleProcessingFallback()
 }
 
 async function load() {
@@ -827,6 +978,14 @@ async function load() {
   try {
     const data = await API.fetchTimeline(meetingId.value, 'post')
     meeting.value = data.meeting
+    job.value = data.job || null
+    if (data.meeting && data.meeting.status === 'processing') {
+      checkPostModel()
+      openProcessingStream()
+    } else {
+      closeProcessingStream()
+      postModel.value = undefined
+    }
     participants.value = data.participants || []
     /* 服务端字段是 confidence/realtime/post，界面用 conf/realtime/post，这里统一口径 */
     segments.value = (data.segments || []).map((item) => ({
@@ -885,6 +1044,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   playing.value = false
+  closeProcessingStream()
   window.removeEventListener('keydown', onKeydown)
 })
 </script>
@@ -926,6 +1086,25 @@ onBeforeUnmount(() => {
   </div>
 
   <template v-else>
+    <div v-if="meeting.status === 'processing'" class="tl-processing reveal">
+      <div class="tl-processing-head">
+        <span class="tl-processing-title"><span class="spinner sm" />会后识别进行中</span>
+        <strong>{{ processingPercent }}%</strong>
+      </div>
+      <FpProgress :value="processingPercent" :stroke-width="6" :show-info="false" />
+      <div class="detail-progress-meta">
+        <span>{{ processingStageText }}</span>
+        <span v-if="processingEtaText" class="detail-eta">{{ processingEtaText }}</span>
+        <span v-if="processingModelText">{{ processingModelText }}</span>
+        <span>识别完成后会自动刷新字幕，也可以先离开此页面</span>
+      </div>
+      <div v-if="isHostRole && postModel === null" class="detail-model-warn">
+        <Icon name="alert-triangle" :size="14" />
+        <span>当前设备未安装会后识别模型，任务保持等待；到设置里导入后会自动继续。</span>
+        <FpButton size="sm" variant="glass" @click="router.push('/settings')">去设置导入模型</FpButton>
+      </div>
+    </div>
+
     <div class="stat-strip reveal">
       <div class="stat"><span>会议时长</span><strong>{{ fmtDuration(durationSec) }}</strong></div>
       <div class="stat">
