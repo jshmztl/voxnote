@@ -487,14 +487,22 @@ export function registerIpc() {
 
   /* 检查更新：并发读取 CNB / GitHub / Cloudflare 下载代理 / 自建接口服务的 update.json，取版本最高者（同版本优先 CNB）；
    * 结果里的 url / sha256 / 候选下载源缓存为 pendingUpdate，下面的安装只认这一份记录 */
-  ipcMain.handle('update:check', async (_event, baseUrl) => {
+  ipcMain.handle('update:check', async (event, baseUrl) => {
+    const sender = event.sender
     const result = await resolveUpdate({
       current: app.getVersion(),
       baseUrl,
       repo: process.env.VOXNOTE_UPDATE_REPO || UPDATE_REPO,
       cdnBase: process.env.VOXNOTE_UPDATE_CDN || UPDATE_CDN_BASE,
       cnbRepo: process.env.VOXNOTE_UPDATE_CNB || UPDATE_CNB_REPO,
-      fetchImpl: updateFetch
+      fetchImpl: updateFetch,
+      onProgress: (payload) => {
+        try {
+          if (sender && !sender.isDestroyed()) sender.send('update:check-progress', payload)
+        } catch {
+          /* 窗口关闭后忽略 */
+        }
+      }
     })
     /* url / sha256 / 候选下载源都缓存在主进程，安装时只认这一份记录 */
     pendingUpdate = result.available

@@ -240,9 +240,28 @@ async function clearCache() {
 /* 检查更新：桌面端并发读取 GitHub / Cloudflare 代理 / 自建服务的 update.json，有新版可下载安装；网页版随服务端发布 */
 const updateInfo = ref(null)
 const installing = ref(false)
+const updateChecking = ref(false)
+/* 检查更新进度：主进程通过 update:check-progress 推送 { source, ok, done, total } */
+const updateCheckProgress = ref(null)
 /* 安装包下载进度：主进程通过 update:progress 推送 { phase, loaded, totalBytes, percent, speed, source, message } */
 const updateProgress = ref(null)
 let offUpdateProgress = null
+let offUpdateCheckProgress = null
+
+const UPDATE_SOURCE_LABELS = {
+  cnb: '腾讯 CNB',
+  github: 'GitHub',
+  cdn: 'Cloudflare 代理',
+  server: '自建服务'
+}
+
+const updateCheckStatusText = computed(() => {
+  const p = updateCheckProgress.value
+  if (!p || !p.total) return '正在连接更新服务器，并发查询 CNB / GitHub / Cloudflare / 自建服务…'
+  if (p.done >= p.total) return '已获取全部更新源结果，正在比对版本号…'
+  const name = UPDATE_SOURCE_LABELS[p.source] || p.source || '更新源'
+  return `正在查询更新源（${p.done}/${p.total}）：${name}${p.ok ? ' 已响应' : ' 无响应'}，等待其余来源…`
+})
 
 function formatBytes(bytes) {
   const n = Number(bytes) || 0
@@ -294,11 +313,18 @@ onMounted(() => {
       updateProgress.value = payload
     })
   }
+  if (window.voxnote && window.voxnote.update && window.voxnote.update.onCheckProgress) {
+    offUpdateCheckProgress = window.voxnote.update.onCheckProgress((payload) => {
+      if (updateChecking.value) updateCheckProgress.value = payload
+    })
+  }
 })
 
 onBeforeUnmount(() => {
   if (offUpdateProgress) offUpdateProgress()
   offUpdateProgress = null
+  if (offUpdateCheckProgress) offUpdateCheckProgress()
+  offUpdateCheckProgress = null
 })
 
 /* ---------- 语音识别模型（Qwen3-ASR 0.6B / 1.7B；应用不下载，自行下载后导入，可自由选择分工） ---------- */
@@ -465,6 +491,7 @@ onBeforeUnmount(() => {
 
 /* 手动检查更新不受「自动检查更新」开关限制（开关只控制启动/定时/聚焦时的后台自动检查） */
 async function checkUpdate() {
+  if (updateChecking.value || installing.value) return
   try {
     const info = window.voxnote && window.voxnote.getAppInfo
       ? await window.voxnote.getAppInfo()
@@ -474,21 +501,26 @@ async function checkUpdate() {
       showToast({ message: '网页版随服务端更新，刷新页面即为最新', tone: 'info' })
       return
     }
+    updateChecking.value = true
+    updateCheckProgress.value = null
     updateInfo.value = null
     updateProgress.value = null
     const result = await window.voxnote.update.check(API_BASE)
     if (!result || !result.available) {
-      showToast({ message: `当前版本 ${info.version}，已是最新`, tone: 'info' })
+      showToast({ message: `当前版本 ${info && info.version}，已是最新`, tone: 'info' })
       return
     }
     updateInfo.value = result
-    const sourceName = result.source === 'github' ? 'GitHub' : result.source === 'cdn' ? 'Cloudflare 代理' : '自建服务'
+    const sourceName = UPDATE_SOURCE_LABELS[result.source] || (result.source === 'cdn' ? 'Cloudflare 代理' : '自建服务')
     showToast({
       message: `发现新版本 ${result.version}（${sourceName}），可下载安装`,
       tone: 'success'
     })
   } catch (e) {
     showToast({ message: `检查更新失败：${e.message}`, tone: 'error' })
+  } finally {
+    updateChecking.value = false
+    updateCheckProgress.value = null
   }
 }
 
@@ -888,7 +920,15 @@ function openPolicy(name) {
       <div class="settings-row">
         <div class="settings-label">版本与更新</div>
         <div class="settings-control">
-          <FpButton size="sm" variant="glass" @click="checkUpdate">检查更新</FpButton>
+          <FpButton
+            size="sm"
+            variant="glass"
+            :loading="updateChecking"
+            :disabled="updateChecking || installing"
+            @click="checkUpdate"
+          >
+            {{ updateChecking ? '检查中…' : '检查更新' }}
+          </FpButton>
           <FpButton
             v-if="updateInfo"
             size="sm"
@@ -900,6 +940,12 @@ function openPolicy(name) {
             {{ installing ? (updatePercent > 0 ? `下载中 ${updatePercent.toFixed(0)}%` : '准备下载…') : `下载 ${updateInfo.version}` }}
           </FpButton>
         </div>
+      </div>
+      <div v-if="updateChecking" class="update-progress">
+        <div class="update-progress-track is-checking">
+          <div class="update-progress-bar"></div>
+        </div>
+        <div class="update-progress-text">{{ updateCheckStatusText }}</div>
       </div>
       <div v-if="installing && updateProgress" class="update-progress">
         <div class="update-progress-track">
@@ -994,6 +1040,15 @@ function openPolicy(name) {
   border-radius: 999px;
   background: linear-gradient(90deg, #0a84ff, #5ac8fa);
   transition: width 0.2s ease;
+}
+.update-progress-track.is-checking .update-progress-bar {
+  width: 36%;
+  transition: none;
+  animation: update-check-slide 1.15s ease-in-out infinite;
+}
+@keyframes update-check-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(300%); }
 }
 .update-progress-text {
   margin-top: 8px;

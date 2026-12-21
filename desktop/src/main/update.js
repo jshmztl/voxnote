@@ -135,7 +135,8 @@ export async function resolveUpdate({
   cdnBase = UPDATE_CDN_BASE,
   cnbRepo = UPDATE_CNB_REPO,
   fetchImpl = fetch,
-  timeoutMs = 8000
+  timeoutMs = 8000,
+  onProgress = null
 }) {
   const base = String(baseUrl || '').replace(/\/$/, '')
   const cdn = String(cdnBase || '').replace(/\/$/, '')
@@ -162,8 +163,10 @@ export async function resolveUpdate({
   if (base) sources.push({ name: 'server', updateUrl: `${base}/update.json`, base })
   if (!sources.length) throw new Error('缺少更新服务地址')
 
+  let doneCount = 0
   const settled = await Promise.all(
     sources.map(async (source) => {
+      let item
       try {
         const res = await fetchImpl(`${source.updateUrl}?t=${Date.now()}`, {
           redirect: 'follow',
@@ -172,10 +175,19 @@ export async function resolveUpdate({
         })
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const info = await res.json()
-        return parseUpdateInfo(info, source.name, source.base)
+        item = parseUpdateInfo(info, source.name, source.base)
       } catch (e) {
-        return { error: `${source.name}: ${(e && e.message) || e}` }
+        item = { error: `${source.name}: ${(e && e.message) || e}` }
       }
+      doneCount += 1
+      if (typeof onProgress === 'function') {
+        try {
+          onProgress({ source: source.name, ok: !item.error, done: doneCount, total: sources.length })
+        } catch {
+          /* 进度回调异常不影响检查结果 */
+        }
+      }
+      return item
     })
   )
 
