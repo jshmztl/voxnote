@@ -9,6 +9,7 @@ import { useRoute } from 'vue-router'
 import { showToast } from 'fluidpill'
 import { loadSettings } from '../data/settings'
 import { API_BASE } from '../data/api'
+import { findChangelog } from '../data/changelog'
 
 const route = useRoute()
 const desktop = typeof window !== 'undefined' && Boolean(window.voxnote && window.voxnote.update)
@@ -33,8 +34,13 @@ function promptAllowed() {
   if (!desktop) return false
   if (QUIET_ROUTES.includes(route.name)) return false
   if (route.meta && route.meta.bare) return false
+  /* 更新说明等其他弹窗正开着时先不叠加，等下次聚焦 / 定时检查再提示 */
+  if (typeof document !== 'undefined' && document.querySelector('.fp-modal')) return false
   return true
 }
+
+/* 新版本若已写进内置更新说明，弹窗里直接展示详细更新内容；否则退回 update.json 的 notes */
+const nextEntry = computed(() => (updateInfo.value ? findChangelog(updateInfo.value.version) : null))
 
 function skippedVersion() {
   try {
@@ -179,8 +185,18 @@ onBeforeUnmount(() => {
     </template>
     <p class="modal-note">
       当前版本 v{{ currentVersion || '—' }}，新版本 v{{ updateInfo.version }} 已发布。
-      <template v-if="updateInfo.notes">{{ updateInfo.notes }}</template>
+      <template v-if="!nextEntry && updateInfo.notes">{{ updateInfo.notes }}</template>
     </p>
+    <div v-if="nextEntry" class="update-notify-changes">
+      <p class="unc-title">{{ nextEntry.title }}</p>
+      <div v-for="group in nextEntry.groups" :key="group.label" class="unc-group">
+        <span class="unc-label" :class="group.tone || 'improve'">{{ group.label }}</span>
+        <ul class="unc-items">
+          <li v-for="item in group.items" :key="item">{{ item }}</li>
+        </ul>
+      </div>
+      <p class="unc-tip">更新后首次打开会自动展示本次更新说明，历史记录可在「设置 → 关于 → 更新说明」查看。</p>
+    </div>
     <div v-if="installing && updateProgress" class="update-notify-progress">
       <div class="update-progress-track">
         <div class="update-progress-bar" :style="{ width: `${updatePercent}%` }"></div>
@@ -198,6 +214,73 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.update-notify-changes {
+  margin: 10px 0 2px;
+  padding: 10px 12px;
+  max-height: 240px;
+  overflow-y: auto;
+  border-radius: 12px;
+  background: var(--surface-3);
+  border: 1px solid var(--color-border);
+}
+.unc-title {
+  margin: 0 0 6px;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--color-text-primary);
+}
+.unc-group {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 5px;
+}
+.unc-label {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.7;
+}
+.unc-label.new { color: #1b8a4b; background: rgba(52, 199, 89, 0.14); }
+.unc-label.improve { color: #0a74d8; background: rgba(10, 132, 255, 0.13); }
+.unc-label.fix { color: #b86a00; background: rgba(255, 149, 0, 0.15); }
+.unc-items {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+}
+.unc-items li {
+  position: relative;
+  padding-left: 10px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--color-text-secondary);
+  word-break: break-word;
+}
+.unc-items li::before {
+  content: "";
+  position: absolute;
+  left: 1px;
+  top: 0.62em;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--color-text-tertiary);
+  opacity: 0.7;
+}
+.unc-tip {
+  margin: 8px 0 0;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--color-text-tertiary);
+}
 .update-notify-progress {
   margin: 12px 0 4px;
   padding: 10px 12px;

@@ -3,7 +3,9 @@
  * 不跳转路由，会中打开也不会打断会议；内容见 data/help.js。 */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import Icon from './Icon.vue'
+import ChangelogDialog from './ChangelogDialog.vue'
 import { HELP_CATEGORIES, HELP_FAQS, HELP_SHORTCUT_GROUPS, HELP_STEPS } from '../data/help'
+import { LATEST_CHANGELOG_VERSION } from '../data/changelog'
 
 const props = defineProps({
   visible: { type: Boolean, default: false }
@@ -17,6 +19,8 @@ const desktopShell =
 const query = ref('')
 const openFaq = ref('')
 const version = ref('')
+const changelogOpen = ref(false)
+const displayVersion = computed(() => version.value || LATEST_CHANGELOG_VERSION)
 const panelRef = ref(null)
 let lastFocus = null
 let prevHtmlOverflow = ''
@@ -82,6 +86,8 @@ function toggleFaq(id) {
 /* 捕获阶段处理按键：Esc 关闭；面板打开时屏蔽底层页面的快捷键（如校对页的 J/K/Enter） */
 function onKeydownCapture(e) {
   if (!props.visible) return
+  /* 更新说明弹窗盖在帮助抽屉上时，把按键交给弹窗自己处理 */
+  if (changelogOpen.value) return
   if (e.key === 'Escape') {
     e.preventDefault()
     e.stopPropagation()
@@ -281,12 +287,18 @@ onBeforeUnmount(() => {
 
           <footer class="help-foot">
             <span>声笺 VoxNote</span>
-            <span v-if="version" class="mono">v{{ version }}</span>
+            <div class="help-foot-right">
+              <button type="button" class="help-changelog" @click="changelogOpen = true">
+                更新说明
+              </button>
+              <span class="mono">v{{ displayVersion }}</span>
+            </div>
           </footer>
         </aside>
       </div>
     </Transition>
   </Teleport>
+  <ChangelogDialog v-model:visible="changelogOpen" :current-version="displayVersion" />
 </template>
 
 <style scoped>
@@ -297,11 +309,12 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: flex-end;
   padding: 14px;
-  background: rgba(10, 12, 18, 0.26);
-  -webkit-backdrop-filter: blur(3px) saturate(120%);
-  backdrop-filter: blur(3px) saturate(120%);
+  background: rgba(8, 10, 16, 0.4);
+  -webkit-backdrop-filter: blur(4px) saturate(120%);
+  backdrop-filter: blur(4px) saturate(120%);
 }
 
+/* 帮助内容是长时间阅读的文本：用不透明实底，避免壁纸 / 背景透上来影响可读性 */
 .help-panel {
   width: min(600px, 100%);
   height: 100%;
@@ -309,12 +322,10 @@ onBeforeUnmount(() => {
   flex-direction: column;
   overflow: hidden;
   border-radius: var(--r-2xl);
-  border: 1px solid var(--glass-border);
-  background-color: var(--glass-bg-strong);
-  background-image: var(--glass-sheen);
-  box-shadow: var(--glass-shadow), var(--glass-inset);
-  -webkit-backdrop-filter: blur(var(--glass-blur-strong)) saturate(180%);
-  backdrop-filter: blur(var(--glass-blur-strong)) saturate(180%);
+  border: 1px solid var(--panel-solid-border, var(--color-border));
+  background-color: var(--panel-solid, var(--color-bg-elevated));
+  background-image: none;
+  box-shadow: var(--panel-solid-shadow, var(--glass-shadow));
   color: var(--color-text-primary);
 }
 
@@ -566,6 +577,21 @@ onBeforeUnmount(() => {
   font-size: 11px;
   color: var(--color-text-tertiary);
 }
+.help-foot-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.help-changelog {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 11px;
+  color: var(--color-accent);
+  cursor: pointer;
+  transition: opacity 0.18s ease;
+}
+.help-changelog:hover { opacity: 0.75; text-decoration: underline; }
 
 /* 抽屉动画 */
 .help-drawer-enter-active,

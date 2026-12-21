@@ -5,7 +5,7 @@ export const HELP_STEPS = [
   { step: '01', title: '发起 / 加入', desc: '创建会议获得 9 位会议号，或输入会议号、邀请链接加入' },
   { step: '02', title: '会前预览', desc: '确认麦克风与扬声器，完成入会自检，查看会议议程' },
   { step: '03', title: '会中录音与字幕', desc: '主持人开启分轨录音与实时字幕，可随时暂停、静音或呼出悬浮窗' },
-  { step: '04', title: '回放 · 校对 · 导出', desc: '会后自动识别，对照音频校对字幕，导出 SRT / ASS / PNG' }
+  { step: '04', title: '回放 · 校对 · 导出', desc: '会后自动识别，对照音频校对字幕，导出 SRT / ASS / PNG / TXT / Markdown' }
 ]
 
 export const HELP_CATEGORIES = [
@@ -92,6 +92,12 @@ export const HELP_CATEGORIES = [
         title: '自动检查更新',
         desc: '启动后自动检查，之后每 4 小时检查一次；发现新版本弹窗提示，可立即更新、稍后或忽略此版本。下载时多源测速择优并校验 SHA-256。',
         where: '设置 → 关于 · 检查更新'
+      },
+      {
+        icon: 'file-text',
+        title: '版本更新说明',
+        desc: '更新后首次打开自动展示本次更新了哪些内容；也可以随时在「设置 → 关于」或本帮助底部打开更新说明，查看最近 5 个版本的新增、改进与修复记录。',
+        where: '设置 → 关于 · 更新说明 / 帮助底部'
       }
     ]
   },

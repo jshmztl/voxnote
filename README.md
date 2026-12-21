@@ -25,7 +25,7 @@
 | 跨会议搜索 | 会议列表直接搜索标题、会议号与可见会议的字幕正文（SQLite FTS5，1–2 字短词退化为逐条匹配），点击结果定位到时间轴对应片段 |
 | 会中协作 | 议程与倒计时（超时提醒、结束后保留实际用时）、锁定会议、全员静音（状态落库、重连沿用、可自行解除）、开始 / 暂停 / 继续 / 停止录音提示音、录制中手动暂停 / 继续 |
 | 会中可靠性 | 网络质量分级告警、断线自愈重连、设备热插拔、OBS 录制联动、空场跳过静音片；自绘玻璃标题栏，关闭时可选择最小化到托盘（可记住选择，会中退出有明确警示），会中最小化/隐藏自动呼出可置顶悬浮窗（固定 240×74，只显示优先级最高的当前发言人 + 实时音量条，纯图标操作）、托盘常驻、全局快捷键（Ctrl/Cmd+Shift+M / C / R） |
-| 帮助中心 | 应用内提供使用流程、特性导览、快捷键与常见问题，会中打开不打断会议 |
+| 帮助中心与更新说明 | 应用内提供使用流程、特性导览、快捷键与常见问题，会中打开不打断会议；帮助抽屉使用不透明实底保证长文可读。更新后首次打开自动弹出当前版本更新说明，设置 → 关于与帮助底部可查看最近 5 个版本的新增 / 改进 / 修复记录 |
 
 ## 架构
 
@@ -156,6 +156,8 @@ cd server && npm test
 ## 发布与自动更新（GitHub Actions + 腾讯 CNB）
 
 发布流程在 `.github/workflows/release.yml`，产物与自动更新元数据同时发布到 GitHub Releases（仓库为 public，下载无需令牌）与腾讯 CNB 国内镜像（客户端首选下载 / 更新源）：`publish-cnb.yml` 与 `scripts/publish-cnb.mjs` 负责上传安装包与 `latest` 元数据，`sync-cnb.yml` 在 main 推送后自动把 main 与全部 tags 同步到 CNB。Cloudflare Worker 代理 `https://dl.jshmztl.de5.net`（源码见 `cloudflare/voxnote-cdn/`，`npx wrangler deploy` 部署，只代理本仓库 Release 下载路径并提供 `/update.json`）继续作为备用下载源。
+
+> **推送 main 与发版的区别**：推送 main 只会自动触发 `sync-cnb.yml` 镜像源码与 tags（需仓库 Secret `CNB_TOKEN`，未配置时工作流会告警并跳过）；安装包与 `update.json` 只有在发布 Release（手动触发 `release.yml` 或推送 `v*` tag）时才会构建并自动上传到 CNB。只推代码不会更新国内用户下载的安装包，需要新版本时请触发 Release 工作流。发版前请在 `voxnote-vue/src/data/changelog.js` 最前面追加本版本的更新说明（保留最近 5 个版本），可在 `workflow_dispatch` 的 `notes` 填入摘要；更新后首次启动会自动弹出该版本说明。
 
 **发起一次发布**
 

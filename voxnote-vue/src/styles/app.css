@@ -14,6 +14,11 @@
   --glass-blur: 26px;
   --glass-blur-strong: 40px;
 
+  /* 不透明面板：用于需要长时间阅读的抽屉 / 说明弹层（帮助中心等） */
+  --panel-solid: #ffffff;
+  --panel-solid-border: rgba(31, 41, 55, 0.14);
+  --panel-solid-shadow: 0 20px 56px rgba(20, 30, 50, 0.24), 0 2px 8px rgba(20, 30, 50, 0.08);
+
   --blob-a: rgba(0, 122, 255, 0.22);
   --blob-b: rgba(255, 55, 95, 0.14);
   --blob-c: rgba(52, 199, 89, 0.15);
@@ -53,6 +58,9 @@
     --blob-d: rgba(255, 159, 10, 0.13);
     --grid-line: rgba(255, 255, 255, 0.05);
     --surface-3: rgba(255, 255, 255, 0.08);
+    --panel-solid: #1c1f26;
+    --panel-solid-border: rgba(255, 255, 255, 0.12);
+    --panel-solid-shadow: 0 24px 64px rgba(0, 0, 0, 0.5), 0 2px 10px rgba(0, 0, 0, 0.32);
   }
 }
 
@@ -69,6 +77,9 @@
   --blob-d: rgba(255, 159, 10, 0.13);
   --grid-line: rgba(255, 255, 255, 0.05);
   --surface-3: rgba(255, 255, 255, 0.08);
+  --panel-solid: #1c1f26;
+  --panel-solid-border: rgba(255, 255, 255, 0.12);
+  --panel-solid-shadow: 0 24px 64px rgba(0, 0, 0, 0.5), 0 2px 10px rgba(0, 0, 0, 0.32);
 }
 
 @supports not ((backdrop-filter: blur(2px)) or (-webkit-backdrop-filter: blur(2px))) {

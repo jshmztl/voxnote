@@ -4,6 +4,8 @@ import { useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import AsrModelSources from '../components/AsrModelSources.vue'
+import ChangelogDialog from '../components/ChangelogDialog.vue'
+import { LATEST_CHANGELOG_VERSION } from '../data/changelog'
 import { themeModel, themeItems } from '../composables/useAppTheme'
 import { listAudioInputs, deviceLabel } from '../utils/audio'
 import { displayName } from '../data/auth'
@@ -22,6 +24,7 @@ const defaults = SETTINGS_DEFAULTS
 
 const settings = reactive(loadSettings())
 const resetOpen = ref(false)
+const changelogOpen = ref(false)
 
 watch(
   settings,
@@ -38,6 +41,11 @@ const micTitle = computed(() => {
 })
 /* 桌面端版本号：检查更新用真实值，网页版没有这个接口 */
 const appInfo = ref(null)
+/* 关于卡片与更新说明里显示的版本号：网页版退回更新说明里的最新版本 */
+const displayVersion = computed(() => {
+  const info = appInfo.value
+  return (info && info.version) || LATEST_CHANGELOG_VERSION
+})
 /* 桌面端专属能力：网页版隐藏全局快捷键设置 */
 const desktopShell = typeof window !== 'undefined' && Boolean(window.voxnote && window.voxnote.shortcuts)
 /* 关闭主窗口的行为：每次询问 / 最小化到托盘（会中自动呼出悬浮窗）/ 直接退出 */
@@ -676,7 +684,7 @@ function openPolicy(name) {
     <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
       <div class="card-head">
         <h2>关于</h2>
-        <span class="badge neutral mono">v{{ (appInfo && appInfo.version) || '0.1.1' }}</span>
+        <span class="badge neutral mono">v{{ displayVersion }}</span>
       </div>
       <div class="settings-row">
         <div class="settings-label">版本与更新</div>
@@ -699,6 +707,15 @@ function openPolicy(name) {
           <div class="update-progress-bar" :style="{ width: `${updatePercent}%` }"></div>
         </div>
         <div class="update-progress-text">{{ updateStatusText }}</div>
+      </div>
+      <div class="settings-row">
+        <div class="settings-label">
+          更新说明
+          <span class="settings-hint">查看当前版本与历史版本的更新内容（保留最近 5 个版本）</span>
+        </div>
+        <div class="settings-control">
+          <FpButton size="sm" variant="glass" @click="changelogOpen = true">查看更新记录</FpButton>
+        </div>
       </div>
       <div class="settings-row">
         <div class="settings-label">诊断日志</div>
@@ -725,6 +742,7 @@ function openPolicy(name) {
       <FpButton variant="danger" @click="resetSettings">确认恢复</FpButton>
     </template>
   </FpModal>
+  <ChangelogDialog v-model:visible="changelogOpen" :current-version="displayVersion" />
 </template>
 
 <style scoped>
