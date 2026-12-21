@@ -681,7 +681,7 @@
             校对完直接导出 SRT、ASS、PNG、TXT 或 Markdown——整条链路不经过云端，也没有按分钟计费。
           </p>
           <div class="hero-actions">
-            <a class="btn btn-primary" href="https://cnb.cool/jshmztl/voxnote/-/releases/download/v0.1.15/VoxNote-0.1.15-x64-setup.exe" download data-download>
+            <a class="btn btn-primary" href="https://cnb.cool/jshmztl/voxnote/-/releases/download/v0.1.16/VoxNote-0.1.16-x64-setup.exe" download data-download>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 19h16" stroke-linecap="round" stroke-linejoin="round"/></svg>
               下载 Windows 版
             </a>
@@ -912,13 +912,13 @@
           <h2>装好就能开会。</h2>
           <p>桌面端负责录音、识别与校对，服务器只保存数据与编排任务。安装包优先经由腾讯 CNB 国内 CDN 分发（不可用时自动回退 GitHub / Cloudflare 代理），启动后与每隔 4 小时自动检查更新；也可以直接在本页重新下载覆盖安装。</p>
           <div class="dl-actions">
-            <a class="btn btn-primary btn-download" href="https://cnb.cool/jshmztl/voxnote/-/releases/download/v0.1.15/VoxNote-0.1.15-x64-setup.exe" download data-download>
+            <a class="btn btn-primary btn-download" href="https://cnb.cool/jshmztl/voxnote/-/releases/download/v0.1.16/VoxNote-0.1.16-x64-setup.exe" download data-download>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 19h16" stroke-linecap="round" stroke-linejoin="round"/></svg>
               下载 Windows 安装包
             </a>
           </div>
           <div class="dl-meta">
-            <span id="versionText">版本 0.1.15</span>
+            <span id="versionText">版本 0.1.16</span>
             <span id="sizeText">约 120 MB</span>
             <span>NSIS · x64</span>
           </div>
@@ -1102,7 +1102,7 @@
     /* 版本、下载地址与体积都以 update.json 为准：优先同域 /update.json（每次发版同步，url 指向腾讯 CNB 国内 CDN），
      * 取不到再回退 GitHub 最新 Release 的 update.json 与 Cloudflare 代理，最后才用页面里的兜底文案。
      * 注意：CNB 的下载入口对带 Origin 头的跨域请求会返回 403，所以页面只读这里列出的元数据、下载按钮直接跳转 CNB，不在前端 fetch CNB */
-    var fallbackUrl = 'https://cnb.cool/jshmztl/voxnote/-/releases/download/v0.1.15/VoxNote-0.1.15-x64-setup.exe';
+    var fallbackUrl = 'https://cnb.cool/jshmztl/voxnote/-/releases/download/v0.1.16/VoxNote-0.1.16-x64-setup.exe';
     var updateSources = [
       '/update.json',
       'https://github.com/jshmztl/voxnote/releases/latest/download/update.json',
