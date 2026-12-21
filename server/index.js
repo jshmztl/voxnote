@@ -502,10 +502,12 @@ async function ensureMeetingAudioMix(meeting, format) {
           pushSilence(slot.startMs - cursorMs)
           inputArgs.push('-i', slot.asset.filePath)
           const label = `a${inputIndex}`
+          /* 用 whole_len（按 48 kHz 采样点数）而不是 whole_dur：服务器上的静态 ffmpeg 版本较旧，没有 whole_dur */
+          const slotSamples = Math.max(1, Math.round((slotMs / 1000) * 48000))
           chains.push(
             `[${inputIndex}:a]aresample=48000,` +
               `aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,` +
-              `apad=whole_dur=${sec(slotMs)},atrim=end=${sec(slotMs)},asetpts=PTS-STARTPTS[${label}]`
+              `apad=whole_len=${slotSamples},atrim=end=${sec(slotMs)},asetpts=PTS-STARTPTS[${label}]`
           )
           inputIndex += 1
           parts.push(label)
