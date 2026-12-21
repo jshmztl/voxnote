@@ -71,6 +71,7 @@ export function buildMeetingDetail(meeting, participants = [], extra = {}) {
 
   const names = Array.isArray(meeting.members) ? meeting.members : []
   const memberIds = Array.isArray(meeting.memberIds) ? meeting.memberIds : []
+  const memberProfiles = Array.isArray(meeting.memberProfiles) ? meeting.memberProfiles : []
   const isLive = meeting.status === 'live'
   const isExpired = meeting.status === 'expired'
 
@@ -78,11 +79,13 @@ export function buildMeetingDetail(meeting, participants = [], extra = {}) {
   const people = names.map((name, index) => {
     const seeded = participants.find((item) => item.name === name)
     const userId = memberIds[index] || ''
+    const profile = memberProfiles[index] || {}
     return {
       id: trtcIdForUser(userId) || `p${index + 1}`,
       pid: trtcIdForUser(userId),
       userId,
       name,
+      avatar: profile.avatar || '',
       role: index === 0 ? '主持人' : (seeded && seeded.role) || '参会者',
       color: (seeded && seeded.c) || colorOf(name),
       joinSec: null,
@@ -108,6 +111,7 @@ export function buildMeetingDetail(meeting, participants = [], extra = {}) {
       pid: asset.pid || '',
       userId: '',
       name: asset.pid ? `参会者 ${asset.pid.slice(-4)}` : '未知成员',
+      avatar: '',
       role: '参会者',
       color: colorOf(asset.pid),
       joinSec: null,
@@ -182,6 +186,7 @@ export function buildMeetingDetail(meeting, participants = [], extra = {}) {
       id: row.id,
       participantId: person.id,
       name: person.name,
+      avatar: person.avatar || '',
       color: person.color,
       part: Number(row.part) || 1,
       offsetMs: Number(row.offsetMs) || 0,

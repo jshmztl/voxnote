@@ -18,10 +18,14 @@ export function subscribe(meetingId, res) {
   }
   set.add(res)
 
-  /* 25 秒一次心跳，防止中间代理把空闲连接掐掉 */
-  const timer = setInterval(() => {
-    res.write(': ping\n\n')
-  }, 25000)
+  /* 15 秒一次具名 ping 事件：既防止代理掐掉空闲连接，也让客户端能感知连接是否还活着
+   * （SSE 注释帧对浏览器 JS 不可见，无法用来做卡死检测） */
+  const ping = () => {
+    if (res.writableEnded || res.destroyed) return
+    res.write(frame('ping', { t: Date.now() }))
+  }
+  ping()
+  const timer = setInterval(ping, 15000)
 
   return () => {
     clearInterval(timer)

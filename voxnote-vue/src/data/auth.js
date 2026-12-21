@@ -45,6 +45,10 @@ export function displayName() {
   return (auth.user && (auth.user.displayName || auth.user.username)) || '我'
 }
 
+export function avatarSrc() {
+  return (auth.user && auth.user.avatar) || ''
+}
+
 export async function login({ username, password }) {
   const data = await serverRequest('/v1/auth/login', { method: 'POST', body: { username, password } })
   persist(data.token, data.user)
@@ -63,6 +67,23 @@ export async function register({ username, password, displayName: name }) {
 export async function refreshUser() {
   const data = await serverRequest('/v1/auth/me')
   persist(auth.token, data.user)
+  return data.user
+}
+
+/* 个人资料：只提交发生变化或需要更新的字段，服务端会校验并返回最新用户 */
+export async function updateProfile(payload) {
+  const data = await serverRequest('/v1/me/profile', { method: 'PATCH', body: payload })
+  persist(auth.token, data.user)
+  return data.user
+}
+
+/* 修改密码：服务端轮换令牌版本并返回新令牌，本设备无感保持登录 */
+export async function changePassword({ currentPassword, newPassword }) {
+  const data = await serverRequest('/v1/me/password', {
+    method: 'POST',
+    body: { currentPassword, newPassword }
+  })
+  persist(data.token, data.user)
   return data.user
 }
 

@@ -7,6 +7,7 @@ import {
   ping,
   downloadExportFile,
   downloadAssetFile,
+  downloadAudioMixFile,
   serverRequest,
   uploadBlob,
   isDesktop,
@@ -168,6 +169,11 @@ export const API = {
     return downloadAssetFile(id, assetId, fileName, saveFn, format)
   },
 
+  /* ---- 合并导出全部参会者音轨为一个多音轨 MP4 / MKV（仅主持人，写一条导出历史） ---- */
+  downloadAudioMix(id, fileName, saveFn, format = 'mp4') {
+    return downloadAudioMixFile(id, fileName, saveFn, format)
+  },
+
   /* POST /v1/meetings/join  { code } */
   async joinMeeting(code) {
     const data = await serverRequest('/v1/meetings/join', { method: 'POST', body: { code } })
@@ -228,7 +234,7 @@ export const API = {
     })
   },
 
-  /* POST /v1/meetings/:id/heartbeat —— 主持人心跳，掉线 60 秒服务端自动结束 */
+  /* POST /v1/meetings/:id/heartbeat —— 主持人心跳（浏览器端兜底），短暂掉线先提示重连，超过 120 秒才结束 */
   heartbeat(id) {
     return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/heartbeat`, { method: 'POST' })
   },
@@ -306,7 +312,7 @@ export const API = {
    * EventSource 不能带 Authorization，令牌走 query；断线重连时用 after 游标补齐 */
   subscribeEvents(
     id,
-    { after = 0, onCaption, onCaptionDraft, onCaptionDiscard, onCaptions, onRecording, onMember, onMeeting, onAgenda, onMinutes, onChapters, onError, onOpen } = {}
+    { after = 0, onCaption, onCaptionDraft, onCaptionDiscard, onCaptions, onRecording, onMember, onMeeting, onAgenda, onMinutes, onChapters, onCursor, onPing, onError, onOpen } = {}
   ) {
     const source = new EventSource(
       `${API_BASE}/v1/meetings/${encodeURIComponent(id)}/events?after=${after}&token=${encodeURIComponent(authToken())}`
@@ -358,6 +364,16 @@ export const API = {
       const item = parse(event)
       if (item && onChapters) onChapters(item)
     })
+    /* 服务端建连 / 重连时补发 backlog 后下发的精确游标 */
+    source.addEventListener('cursor', (event) => {
+      const item = parse(event)
+      if (item && onCursor) onCursor(item)
+    })
+    /* 具名心跳：客户端据此判断长连接是否还活着 */
+    source.addEventListener('ping', (event) => {
+      const item = parse(event)
+      if (onPing) onPing(item || {})
+    })
     source.onopen = () => {
       if (onOpen) onOpen()
     }
@@ -403,22 +419,6 @@ export const API = {
   /* PATCH /v1/me/settings { retentionDays }，0 表示永久 */
   saveMySettings(retentionDays) {
     return serverRequest('/v1/me/settings', { method: 'PATCH', body: { retentionDays } })
-  },
-
-  /* POST /v1/meetings/:id/assets?silent=1 —— 空场分片只推进时间轴，不上传音频 */
-  advanceSilentChunk(id, meta) {
-    const params = new URLSearchParams({
-      pid: String(meta.pid || ''),
-      part: String(meta.part || 1),
-      offsetMs: String(meta.offsetMs || 0),
-      durationMs: String(meta.durationMs || 0),
-      seq: String(meta.seq || 0),
-      silent: '1'
-    })
-    return serverRequest(`/v1/meetings/${encodeURIComponent(id)}/assets?${params}`, {
-      method: 'POST',
-      body: {}
-    })
   },
 
   /* GET /v1/meetings/:id/exports —— 导出记录与过期状态都在服务端 */

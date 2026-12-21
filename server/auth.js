@@ -3,9 +3,12 @@
  * 签名密钥首次启动随机生成并存进 meta 表，避免重启后所有人被登出。
  */
 import { createHmac, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto'
-import { findUserById, findUserByUsername, getAuthSecret, insertUser } from './db.js'
+import { findUserById, findUserByUsername, getAuthSecret, insertUser, updateUserPassword, updateUserProfile } from './db.js'
 
 const TOKEN_TTL_SEC = 7 * 24 * 3600
+/* 头像以 data URL 存库，限制字符串长度，避免把数据库和登录响应撑大 */
+const MAX_AVATAR_CHARS = 180 * 1024
+const AVATAR_PATTERN = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/
 
 function base64url(input) {
   return Buffer.from(input).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
@@ -29,18 +32,35 @@ function sign(payload) {
 }
 
 export function publicUser(user) {
-  return { id: user.id, username: user.username, displayName: user.displayName, createdAt: user.createdAt }
+  return {
+    id: user.id,
+    username: user.username,
+    displayName: user.displayName,
+    avatar: user.avatar || '',
+    bio: user.bio || '',
+    createdAt: user.createdAt
+  }
 }
 
 function normalizeUsername(value) {
   return String(value || '').trim()
 }
 
-function validateCredentials(username, password) {
+function validateUsername(username) {
   if (username.length < 2 || username.length > 24) return '用户名需 2-24 个字符'
   if (/\s/.test(username)) return '用户名不能包含空格'
-  if (String(password || '').length < 6) return '密码至少 6 位'
   return ''
+}
+
+function validatePassword(password) {
+  const length = String(password || '').length
+  if (length < 6) return '密码至少 6 位'
+  if (length > 128) return '密码不能超过 128 位'
+  return ''
+}
+
+function validateCredentials(username, password) {
+  return validateUsername(username) || validatePassword(password)
 }
 
 export function register({ username, password, displayName }) {
@@ -113,4 +133,77 @@ export function userFromToken(authorization) {
   /* 管理员重置密码会递增 token_version，旧令牌随之失效 */
   if ((Number(payload.ver) || 0) !== (Number(user.tokenVersion) || 0)) return null
   return publicUser(user)
+}
+
+function authError(message, status = 400) {
+  const error = new Error(message)
+  error.status = status
+  return error
+}
+
+/* 更新个人资料：昵称 / 用户名 / 简介 / 头像；只处理请求里出现的字段 */
+export function updateProfile(userId, payload = {}) {
+  const current = findUserById(userId)
+  if (!current) throw authError('账号不存在', 404)
+
+  const changes = {}
+  if (payload.username !== undefined) {
+    const name = normalizeUsername(payload.username)
+    const problem = validateUsername(name)
+    if (problem) throw authError(problem)
+    const existing = findUserByUsername(name)
+    if (existing && existing.id !== current.id) throw authError('该用户名已被占用', 409)
+    changes.username = name
+  }
+  if (payload.displayName !== undefined) {
+    const name = String(payload.displayName ?? '').trim()
+    if (!name) throw authError('显示名称不能为空')
+    if (name.length > 24) throw authError('显示名称不能超过 24 个字符')
+    if (/[\r\n]/.test(name)) throw authError('显示名称不能包含换行')
+    changes.displayName = name
+  }
+  if (payload.bio !== undefined) {
+    const bio = String(payload.bio ?? '').trim()
+    if (bio.length > 120) throw authError('个人简介不能超过 120 个字符')
+    changes.bio = bio
+  }
+  if (payload.avatar !== undefined) {
+    const avatar = String(payload.avatar ?? '').trim()
+    if (avatar) {
+      if (!AVATAR_PATTERN.test(avatar)) throw authError('头像格式不支持，请上传 PNG / JPG / WebP 图片')
+      if (avatar.length > MAX_AVATAR_CHARS) throw authError('头像文件过大，请换一张更小的图片')
+    }
+    changes.avatar = avatar
+  }
+
+  const changed = Object.keys(changes)
+  const updated = changed.length ? updateUserProfile(current.id, changes) : current
+  return { user: publicUser(updated), changed }
+}
+
+/* 修改密码：校验旧密码，重算盐值与哈希，递增令牌版本号并签发新令牌 */
+export function changePassword(userId, { currentPassword, newPassword } = {}) {
+  const user = findUserById(userId)
+  if (!user) throw authError('账号不存在', 404)
+
+  const current = String(currentPassword || '')
+  const provided = Buffer.from(hashPassword(current, user.salt), 'hex')
+  const stored = Buffer.from(user.passwordHash, 'hex')
+  if (provided.length !== stored.length || !timingSafeEqual(provided, stored)) {
+    throw authError('当前密码不正确')
+  }
+
+  const next = String(newPassword || '')
+  const problem = validatePassword(next)
+  if (problem) throw authError(problem)
+  if (next === current) throw authError('新密码不能与当前密码相同')
+
+  const salt = randomBytes(16).toString('hex')
+  const passwordHash = hashPassword(next, salt)
+  const tokenVersion = (Number(user.tokenVersion) || 0) + 1
+  const updated = updateUserPassword(user.id, { salt, passwordHash, tokenVersion })
+  return {
+    user: publicUser(updated),
+    token: sign({ sub: updated.id, ver: tokenVersion, exp: Date.now() + TOKEN_TTL_SEC * 1000 })
+  }
 }

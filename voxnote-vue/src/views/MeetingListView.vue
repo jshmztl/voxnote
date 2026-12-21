@@ -124,6 +124,20 @@ function memberColor(name) {
   return avatarColor(name)
 }
 
+/* 会议成员 + 最新头像（服务端从 users 表实时关联，用户换头像后历史会议头像同步更新） */
+function memberList(meeting) {
+  const names = Array.isArray(meeting.members) ? meeting.members : []
+  const profiles = Array.isArray(meeting.memberProfiles) ? meeting.memberProfiles : []
+  return names.map((name, index) => {
+    const profile = profiles[index] || {}
+    return {
+      key: `${profile.id || name}-${index}`,
+      name,
+      avatar: profile.avatar || ''
+    }
+  })
+}
+
 async function load() {
   loading.value = true
   error.value = ''
@@ -383,14 +397,15 @@ onBeforeUnmount(() => {
 
           <div class="meeting-avatars">
             <div class="avatar-stack">
-              <div
-                v-for="(name, memberIndex) in meeting.members.slice(0, 4)"
-                :key="name"
-                class="avatar sm"
-                :style="{ '--c': memberColor(name), zIndex: 10 - memberIndex }"
-              >
-                {{ name.charAt(0) }}
-              </div>
+              <UserAvatar
+                v-for="(member, memberIndex) in memberList(meeting).slice(0, 4)"
+                :key="member.key"
+                size="sm"
+                :name="member.name"
+                :src="member.avatar"
+                :color="memberColor(member.name)"
+                :style="{ zIndex: 10 - memberIndex }"
+              />
               <span v-if="meeting.members.length > 4" class="avatar sm avatar-more">
                 +{{ meeting.members.length - 4 }}
               </span>
@@ -535,7 +550,7 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
   padding: 2px 8px;
   border-radius: var(--r-pill);
-  background: rgba(10, 132, 255, 0.12);
+  background: var(--color-accent-soft, rgba(10, 132, 255, 0.12));
   color: var(--color-accent, #0a84ff);
   font-size: 11px;
   margin-top: 1px;
@@ -577,7 +592,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   border-radius: 50%;
-  background: rgba(10, 132, 255, 0.12);
+  background: var(--color-accent-soft, rgba(10, 132, 255, 0.12));
   color: var(--color-accent, #0a84ff);
   font-size: 11px;
 }

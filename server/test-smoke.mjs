@@ -101,10 +101,66 @@ try {
   const regHost = await api('POST', '/v1/auth/register', null, { username: `host_${stamp}`, password: testPassword, displayName: '主持人甲' })
   const regMem = await api('POST', '/v1/auth/register', null, { username: `mem_${stamp}`, password: testPassword, displayName: '成员乙' })
   check('register host & member', regHost.json?.code === 0 && regMem.json?.code === 0)
-  const hostToken = regHost.json.data.token
+  let hostToken = regHost.json.data.token
   const memToken = regMem.json.data.token
   const hostId = regHost.json.data.user.id
   const memId = regMem.json.data.user.id
+
+  /* ---------- 个人资料与密码 ---------- */
+  const tinyAvatar = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+  const profileUpdate = await api('PATCH', '/v1/me/profile', hostToken, {
+    username: `host2_${stamp}`,
+    displayName: '主持人甲·改',
+    bio: '负责会议主持',
+    avatar: tinyAvatar
+  })
+  const meAfterProfile = await api('GET', '/v1/auth/me', hostToken)
+  check(
+    'profile update persists username/displayName/bio/avatar',
+    profileUpdate.json?.code === 0 &&
+      profileUpdate.json.data.user.username === `host2_${stamp}` &&
+      profileUpdate.json.data.user.displayName === '主持人甲·改' &&
+      profileUpdate.json.data.user.bio === '负责会议主持' &&
+      meAfterProfile.json?.data?.user?.avatar === tinyAvatar
+  )
+
+  const profileDup = await api('PATCH', '/v1/me/profile', hostToken, { username: `mem_${stamp}` })
+  check('profile rejects duplicate username (409)', profileDup.status === 409)
+  const profileBadAvatar = await api('PATCH', '/v1/me/profile', hostToken, { avatar: 'data:text/html;base64,AAAA' })
+  const profileHugeAvatar = await api('PATCH', '/v1/me/profile', hostToken, {
+    avatar: 'data:image/png;base64,' + 'A'.repeat(200 * 1024)
+  })
+  check(
+    'profile rejects invalid / oversized avatar (400)',
+    profileBadAvatar.status === 400 && profileHugeAvatar.status === 400
+  )
+  const profileBadName = await api('PATCH', '/v1/me/profile', hostToken, { displayName: '' })
+  check('profile rejects empty displayName (400)', profileBadName.status === 400)
+  const memberAvatar = await api('PATCH', '/v1/me/profile', memToken, { avatar: tinyAvatar })
+  check('member avatar saved', memberAvatar.json?.code === 0 && memberAvatar.json.data.user.avatar === tinyAvatar)
+
+  const newPassword = `N${stamp}aA2!`
+  const wrongPwd = await api('POST', '/v1/me/password', hostToken, {
+    currentPassword: 'definitely-wrong',
+    newPassword
+  })
+  const stillValid = await api('GET', '/v1/auth/me', hostToken)
+  check('password change rejects wrong current password (400)', wrongPwd.status === 400 && stillValid.json?.code === 0)
+
+  const changed = await api('POST', '/v1/me/password', hostToken, {
+    currentPassword: testPassword,
+    newPassword
+  })
+  const oldTokenAfter = await api('GET', '/v1/auth/me', hostToken)
+  const newTokenAfter = await api('GET', '/v1/auth/me', changed.json?.data?.token)
+  check(
+    'password change rotates token & invalidates old token',
+    changed.json?.code === 0 && oldTokenAfter.status === 401 && newTokenAfter.json?.code === 0
+  )
+  const oldLogin = await api('POST', '/v1/auth/login', null, { username: `host2_${stamp}`, password: testPassword })
+  const newLogin = await api('POST', '/v1/auth/login', null, { username: `host2_${stamp}`, password: newPassword })
+  check('old password rejected, new password logs in', oldLogin.status === 401 && newLogin.json?.code === 0)
+  hostToken = changed.json.data.token
 
   const created = await api('POST', '/v1/meetings', hostToken, { title: '本地测试会议', recording: true, captions: true })
   check('host creates meeting', created.json?.code === 0)
@@ -117,6 +173,17 @@ try {
   const start1 = await api('POST', `/v1/meetings/${midA}/start`, hostToken)
   const startedMs1 = start1.json?.data?.meeting?.startedMs
   check('host starts scheduled meeting', start1.json?.code === 0 && start1.json.data.meeting.status === 'live')
+  const liveProfiles = start1.json?.data?.meeting?.memberProfiles || []
+  check(
+    'meeting members carry latest avatar for list / live room',
+    liveProfiles.length === 2 && liveProfiles.every((item) => item.avatar === tinyAvatar)
+  )
+  const liveDetail = await api('GET', `/v1/meetings/${midA}/detail`, hostToken)
+  const detailAvatars = (liveDetail.json?.data?.participants || []).map((item) => item.avatar)
+  check(
+    'meeting detail participants & assets carry member avatar',
+    detailAvatars.length === 2 && detailAvatars.every((avatar) => avatar === tinyAvatar)
+  )
   await new Promise((r) => setTimeout(r, 30))
   const start2 = await api('POST', `/v1/meetings/${midA}/start`, hostToken)
   check('start on live is idempotent (startedMs unchanged)', start2.json?.code === 0 && start2.json.data.meeting.startedMs === startedMs1)
@@ -147,6 +214,9 @@ try {
     return cond()
   }
   await waitFor(() => sseRaw.text.includes(': connected'))
+  const gotPing = await waitFor(() => sseRaw.text.includes('event: ping'))
+  const gotCursor = await waitFor(() => sseRaw.text.includes('event: cursor'))
+  check('SSE sends named ping heartbeat and cursor', gotPing && gotCursor)
   const draftEvt = { kind: 'draft', pid: memPid, draftId: 'draft-test-1', t: 12.3, text: '这是草稿', seq: 1 }
   const draftByMember = await api('POST', `/v1/meetings/${midA}/caption-stream`, memToken, draftEvt)
   check('caption-stream rejects non-host (403)', draftByMember.status === 403)
@@ -164,10 +234,13 @@ try {
   )
   const subsAfter = await api('GET', `/v1/meetings/${midA}/subtitles?after=0`, hostToken)
   check(
-    'caption final persisted & broadcast with draftId',
+    'caption final persisted & broadcast with draftId + seq/cursor',
     finalByHost.json?.data?.inserted === 1 &&
       gotFinal &&
-      subsAfter.json.data.items.some((s) => s.text === '这是定稿。' && s.pid === memPid && s.t === 12.3)
+      sseRaw.text.includes('"cursor":1') &&
+      subsAfter.json.data.items.some(
+        (s) => s.text === '这是定稿。' && s.pid === memPid && s.t === 12.3 && Number(s.seq) > 0
+      )
   )
   await api('POST', `/v1/meetings/${midA}/caption-stream`, hostToken, { kind: 'discard', pid: memPid, draftId: 'draft-test-2' })
   const gotDiscard = await waitFor(() => sseRaw.text.includes('event: caption_discard') && sseRaw.text.includes('draft-test-2'))

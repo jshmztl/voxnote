@@ -98,7 +98,9 @@ async function load() {
     const groups = new Map()
     list.forEach((asset) => {
       const key = asset.participantId || asset.id
-      if (!groups.has(key)) groups.set(key, { id: key, name: asset.name, color: asset.color })
+      if (!groups.has(key)) {
+        groups.set(key, { id: key, name: asset.name, avatar: asset.avatar || '', color: asset.color })
+      }
     })
     tracks.value = [...groups.values()].map((group) => ({
       ...group,
@@ -297,7 +299,7 @@ onUnmounted(() => {
         <div class="mix-board">
           <div v-for="track in tracks" :key="track.id" class="mb-row">
             <div class="mb-label">
-              <div class="avatar sm" :style="{ '--c': track.color }">{{ track.name.charAt(0) }}</div>
+              <UserAvatar size="sm" :name="track.name" :src="track.avatar" :color="track.color" />
               <span class="mb-name">{{ track.name }}</span>
             </div>
             <div class="mb-line">
@@ -324,7 +326,7 @@ onUnmounted(() => {
 
         <div class="track-list">
           <div v-for="track in tracks" :key="track.id" class="track-row">
-            <div class="avatar sm" :style="{ '--c': track.color }">{{ track.name.charAt(0) }}</div>
+            <UserAvatar size="sm" :name="track.name" :src="track.avatar" :color="track.color" />
             <div class="track-meta">
               <strong>{{ track.name }}</strong>
               <span>
@@ -363,7 +365,7 @@ onUnmounted(() => {
   width: 52px; height: 52px; border: 0; border-radius: 50%;
   display: flex; align-items: center; justify-content: center;
   background: var(--color-accent); color: #fff; cursor: pointer;
-  box-shadow: 0 8px 20px rgba(0, 122, 255, 0.28);
+  box-shadow: 0 8px 20px var(--accent-glow, rgba(0, 122, 255, 0.28));
   transition: transform var(--motion-standard) ease;
 }
 .play-btn:hover { transform: scale(1.04); }

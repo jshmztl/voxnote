@@ -238,3 +238,25 @@ export async function downloadAssetFile(meetingId, assetId, fileName, saveFn, fo
   }
   return blobSaver(saveFn)(await res.blob(), fileName)
 }
+
+/* 下载合并后的多音轨文件（全部参会者音轨在一个 MP4 / MKV 里，仅主持人可用，服务端会记导出历史）
+ * format：mp4 = AAC 多音轨（PR 直接导入），mkv = AAC 多音轨容器
+ * 多人多轨合并需要服务端 ffmpeg 现场转码，可能耗时较久，所以不加请求超时 */
+export async function downloadAudioMixFile(meetingId, fileName, saveFn, format = 'mp4') {
+  const query = `?format=${encodeURIComponent(format)}`
+  const res = await fetch(
+    `${API_BASE}/v1/meetings/${encodeURIComponent(meetingId)}/audio-mix/download${query}`,
+    { headers: authHeaders() }
+  )
+  if (!res.ok) {
+    let message = '合并音轨失败，请稍后重试'
+    try {
+      const payload = await res.json()
+      if (payload && payload.message) message = payload.message
+    } catch (e) {
+      /* 非 JSON 响应按默认提示处理 */
+    }
+    throw new ApiError(message, res.status, res.status)
+  }
+  return blobSaver(saveFn)(await res.blob(), fileName)
+}

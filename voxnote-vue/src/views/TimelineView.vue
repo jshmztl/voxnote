@@ -180,7 +180,7 @@ function fmtTime(seconds) {
 function pById(id) {
   return (
     participants.value.find((item) => item.id === id) ||
-    participants.value[0] || { id: '', name: '未知', role: '', c: '#8E8E93' }
+    participants.value[0] || { id: '', name: '未知', role: '', c: '#8E8E93', avatar: '' }
   )
 }
 
@@ -1100,7 +1100,7 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="isHostRole && postModel === null" class="detail-model-warn">
         <Icon name="alert-triangle" :size="14" />
-        <span>当前设备未安装会后识别模型，任务保持等待；到设置里导入后会自动继续。</span>
+        <span>当前设备未安装会后识别模型，任务保持等待；到设置里下载模型后会自动继续。</span>
         <FpButton size="sm" variant="glass" @click="router.push('/settings')">去设置导入模型</FpButton>
       </div>
     </div>
@@ -1190,7 +1190,7 @@ onBeforeUnmount(() => {
             class="lane-label"
             :class="{ dim: speaker !== 'all' && speaker !== p.id }"
           >
-            <div class="avatar" :style="{ '--c': p.c }">{{ p.name.charAt(0) }}</div>
+            <UserAvatar :name="p.name" :src="p.avatar" :color="p.c" />
             <div class="lane-name">
               <strong>{{ p.name }}</strong>
               <span>{{ p.role }}</span>
@@ -1244,9 +1244,12 @@ onBeforeUnmount(() => {
       <FpCard class="glass-card is-flush editor reveal" :bordered="false" shadow="never">
         <div class="editor-head">
           <div v-if="selected" class="editor-who">
-            <div class="avatar sm" :style="{ '--c': pById(selected.pid).c }">
-              {{ pById(selected.pid).name.charAt(0) }}
-            </div>
+            <UserAvatar
+              size="sm"
+              :name="pById(selected.pid).name"
+              :src="pById(selected.pid).avatar"
+              :color="pById(selected.pid).c"
+            />
             <div>
               <strong>
                 {{ pById(selected.pid).name }} · {{ fmtTime(selected.start) }} – {{ fmtTime(selected.end) }}

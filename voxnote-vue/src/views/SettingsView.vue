@@ -7,6 +7,7 @@ import AsrModelSources from '../components/AsrModelSources.vue'
 import ChangelogDialog from '../components/ChangelogDialog.vue'
 import { LATEST_CHANGELOG_VERSION } from '../data/changelog'
 import { themeModel, themeItems } from '../composables/useAppTheme'
+import { accentItems, accentModel, activeAccent, resetAccent } from '../composables/useAppAccent'
 import { listAudioInputs, deviceLabel } from '../utils/audio'
 import { displayName } from '../data/auth'
 import { API, API_BASE } from '../data/api'
@@ -156,8 +157,13 @@ const sizeTooltip = (value) => `${value} px`
 function resetSettings() {
   Object.assign(settings, defaults)
   themeModel.value = 'auto'
+  resetAccent()
   resetOpen.value = false
-  showToast({ message: '已恢复默认设置，主题回到跟随系统', tone: 'success' })
+  showToast({ message: '已恢复默认设置，主题与主题色回到默认', tone: 'success' })
+}
+
+function selectAccent(item) {
+  accentModel.value = item.id
 }
 
 /* ---------- OBS 连接测试 ----------
@@ -327,7 +333,7 @@ onBeforeUnmount(() => {
   offUpdateCheckProgress = null
 })
 
-/* ---------- 语音识别模型（Qwen3-ASR 0.6B / 1.7B；应用不下载，自行下载后导入，可自由选择分工） ---------- */
+/* ---------- 语音识别模型（Qwen3-ASR 0.6B / 1.7B；应用内一键下载安装，网络不佳时回退手动下载 + 本地目录扫描） ---------- */
 const asrStatus = ref({
   captionModelId: '',
   postModelId: 'auto',
@@ -340,6 +346,9 @@ const asrProgress = ref(null)
 /* '' | modelId | 'select' */
 const asrModelBusy = ref('')
 const asrModelError = ref('')
+/* 手动下载兜底面板展开的模型 id + 是否正在扫描手动目录 */
+const manualOpenModelId = ref('')
+const manualScanningId = ref('')
 let offAsrProgress = null
 
 const asrModels = computed(() => asrStatus.value.models || [])
@@ -366,12 +375,23 @@ const postPreferenceLabel = computed(() => {
   return model ? `固定使用 ${model.displayName}` : '自动'
 })
 
-function isImportingModel(model) {
+const DOWNLOAD_PHASES = ['connecting', 'downloading']
+const IMPORT_PHASES = ['preparing', 'extracting', 'importing', 'verifying']
+
+function isDownloadingModel(model) {
   const p = asrProgress.value
-  if (model.importing) return true
-  return Boolean(
-    p && p.modelId === model.id && ['preparing', 'extracting', 'importing', 'verifying'].includes(p.phase)
-  )
+  if (model.downloading) return true
+  return Boolean(p && p.modelId === model.id && DOWNLOAD_PHASES.includes(p.phase))
+}
+
+function isModelBusy(model) {
+  const p = asrProgress.value
+  if (model.busy || model.importing || model.downloading) return true
+  return Boolean(p && p.modelId === model.id && [...DOWNLOAD_PHASES, ...IMPORT_PHASES].includes(p.phase))
+}
+
+function isManualOpen(model) {
+  return manualOpenModelId.value === model.id
 }
 
 function modelPercent(model) {
@@ -384,20 +404,132 @@ function modelPercent(model) {
 
 function modelProgressText(model) {
   const p = asrProgress.value
-  if (!p || p.modelId !== model.id) return ''
-  if (p.phase === 'preparing') return '正在准备导入…'
+  if (!p || p.modelId !== model.id) {
+    if (model.downloading) return '正在准备下载模型…'
+    if (model.importing) return '正在准备校验并安装…'
+    return ''
+  }
+  if (p.phase === 'connecting') return p.message || '正在连接下载源…'
+  if (p.phase === 'downloading') {
+    const parts = []
+    if (typeof p.percent === 'number' && Number.isFinite(p.percent)) parts.push(`${p.percent.toFixed(1)}%`)
+    if (p.loaded) parts.push(`${formatBytes(p.loaded)}${p.total ? ` / ${formatBytes(p.total)}` : ''}`)
+    if (p.speed) parts.push(formatSpeed(p.speed))
+    const source = p.sourceLabel ? p.sourceLabel.split('（')[0] : ''
+    return `正在下载模型${source ? `（${source}）` : ''}：${parts.join(' · ') || '已开始'}`
+  }
+  if (p.phase === 'preparing') {
+    return p.message || (p.origin === 'download' ? '下载完成，正在校验并安装…' : '正在准备导入…')
+  }
   if (p.phase === 'extracting') return '正在从压缩包中提取模型文件…'
   if (p.phase === 'importing') {
     const parts = []
     if (typeof p.percent === 'number') parts.push(`${p.percent.toFixed(1)}%`)
     if (p.loaded) parts.push(`${formatBytes(p.loaded)}${p.total ? ` / ${formatBytes(p.total)}` : ''}`)
     if (p.speed) parts.push(formatSpeed(p.speed))
-    return `正在导入模型文件：${parts.join(' · ')}`
+    return `${p.origin === 'download' ? '正在安装模型' : '正在导入模型文件'}：${parts.join(' · ')}`
   }
   if (p.phase === 'verifying') return '正在校验模型文件（SHA-256）…'
-  if (p.phase === 'failed') return `导入失败：${p.message || ''}`
-  if (p.phase === 'done') return '模型已导入'
+  if (p.phase === 'canceled') return '已取消下载'
+  if (p.phase === 'failed') return `${p.origin === 'download' ? '下载' : '导入'}失败：${p.message || ''}`
+  if (p.phase === 'done') return p.origin === 'download' ? '模型已下载并安装' : '模型已导入'
   return p.message || ''
+}
+
+/* 主流程：应用内自动下载并安装；失败时自动展开手动下载兜底面板 */
+async function downloadAsrModel(model) {
+  if (!window.voxnote || !window.voxnote.captions || !window.voxnote.captions.downloadModel) return
+  if (asrModelBusy.value || isModelBusy(model)) return
+  asrModelError.value = ''
+  manualOpenModelId.value = ''
+  asrModelBusy.value = model.id
+  try {
+    const result = await window.voxnote.captions.downloadModel(model.id)
+    if (result && result.status) asrStatus.value = result.status
+    if (result && result.canceled) {
+      showToast({ message: '已取消下载', tone: 'info' })
+      return
+    }
+    if (result && result.ok === false) {
+      asrModelError.value = result.error || '自动下载失败，请尝试手动下载'
+      manualOpenModelId.value = model.id
+      return
+    }
+    if (result && result.ok) showToast({ message: `${model.displayName} 已下载并校验完成，可以直接使用`, tone: 'success' })
+  } catch (e) {
+    asrModelError.value = (e && e.message) || '自动下载失败，请尝试手动下载'
+    manualOpenModelId.value = model.id
+  } finally {
+    asrModelBusy.value = ''
+  }
+}
+
+async function cancelAsrDownload(model) {
+  if (!window.voxnote || !window.voxnote.captions || !window.voxnote.captions.cancelModelDownload) return
+  try {
+    await window.voxnote.captions.cancelModelDownload(model.id)
+  } catch (e) {
+    /* 取消失败时等待下载请求自己的结果 */
+  }
+}
+
+function toggleManualDownload(model) {
+  manualOpenModelId.value = manualOpenModelId.value === model.id ? '' : model.id
+}
+
+async function openModelFolder() {
+  if (!window.voxnote || !window.voxnote.captions || !window.voxnote.captions.openModelFolder) return
+  try {
+    const result = await window.voxnote.captions.openModelFolder()
+    if (result && result.ok === false && result.error) {
+      showToast({ message: `无法打开模型目录：${result.error}`, tone: 'error' })
+    }
+  } catch (e) {
+    showToast({ message: `无法打开模型目录：${(e && e.message) || e}`, tone: 'error' })
+  }
+}
+
+async function copyModelDir(model) {
+  const dir = model.manualDir || asrStatus.value.manualDir || ''
+  if (!dir) return
+  try {
+    if (window.voxnote && window.voxnote.clipboard && window.voxnote.clipboard.write) {
+      await window.voxnote.clipboard.write(dir)
+    } else {
+      await navigator.clipboard.writeText(dir)
+    }
+    showToast({ message: '本地模型目录路径已复制', tone: 'success' })
+  } catch (e) {
+    showToast({ message: '复制失败，请手动选择路径复制', tone: 'warning' })
+  }
+}
+
+/* 手动兜底：扫描本地模型目录（manual/ 与目标模型目录）里的模型文件并导入校验 */
+async function scanManualAsrModel(model) {
+  if (!window.voxnote || !window.voxnote.captions || !window.voxnote.captions.scanManualModel) return
+  if (asrModelBusy.value || manualScanningId.value) return
+  asrModelError.value = ''
+  manualScanningId.value = model.id
+  asrModelBusy.value = model.id
+  try {
+    const result = await window.voxnote.captions.scanManualModel(model.id)
+    if (result && result.status) asrStatus.value = result.status
+    if (result && result.ok === false) {
+      asrModelError.value = result.error || '未在本地模型目录中找到可导入的模型文件'
+      manualOpenModelId.value = model.id
+      return
+    }
+    if (result && result.ok) {
+      manualOpenModelId.value = ''
+      showToast({ message: `${model.displayName} 已从本地模型目录导入并校验完成`, tone: 'success' })
+    }
+  } catch (e) {
+    asrModelError.value = (e && e.message) || '扫描导入失败'
+    manualOpenModelId.value = model.id
+  } finally {
+    manualScanningId.value = ''
+    asrModelBusy.value = ''
+  }
 }
 
 async function refreshAsrModel() {
@@ -416,7 +548,10 @@ async function importAsrModel(model) {
     if (!result || result.canceled) return
     if (result.status) asrStatus.value = result.status
     if (result.ok === false) asrModelError.value = result.error || '导入失败'
-    else if (result.ok) showToast({ message: `${model.displayName} 模型已导入`, tone: 'success' })
+    else if (result.ok) {
+      manualOpenModelId.value = ''
+      showToast({ message: `${model.displayName} 模型已导入`, tone: 'success' })
+    }
   } catch (e) {
     asrModelError.value = (e && e.message) || '导入失败'
   } finally {
@@ -473,13 +608,17 @@ onMounted(() => {
   if (window.voxnote && window.voxnote.captions && window.voxnote.captions.onModelProgress) {
     offAsrProgress = window.voxnote.captions.onModelProgress((payload) => {
       asrProgress.value = payload
-      if (payload && payload.phase === 'done') {
+      if (!payload) return
+      if (payload.phase === 'done') {
+        manualOpenModelId.value = ''
         refreshAsrModel()
       }
-      if (payload && payload.phase === 'failed') {
-        asrModelError.value = payload.message || '导入失败'
+      if (payload.phase === 'failed') {
+        asrModelError.value = payload.message || '模型操作失败'
+        if (payload.modelId) manualOpenModelId.value = payload.modelId
         refreshAsrModel()
       }
+      if (payload.phase === 'canceled') refreshAsrModel()
     })
   }
 })
@@ -567,12 +706,78 @@ function openPolicy(name) {
   <div class="settings-page" :class="{ 'is-embedded': embedded }">
     <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
       <div class="card-head">
-        <h2>外观</h2>
+        <div class="card-head-title">
+          <span class="section-icon"><Icon name="palette" :size="17" /></span>
+          <div>
+            <h2>外观</h2>
+            <p>选择亮暗模式与主题色，实时应用并自动保存</p>
+          </div>
+        </div>
       </div>
       <div class="settings-row">
-        <div class="settings-label">主题</div>
+        <div class="settings-label">
+          主题
+          <span class="settings-hint">自动模式会跟随系统外观在浅色与深色之间切换</span>
+        </div>
         <div class="settings-control">
           <FpSegmented v-model="themeModel" :items="themeItems" size="sm" />
+        </div>
+      </div>
+
+      <div class="accent-section">
+        <div class="accent-head">
+          <div class="settings-label">
+            主题色
+            <span class="settings-hint">用于强调按钮、选中态、头像与背景氛围，亮暗模式各有适配</span>
+          </div>
+          <span class="accent-current">
+            <span class="accent-current-dot" :style="{ background: activeAccent.mode.grad }" />
+            {{ activeAccent.label }}
+          </span>
+        </div>
+
+        <div class="accent-grid" role="radiogroup" aria-label="主题色">
+          <button
+            v-for="item in accentItems"
+            :key="item.id"
+            type="button"
+            class="accent-option"
+            :class="{ active: accentModel === item.id }"
+            role="radio"
+            :aria-checked="accentModel === item.id"
+            :title="`${item.label} · ${item.desc}`"
+            @click="selectAccent(item)"
+          >
+            <span
+              class="accent-swatch"
+              :style="{ '--sw-a': item.swatch[0], '--sw-b': item.swatch[1] }"
+            >
+              <Icon v-if="accentModel === item.id" name="check" :size="14" />
+            </span>
+            <span class="accent-copy">
+              <strong>{{ item.label }}</strong>
+              <small>{{ item.desc }}</small>
+            </span>
+          </button>
+        </div>
+
+        <div
+          class="accent-preview"
+          :style="{ '--pv-grad': activeAccent.mode.grad, '--pv-glow': activeAccent.mode.glow }"
+        >
+          <div class="accent-preview-bar">
+            <span class="accent-preview-logo"><Icon name="audio-lines" :size="15" /></span>
+            <div class="accent-preview-copy">
+              <strong>声笺 · {{ activeAccent.label }}</strong>
+              <span>当前主题色已应用到按钮与高亮元素</span>
+            </div>
+            <span class="accent-preview-btn">开始会议</span>
+          </div>
+          <div class="accent-preview-tags">
+            <span class="accent-preview-soft">实时字幕</span>
+            <span class="accent-preview-soft">录制中</span>
+            <span class="accent-preview-dot"><i />会话顺畅</span>
+          </div>
         </div>
       </div>
     </FpCard>
@@ -697,10 +902,14 @@ function openPolicy(name) {
           <FpSwitch v-model="settings.shortcuts" size="sm" />
         </div>
       </div>
-      <p v-if="shortcutConflicts.length" class="shortcut-warn">
-        <Icon name="alert-triangle" :size="14" />
-        快捷键被占用：{{ shortcutConflicts.map((item) => item.accelerator).join('、') }}，请关闭冲突应用
-      </p>
+      <FpAlert
+        v-if="shortcutConflicts.length"
+        class="settings-banner"
+        type="warning"
+        title="快捷键被占用"
+      >
+        {{ shortcutConflicts.map((item) => item.accelerator).join('、') }}，请关闭冲突应用后重新入会
+      </FpAlert>
     </FpCard>
 
     <FpCard class="glass-card settings-card reveal" :bordered="false" shadow="never">
@@ -733,9 +942,15 @@ function openPolicy(name) {
           </FpButton>
         </div>
       </div>
-      <p v-if="settings.obsSync && obsTestResult" class="obs-test" :class="obsTestResult.ok ? 'ok' : 'fail'">
+      <FpAlert
+        v-if="settings.obsSync && obsTestResult"
+        :key="obsTestResult.message"
+        class="settings-banner"
+        :type="obsTestResult.ok ? 'success' : 'error'"
+        :title="obsTestResult.ok ? 'OBS 连接正常' : 'OBS 连接失败'"
+      >
         {{ obsTestResult.message }}
-      </p>
+      </FpAlert>
       <p v-if="settings.obsSync" class="obs-tip">
         OBS 只负责录画面，音频仍由声笺按人分轨、边录边传。OBS 28 及以上：工具 → WebSocket
         服务器设置 → 启用，端口默认 4455；点录制/暂停/停止会同步到会中录音。
@@ -747,8 +962,9 @@ function openPolicy(name) {
         <h2>语音识别模型</h2>
       </div>
       <p class="obs-tip">
-        模型文件不随安装包分发，可按需自行下载导入：<strong>Qwen3-ASR-0.6B</strong> 速度快、占用低，适合实时字幕；
-        <strong>Qwen3-ASR-1.7B</strong> 识别更准确，适合会后识别。两个模型可同时保留，按需分工。
+        模型文件不随安装包分发，点击「下载模型」即可由应用自动下载、校验并安装到本地模型目录：
+        <strong>Qwen3-ASR-0.6B</strong> 速度快、占用低，适合实时字幕；<strong>Qwen3-ASR-1.7B</strong> 识别更准确，适合会后识别。
+        两个模型可同时保留，按需分工。网络不佳时可切换「手动下载」，把文件放进应用本地模型目录后扫描导入。
       </p>
       <div class="settings-row">
         <div class="settings-label">当前分工</div>
@@ -773,14 +989,16 @@ function openPolicy(name) {
               <FpTag size="sm">{{ model.badge }}</FpTag>
               <FpTag
                 size="sm"
-                :type="model.installed ? 'success' : isImportingModel(model) ? 'warning' : undefined"
+                :type="model.installed ? 'success' : isModelBusy(model) ? 'warning' : undefined"
               >
                 {{
                   model.installed
                     ? '已安装'
-                    : isImportingModel(model)
-                      ? `导入中 ${modelPercent(model).toFixed(0)}%`
-                      : '未安装'
+                    : isDownloadingModel(model)
+                      ? `下载中 ${modelPercent(model).toFixed(0)}%`
+                      : isModelBusy(model)
+                        ? `安装中 ${modelPercent(model).toFixed(0)}%`
+                        : '未安装'
                 }}
               </FpTag>
             </div>
@@ -799,19 +1017,57 @@ function openPolicy(name) {
               会后识别自动选用
             </span>
           </div>
-          <div v-if="isImportingModel(model)" class="update-progress">
+          <div v-if="isModelBusy(model)" class="update-progress">
             <div class="update-progress-track">
               <div class="update-progress-bar" :style="{ width: `${modelPercent(model)}%` }" />
             </div>
             <div class="update-progress-text">{{ modelProgressText(model) }}</div>
           </div>
-          <template v-if="!model.installed">
-            <p class="obs-tip">
-              复制下面任一地址到浏览器下载，下载完成后点「选择模型文件」导入，应用会自动校验大小与
-              SHA-256；含模型的整包 zip 也可直接导入。
-            </p>
+
+          <div v-if="!model.installed && isManualOpen(model)" class="asr-manual">
+            <FpAlert type="info" title="手动下载兜底">
+              网络不稳定时，可先用下方地址在浏览器下载模型，再把下载好的 .gguf 或整包 .zip 放到应用的本地模型目录，点击「扫描并导入」。
+              该目录位于应用数据目录下，清理浏览器下载目录不会影响已放入的模型。
+            </FpAlert>
+            <div class="asr-manual-path">
+              <div class="asr-manual-path-copy">
+                <span>应用本地模型目录</span>
+                <code>{{ model.manualDir || asrStatus.manualDir || '正在读取路径…' }}</code>
+              </div>
+              <div class="asr-manual-path-actions">
+                <FpButton size="sm" variant="glass" @click="openModelFolder">
+                  <Icon name="folder" :size="14" />打开目录
+                </FpButton>
+                <FpButton size="sm" variant="glass" @click="copyModelDir(model)">
+                  <Icon name="copy" :size="14" />复制路径
+                </FpButton>
+              </div>
+            </div>
             <AsrModelSources :sources="model.sources || []" />
-          </template>
+            <div class="asr-manual-foot">
+              <span class="asr-manual-tip">把文件放进上面的目录后扫描导入，或从其他位置选择文件</span>
+              <div class="asr-manual-foot-actions">
+                <FpButton
+                  size="sm"
+                  variant="primary"
+                  :loading="manualScanningId === model.id"
+                  :disabled="isModelBusy(model) || Boolean(manualScanningId)"
+                  @click="scanManualAsrModel(model)"
+                >
+                  <Icon v-if="manualScanningId !== model.id" name="search" :size="14" />扫描并导入
+                </FpButton>
+                <FpButton
+                  size="sm"
+                  variant="ghost"
+                  :disabled="isModelBusy(model) || Boolean(manualScanningId)"
+                  @click="importAsrModel(model)"
+                >
+                  <Icon name="upload" :size="14" />选择其他位置文件
+                </FpButton>
+              </div>
+            </div>
+          </div>
+
           <div class="asr-model-actions">
             <template v-if="model.installed">
               <FpButton
@@ -839,19 +1095,52 @@ function openPolicy(name) {
                 删除模型
               </FpButton>
             </template>
-            <FpButton
-              v-else
-              size="sm"
-              variant="primary"
-              :loading="asrModelBusy === model.id || isImportingModel(model)"
-              @click="importAsrModel(model)"
-            >
-              <Icon name="upload" :size="14" />选择模型文件
-            </FpButton>
+            <template v-else>
+              <FpButton
+                size="sm"
+                variant="primary"
+                :loading="asrModelBusy === model.id || isDownloadingModel(model) || isModelBusy(model)"
+                :disabled="asrModelBusy === 'select' || (Boolean(asrModelBusy) && asrModelBusy !== model.id) || Boolean(manualScanningId)"
+                @click="downloadAsrModel(model)"
+              >
+                <Icon
+                  v-if="!isDownloadingModel(model) && !isModelBusy(model) && asrModelBusy !== model.id"
+                  name="download"
+                  :size="14"
+                />{{ isDownloadingModel(model) ? `下载中 ${modelPercent(model).toFixed(0)}%` : isModelBusy(model) || asrModelBusy === model.id ? '正在校验并安装…' : '下载模型' }}
+              </FpButton>
+              <FpButton
+                v-if="isDownloadingModel(model)"
+                size="sm"
+                variant="ghost"
+                @click="cancelAsrDownload(model)"
+              >
+                <Icon name="x" :size="14" />取消下载
+              </FpButton>
+              <FpButton
+                v-else-if="!isModelBusy(model) && asrModelBusy !== model.id"
+                size="sm"
+                variant="glass"
+                :disabled="Boolean(manualScanningId)"
+                @click="toggleManualDownload(model)"
+              >
+                <Icon name="folder" :size="14" />{{ isManualOpen(model) ? '收起手动下载' : '手动下载' }}
+              </FpButton>
+            </template>
           </div>
         </div>
       </div>
-      <p v-if="asrModelError" class="obs-test fail">{{ asrModelError }}</p>
+      <FpAlert
+        v-if="asrModelError"
+        :key="asrModelError"
+        class="settings-banner"
+        type="error"
+        title="模型操作失败"
+        closable
+        @close="asrModelError = ''"
+      >
+        {{ asrModelError }}
+      </FpAlert>
       <div class="settings-row">
         <div class="settings-label">会后识别模型策略</div>
         <div class="settings-control">
@@ -894,7 +1183,7 @@ function openPolicy(name) {
         <div class="settings-label">
           本地缓存
           <span class="settings-hint">
-            {{ cacheText }}。清理网页缓存与历史更新安装包，不会影响账号登录、设置和已导入的语音识别模型。
+            {{ cacheText }}。清理网页缓存与历史更新安装包，不会影响账号登录、设置和已下载的语音识别模型。
           </span>
         </div>
         <div class="settings-control">
@@ -996,33 +1285,274 @@ function openPolicy(name) {
   gap: 12px;
   padding-bottom: 6px;
 }
-.shortcut-warn {
+.card-head-title {
   display: flex;
   align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+.card-head-title .section-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  color: var(--color-accent);
+  background: var(--color-accent-soft);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+.card-head-title p {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: var(--color-text-tertiary);
+}
+
+.settings-banner {
+  margin-top: 10px;
+}
+
+.accent-section {
+  margin-top: 14px;
+  padding-top: 16px;
+  border-top: 1px solid var(--color-border);
+}
+.accent-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.accent-current {
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
-  margin: 4px 0 0;
-  padding: 8px 10px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-accent);
+  background: var(--color-accent-soft);
+  flex: none;
+  transition: color 260ms ease, background-color 260ms ease;
+}
+.accent-current-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.22);
+  transition: background 260ms ease;
+}
+.accent-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+}
+.accent-option {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 10px;
+  border-radius: 14px;
+  border: 1px solid var(--color-border);
+  background: var(--glass-bg-input);
+  color: var(--color-text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: transform 220ms var(--motion-spring) var(--ease-snap), border-color 200ms ease,
+    background-color 200ms ease, box-shadow 220ms ease;
+}
+.accent-option:hover {
+  border-color: var(--color-border-strong);
+  background: var(--surface-3);
+  transform: translateY(-1px);
+}
+.accent-option:active {
+  transform: scale(0.98);
+}
+.accent-option.active {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  box-shadow: 0 4px 14px var(--accent-glow, rgba(0, 122, 255, 0.24));
+}
+.accent-option:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+.accent-swatch {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: #fff;
+  background: linear-gradient(140deg, var(--sw-a), var(--sw-b));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 2px 6px rgba(0, 0, 0, 0.12);
+  transition: transform 220ms var(--motion-spring) var(--ease-snap);
+}
+.accent-option.active .accent-swatch {
+  transform: scale(1.06);
+}
+.accent-swatch .ico {
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.28));
+  animation: accent-check-pop 240ms var(--motion-spring) var(--ease-snap) both;
+}
+@keyframes accent-check-pop {
+  from { transform: scale(0.4); opacity: 0; }
+  to { transform: scale(1); opacity: 1; }
+}
+.accent-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.accent-copy strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.accent-option.active .accent-copy strong {
+  color: var(--color-accent);
+}
+.accent-copy small {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--color-text-tertiary);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.accent-preview {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  border: 1px solid var(--color-border);
+  background:
+    linear-gradient(135deg, var(--color-accent-soft), transparent 62%),
+    var(--glass-bg-input);
+  transition: background 300ms ease, border-color 300ms ease;
+}
+.accent-preview-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.accent-preview-logo {
+  width: 32px;
+  height: 32px;
   border-radius: 10px;
-  background: rgba(255, 149, 0, 0.12);
-  color: #c77700;
-  font-size: 12px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: var(--color-on-accent, #fff);
+  background: var(--pv-grad);
+  box-shadow: 0 6px 16px var(--pv-glow);
+  transition: background 300ms ease, box-shadow 300ms ease;
 }
-.obs-test {
-  margin: 8px 0 0;
-  padding: 8px 10px;
-  border-radius: 10px;
-  font-size: 12px;
-  line-height: 1.5;
-  word-break: break-word;
+.accent-preview-copy {
+  min-width: 0;
+  flex: 1;
 }
-.obs-test.ok {
-  background: rgba(52, 199, 89, 0.12);
-  color: #1f8a4c;
+.accent-preview-copy strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 650;
 }
-.obs-test.fail {
-  background: rgba(255, 59, 48, 0.1);
-  color: #c0392b;
+.accent-preview-copy span {
+  display: block;
+  margin-top: 1px;
+  font-size: 10.5px;
+  color: var(--color-text-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
+.accent-preview-btn {
+  flex: none;
+  padding: 6px 12px;
+  border-radius: var(--r-pill);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--color-on-accent, #fff);
+  background: var(--pv-grad);
+  box-shadow: 0 4px 12px var(--pv-glow);
+  transition: background 300ms ease, box-shadow 300ms ease;
+}
+.accent-preview-tags {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--color-border);
+}
+.accent-preview-soft {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-accent);
+  background: var(--color-accent-soft);
+}
+.accent-preview-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--color-text-secondary);
+}
+.accent-preview-dot i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-accent);
+  box-shadow: 0 0 0 2px var(--color-accent-soft);
+  animation: accent-dot-pulse 2s ease-in-out infinite;
+}
+@keyframes accent-dot-pulse {
+  0%, 100% { box-shadow: 0 0 0 2px var(--color-accent-soft); }
+  50% { box-shadow: 0 0 0 5px transparent; }
+}
+
+.settings-page.is-embedded .accent-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.settings-page.is-embedded .accent-copy small {
+  display: none;
+}
+.settings-page.is-embedded .accent-preview {
+  display: none;
+}
+
+@media (max-width: 720px) {
+  .accent-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .accent-copy small {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .accent-option,
+  .accent-swatch,
+  .accent-preview-dot i,
+  .accent-swatch .ico {
+    animation: none;
+    transition: none;
+  }
+}
+
 .update-progress {
   margin: 4px 0 8px;
   padding: 10px 12px;
@@ -1038,7 +1568,7 @@ function openPolicy(name) {
 .update-progress-bar {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #0a84ff, #5ac8fa);
+  background: var(--accent-grad, linear-gradient(90deg, #0a84ff, #5ac8fa));
   transition: width 0.2s ease;
 }
 .update-progress-track.is-checking .update-progress-bar {
@@ -1120,10 +1650,78 @@ function openPolicy(name) {
   align-items: center;
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(10, 132, 255, 0.12);
+  background: var(--color-accent-soft, rgba(10, 132, 255, 0.12));
   color: var(--color-accent, #0a84ff);
   font-size: 11px;
   line-height: 1.5;
+}
+.asr-manual {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 14px;
+  background: var(--glass-bg-input);
+  animation: asr-manual-in 240ms var(--motion-spring) var(--ease-snap) both;
+}
+@keyframes asr-manual-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+.asr-manual :deep(.fp-alert) {
+  margin: 0;
+}
+.asr-manual-path {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px dashed var(--color-border-strong);
+  background: var(--surface-3, rgba(127, 127, 127, 0.06));
+}
+.asr-manual-path-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.asr-manual-path-copy span {
+  font-size: 11px;
+  color: var(--color-text-tertiary, #888);
+}
+.asr-manual-path-copy code {
+  font-family: var(--font-mono, monospace);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--color-text-secondary, #666);
+  word-break: break-all;
+}
+.asr-manual-path-actions,
+.asr-manual-foot-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.asr-manual-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.asr-manual-tip {
+  flex: 1;
+  min-width: 180px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--color-text-tertiary, #888);
 }
 .asr-model-actions {
   display: flex;

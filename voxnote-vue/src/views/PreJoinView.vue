@@ -462,7 +462,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   border-radius: 50%;
-  background: rgba(10, 132, 255, 0.12);
+  background: var(--color-accent-soft, rgba(10, 132, 255, 0.12));
   color: var(--color-accent, #0a84ff);
   font-size: 11px;
 }

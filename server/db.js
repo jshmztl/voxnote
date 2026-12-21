@@ -28,6 +28,8 @@ db.exec(`
     id TEXT PRIMARY KEY,
     username TEXT NOT NULL,
     display_name TEXT NOT NULL,
+    avatar TEXT NOT NULL DEFAULT '',
+    bio TEXT NOT NULL DEFAULT '',
     salt TEXT NOT NULL,
     password_hash TEXT NOT NULL,
     token_version INTEGER NOT NULL DEFAULT 0,
@@ -309,6 +311,13 @@ if (!userColumns.includes('retention_days')) {
 if (!userColumns.includes('token_version')) {
   db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0')
 }
+/* 旧库升级：个人资料（头像 data URL 与简介），旧账号补空默认值 */
+if (!userColumns.includes('avatar')) {
+  db.exec("ALTER TABLE users ADD COLUMN avatar TEXT NOT NULL DEFAULT ''")
+}
+if (!userColumns.includes('bio')) {
+  db.exec("ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT ''")
+}
 
 /* 旧库升级：会后识别增加分轨进度与当前阶段，会议详情可展示识别进度 */
 const asrTrackColumns = db.prepare('PRAGMA table_info(asr_tracks)').all().map((col) => col.name)
@@ -347,6 +356,8 @@ function rowToUser(row) {
     id: row.id,
     username: row.username,
     displayName: row.display_name,
+    avatar: row.avatar || '',
+    bio: row.bio || '',
     salt: row.salt,
     passwordHash: row.password_hash,
     tokenVersion: Number(row.token_version) || 0,
@@ -366,6 +377,43 @@ export function insertUser(user) {
   db.prepare(
     'INSERT INTO users (id, username, display_name, salt, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)'
   ).run(user.id, user.username, user.displayName, user.salt, user.passwordHash, user.createdAt)
+}
+
+/* 更新个人资料：仅更新传入的字段，返回最新用户 */
+export function updateUserProfile(userId, fields = {}) {
+  const sets = []
+  const values = []
+  if (fields.username !== undefined) {
+    sets.push('username = ?')
+    values.push(fields.username)
+  }
+  if (fields.displayName !== undefined) {
+    sets.push('display_name = ?')
+    values.push(fields.displayName)
+  }
+  if (fields.bio !== undefined) {
+    sets.push('bio = ?')
+    values.push(fields.bio)
+  }
+  if (fields.avatar !== undefined) {
+    sets.push('avatar = ?')
+    values.push(fields.avatar)
+  }
+  if (sets.length) {
+    db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...values, String(userId || ''))
+  }
+  return findUserById(userId)
+}
+
+/* 修改密码：同时写入新盐值、新哈希与令牌版本号，使旧令牌全部失效 */
+export function updateUserPassword(userId, { salt, passwordHash, tokenVersion }) {
+  db.prepare('UPDATE users SET salt = ?, password_hash = ?, token_version = ? WHERE id = ?').run(
+    salt,
+    passwordHash,
+    Number(tokenVersion) || 0,
+    String(userId || '')
+  )
+  return findUserById(userId)
 }
 
 /* 保留策略：0 表示永久保留，其余按天算；默认 90 天 */
@@ -393,8 +441,15 @@ export function getAuthSecret() {
 
 function hydrateMeeting(row) {
   if (!row) return null
+  /* 成员头像实时取自 users 表：用户更新头像后，会议列表 / 详情 / 会中都跟着变化 */
   const members = db
-    .prepare('SELECT user_id, name FROM meeting_members WHERE meeting_id = ? ORDER BY seq')
+    .prepare(`
+      SELECT mm.user_id, mm.name, u.avatar AS avatar
+      FROM meeting_members mm
+      LEFT JOIN users u ON u.id = mm.user_id
+      WHERE mm.meeting_id = ?
+      ORDER BY mm.seq
+    `)
     .all(row.id)
   return {
     id: row.id,
@@ -403,6 +458,11 @@ function hydrateMeeting(row) {
     ownerId: row.owner_id || '',
     memberIds: members.map((item) => item.user_id),
     members: members.map((item) => item.name),
+    memberProfiles: members.map((item) => ({
+      id: item.user_id || '',
+      name: item.name || '',
+      avatar: item.avatar || ''
+    })),
     day: row.day || '',
     month: row.month || '',
     startedAt: row.started_at || '',
@@ -713,22 +773,31 @@ export function countSubtitles(meetingId) {
 
 export function listSubtitles(meetingId, after) {
   const rows = db
-    .prepare('SELECT pid, t, text, draft FROM subtitles WHERE meeting_id = ? ORDER BY seq LIMIT -1 OFFSET ?')
+    .prepare('SELECT seq, pid, t, text, draft FROM subtitles WHERE meeting_id = ? ORDER BY seq LIMIT -1 OFFSET ?')
     .all(meetingId, after)
   return {
-    items: rows.map((row) => ({ pid: row.pid, t: row.t, text: row.text, draft: Boolean(row.draft) })),
+    items: rows.map((row) => ({
+      seq: Number(row.seq),
+      pid: row.pid,
+      t: row.t,
+      text: row.text,
+      draft: Boolean(row.draft)
+    })),
     cursor: countSubtitles(meetingId)
   }
 }
 
 export function insertSubtitle(meetingId, item) {
-  db.prepare('INSERT INTO subtitles (meeting_id, pid, t, text, draft) VALUES (?, ?, ?, ?, ?)').run(
-    meetingId,
-    String(item.pid || ''),
-    item.t ?? null,
-    String(item.text || ''),
-    item.draft ? 1 : 0
-  )
+  const result = db
+    .prepare('INSERT INTO subtitles (meeting_id, pid, t, text, draft) VALUES (?, ?, ?, ?, ?)')
+    .run(
+      meetingId,
+      String(item.pid || ''),
+      item.t ?? null,
+      String(item.text || ''),
+      item.draft ? 1 : 0
+    )
+  return { seq: Number(result.lastInsertRowid) }
 }
 
 export function insertAsset(meetingId, item) {

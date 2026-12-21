@@ -75,23 +75,64 @@ import {
   updateSegment
 } from './db.js'
 import { aiConfig, buildAiSource, generateChapters, generateMinutes, segmentText, translateSegments } from './ai.js'
-import { login, register, userFromToken } from './auth.js'
+import { changePassword, login, register, updateProfile, userFromToken } from './auth.js'
 import { blocked, consume, hit, reset, retryText } from './limiter.js'
 import { genUserSig, readTrtcConfig } from './sig.js'
 import { newMeetingNo, parseJoinCode } from './meetingNo.js'
 
 const PORT = Number(process.env.PORT) || 8787
 
+/* 结构化运行日志：统一输出到 stdout/stderr，换行 JSON，方便 journalctl / grep 按 event、meetingId 排查。
+ * 只记录排障元数据（用户 ID、会议 ID、角色、耗时、错误原因等），不记录密码、token、字幕正文与录音内容。 */
+function logEvent(level, event, fields = {}) {
+  try {
+    const entry = { ts: new Date().toISOString(), level, event, pid: process.pid, ...fields }
+    const line = `[voxnote-log] ${JSON.stringify(entry)}`
+    if (level === 'error') console.error(line)
+    else console.log(line)
+  } catch (e) {
+    /* 日志序列化失败不影响请求处理 */
+  }
+}
+
+const ACCESS_QUERY_KEYS = [
+  'part',
+  'seq',
+  'pid',
+  'silent',
+  'offsetMs',
+  'durationMs',
+  'startedAtMs',
+  'assetId',
+  'lang',
+  'after',
+  'format'
+]
+
+function safeQueryOf(url) {
+  const picked = {}
+  ACCESS_QUERY_KEYS.forEach((key) => {
+    const value = url.searchParams.get(key)
+    if (value !== null) picked[key] = String(value).slice(0, 80)
+  })
+  return Object.keys(picked).length ? picked : null
+}
+
 /* 账号接口的频率限制：登录按失败次数算，注册按尝试次数算 */
 const LOGIN_MAX_FAILS = Number(process.env.LOGIN_MAX_FAILS) || 5
 const LOGIN_WINDOW_MS = Number(process.env.LOGIN_WINDOW_MS) || 15 * 60 * 1000
 const REGISTER_MAX_ATTEMPTS = Number(process.env.REGISTER_MAX_ATTEMPTS) || 3
 const REGISTER_WINDOW_MS = Number(process.env.REGISTER_WINDOW_MS) || 60 * 60 * 1000
+/* 修改密码：当前密码连续输错 5 次后短时限制，避免拿到令牌后暴力猜旧密码 */
+const PASSWORD_MAX_FAILS = Number(process.env.PASSWORD_MAX_FAILS) || 5
+const PASSWORD_WINDOW_MS = Number(process.env.PASSWORD_WINDOW_MS) || 15 * 60 * 1000
 
 /* 字幕写入限制：一次批量上限与单条字数，避免客户端误传超大请求 */
 const MAX_SUBTITLE_BATCH = Number(process.env.SUBTITLE_MAX_BATCH) || 50
 const MAX_SUBTITLE_TEXT = Number(process.env.SUBTITLE_MAX_TEXT) || 500
 const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES) || 256 * 1024
+/* 个人资料携带头像 data URL，请求体上限比普通 JSON 略宽 */
+const PROFILE_BODY_BYTES = Math.max(MAX_BODY_BYTES, 320 * 1024)
 /* 单场人数上限（含主持人）与邀请链接有效期 */
 const MAX_MEETING_MEMBERS = Number(process.env.MAX_MEETING_MEMBERS) || 10
 
@@ -131,10 +172,15 @@ const SECURITY_HEADERS = {
 }
 
 /* 全局限流：按客户端 IP 与请求类型分桶（单实例内存计数，重启清零）
- * 读接口 240/分钟、写接口 60/分钟、录音回放 120/分钟、安装包 20/小时 */
+ * 读接口 240/分钟、写接口 60/分钟、录音回放 120/分钟、安装包 20/小时
+ * 录音分片上传、实时字幕事件、会后识别回执属于会议期间的高频写入，单独分桶计数，
+ * 否则字幕草稿等请求会把普通写接口的 60 次/分钟额度耗尽，导致录音分片被 429 拒收、音轨被截断 */
 const RATE_READ = Number(process.env.RATE_READ_MAX) || 240
 const RATE_WRITE = Number(process.env.RATE_WRITE_MAX) || 60
 const RATE_MEDIA = Number(process.env.RATE_MEDIA_MAX) || 120
+const RATE_ASSET = Number(process.env.RATE_ASSET_MAX) || 600
+const RATE_CAPTION = Number(process.env.RATE_CAPTION_MAX) || 600
+const RATE_ASR = Number(process.env.RATE_ASR_MAX) || 240
 /* 安装包下载按小时限流：20 次/小时在多人共用出口 IP 或反复重试时太紧，放宽到 120 次/小时 */
 const RATE_UPDATE = Number(process.env.RATE_UPDATE_MAX) || 120
 const RATE_WINDOW_MS = 60 * 1000
@@ -291,6 +337,234 @@ async function ensureConvertedAsset(asset, format) {
   await convertJobs.get(target)
   const out = await stat(target)
   return { path: target, mime: spec.mime, size: out.size, ext: spec.ext }
+}
+
+/* ---------- 多音轨合并导出：把全部参会者音轨放进同一个 MP4 / MKV ----------
+ * 剪辑软件（PR 等）一次导入就能拿到所有人的独立音轨：
+ * - 每位参会者一条单声道 48 kHz 音轨；同一人多段（断线重连 / 换设备）按时间轴拼成一条
+ * - 以最早开始的音轨为零点，其余按 offsetMs 对齐；开头、中间缺口与结尾都补静音，所有音轨严格等长
+ * - MP4 / MKV 统一编码为 AAC（合并场景无法做 Opus 无损复用，AAC 兼容性最好）
+ * - 结果按「资产清单 + 格式」哈希缓存在 converted/ 下，重复下载不再重新编码 */
+const MIX_FORMATS = {
+  mp4: { ext: 'mp4', mime: 'audio/mp4' },
+  mkv: { ext: 'mkv', mime: 'video/x-matroska' }
+}
+const MIX_VERSION = 1
+
+async function collectAudioMix(meeting) {
+  const rows = listAssets(meeting.id)
+  const assets = []
+  for (const row of rows) {
+    if (!(Number(row.sizeBytes) > 0)) continue
+    const asset = findAsset(row.id)
+    if (!asset) continue
+    const info = await stat(asset.filePath).catch(() => null)
+    if (!info || !info.isFile() || info.size <= 0) continue
+    assets.push({ ...asset, fileSize: info.size, mtimeMs: info.mtimeMs })
+  }
+  if (!assets.length) return null
+
+  const participants = meetingParticipants(meeting, listParticipants())
+  const groups = new Map()
+  const order = []
+  const ensureGroup = (pid, name) => {
+    let group = groups.get(pid)
+    if (!group) {
+      group = { pid, name, assets: [] }
+      groups.set(pid, group)
+      order.push(pid)
+    }
+    return group
+  }
+  /* 先按会议成员顺序占位，主持人永远排在第一路，方便对照 */
+  participants.forEach((person) => ensureGroup(person.id, person.name || '参会者'))
+  assets.forEach((asset) => {
+    const pid = asset.pid || 'unknown'
+    const group = ensureGroup(pid, pid === 'unknown' ? '未知参会者' : `参会者 ${pid.slice(-4)}`)
+    group.assets.push(asset)
+  })
+
+  const usedNames = new Set()
+  const tracks = []
+  order.forEach((pid) => {
+    const group = groups.get(pid)
+    if (!group || !group.assets.length) return
+    const sorted = [...group.assets].sort(
+      (a, b) => (Number(a.offsetMs) - Number(b.offsetMs)) || (Number(a.part) - Number(b.part))
+    )
+    let name = String(group.name || '参会者').trim() || '参会者'
+    if (usedNames.has(name)) {
+      let n = 2
+      while (usedNames.has(`${name} (${n})`)) n += 1
+      name = `${name} (${n})`
+    }
+    usedNames.add(name)
+    tracks.push({ pid, name, assets: sorted })
+  })
+  if (!tracks.length) return null
+
+  const all = tracks.reduce((list, track) => list.concat(track.assets), [])
+  const baseOffsetMs = Math.min(...all.map((asset) => Math.max(0, Number(asset.offsetMs) || 0)))
+  const totalMs = Math.max(
+    ...all.map(
+      (asset) =>
+        Math.max(0, Number(asset.offsetMs) || 0) + Math.max(1, Number(asset.durationMs) || 0)
+    )
+  ) - baseOffsetMs
+  return { tracks, baseOffsetMs, totalMs: Math.max(1, Math.round(totalMs)) }
+}
+
+async function ensureMeetingAudioMix(meeting, format) {
+  const spec = MIX_FORMATS[format]
+  if (!spec) {
+    const err = new Error('合并多音轨仅支持 MP4 或 MKV')
+    err.code = 'BAD_FORMAT'
+    throw err
+  }
+  const collected = await collectAudioMix(meeting)
+  if (!collected) {
+    const err = new Error('这场会议没有可合并的音轨')
+    err.code = 'NO_TRACKS'
+    throw err
+  }
+  const { tracks, baseOffsetMs, totalMs } = collected
+  const signature = createHash('sha256')
+    .update(
+      JSON.stringify({
+        v: MIX_VERSION,
+        format,
+        baseOffsetMs,
+        totalMs,
+        tracks: tracks.map((track) => ({
+          name: track.name,
+          assets: track.assets.map((asset) => [
+            asset.id,
+            asset.fileSize,
+            Math.round(asset.mtimeMs),
+            Number(asset.offsetMs) || 0,
+            Number(asset.durationMs) || 0,
+            Number(asset.part) || 1
+          ])
+        }))
+      })
+    )
+    .digest('hex')
+    .slice(0, 16)
+  const dir = join(UPLOAD_DIR, meeting.id, 'converted')
+  const target = join(dir, `mix_${signature}.${spec.ext}`)
+  try {
+    const cached = await stat(target)
+    if (cached.size > 0) {
+      return { path: target, mime: spec.mime, size: cached.size, ext: spec.ext, tracks }
+    }
+  } catch (e) {
+    /* 还没合并过 */
+  }
+
+  if (!convertJobs.has(target)) {
+    const job = (async () => {
+      await mkdir(dir, { recursive: true })
+      const tmp = `${target}.part`
+      const sec = (ms) => (Math.max(0, Number(ms) || 0) / 1000).toFixed(6)
+      const inputArgs = []
+      const chains = []
+      const mapArgs = []
+      let inputIndex = 0
+      let silenceIndex = 0
+
+      tracks.forEach((track, trackIndex) => {
+        /* 每一段占用自己的时间槽；两段重叠时前一段截到后一段起点，保证时间轴不漂移 */
+        const slots = []
+        track.assets.forEach((asset, index) => {
+          const startMs = Math.max(0, (Number(asset.offsetMs) || 0) - baseOffsetMs)
+          let endMs = startMs + Math.max(1, Number(asset.durationMs) || 0)
+          const next = track.assets[index + 1]
+          if (next) {
+            const nextStartMs = Math.max(0, (Number(next.offsetMs) || 0) - baseOffsetMs)
+            if (nextStartMs > startMs && nextStartMs < endMs) endMs = nextStartMs
+          }
+          if (endMs > startMs) slots.push({ asset, startMs, endMs })
+        })
+        const parts = []
+        let cursorMs = 0
+        const pushSilence = (ms) => {
+          if (ms < 1) return
+          const label = `s${silenceIndex}`
+          silenceIndex += 1
+          chains.push(
+            `anullsrc=r=48000:cl=mono,atrim=end=${sec(ms)},` +
+              `aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,asetpts=PTS-STARTPTS[${label}]`
+          )
+          parts.push(label)
+        }
+        slots.forEach((slot) => {
+          const slotMs = slot.endMs - slot.startMs
+          pushSilence(slot.startMs - cursorMs)
+          inputArgs.push('-i', slot.asset.filePath)
+          const label = `a${inputIndex}`
+          chains.push(
+            `[${inputIndex}:a]aresample=48000,` +
+              `aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,` +
+              `apad=whole_dur=${sec(slotMs)},atrim=end=${sec(slotMs)},asetpts=PTS-STARTPTS[${label}]`
+          )
+          inputIndex += 1
+          parts.push(label)
+          cursorMs = slot.endMs
+        })
+        pushSilence(totalMs - cursorMs)
+        if (!parts.length) pushSilence(totalMs)
+        const out = `out${trackIndex}`
+        if (parts.length === 1) {
+          chains.push(`[${parts[0]}]anull[${out}]`)
+        } else {
+          chains.push(`${parts.map((label) => `[${label}]`).join('')}concat=n=${parts.length}:v=0:a=1[${out}]`)
+        }
+        mapArgs.push('-map', `[${out}]`)
+        /* 音轨名带序号，导入 PR 后在轨道列表里按顺序就能对上人 */
+        const displayName = `${String(trackIndex + 1).padStart(2, '0')}-${track.name}`
+        mapArgs.push(`-metadata:s:a:${trackIndex}`, `title=${displayName}`)
+        mapArgs.push(`-metadata:s:a:${trackIndex}`, `handler_name=${displayName}`)
+      })
+
+      const args = [
+        '-y',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        ...inputArgs,
+        '-filter_complex',
+        chains.join(';'),
+        ...mapArgs,
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-ar',
+        '48000',
+        '-ac',
+        '1'
+      ]
+      if (format === 'mkv') args.push('-f', 'matroska', tmp)
+      else args.push('-movflags', '+faststart', '-f', 'mp4', tmp)
+      try {
+        await runFfmpeg(args)
+        const out = await stat(tmp)
+        if (!out.size) throw new Error('合并结果为空')
+        await rename(tmp, target)
+      } catch (err) {
+        await unlink(tmp).catch(() => {})
+        throw err
+      }
+    })()
+    convertJobs.set(target, job)
+    job.then(
+      () => convertJobs.delete(target),
+      () => convertJobs.delete(target)
+    )
+  }
+  await convertJobs.get(target)
+  const out = await stat(target)
+  return { path: target, mime: spec.mime, size: out.size, ext: spec.ext, tracks }
 }
 
 /* 录音文件回放：支持 Range，拖动进度条时浏览器只取需要的那一段
@@ -549,12 +823,22 @@ function applyJobToMeeting(job) {
 function meetingParticipants(meeting, participants) {
   const members = meeting && meeting.members && meeting.members.length ? meeting.members : []
   const memberIds = (meeting && meeting.memberIds) || []
+  const profiles = (meeting && meeting.memberProfiles) || []
   const list = members
     .map((name, index) => {
       const person = participants.find((item) => item.name === name)
+      const profile = profiles[index] || {}
       const id = trtcIdForUser(memberIds[index]) || `p${index + 1}`
-      if (person) return { ...person, id }
-      return { id, name, role: index === 0 ? '主持人' : '参会者', c: '#8E8E93', muted: false }
+      const avatar = profile.avatar || ''
+      if (person) return { ...person, id, name: profile.name || person.name || name, avatar }
+      return {
+        id,
+        name: profile.name || name,
+        avatar,
+        role: index === 0 ? '主持人' : '参会者',
+        c: '#8E8E93',
+        muted: false
+      }
     })
   return list.length ? list : participants.map((item) => ({ ...item }))
 }
@@ -725,6 +1009,9 @@ async function runMinutesJob(meetingId) {
   publish(meetingId, 'minutes', { status: 'running' })
   try {
     const result = await generateMinutes({ segments, participants, agenda })
+    if (result.fallback) {
+      console.warn(`[voxnote-server] minutes fallback for ${meetingId}: ${result.fallbackReason || 'AI unavailable'}`)
+    }
     saveMinutes(meetingId, { status: 'ready', ...result, error: '' })
     publish(meetingId, 'minutes', { status: 'ready' })
   } catch (err) {
@@ -779,7 +1066,7 @@ function scheduleMinutes(meetingId) {
   if (!meetingId) return
   const meeting = getMeeting(meetingId)
   if (!meeting) return
-  if (meeting.status !== 'ready' && meeting.status !== 'partial_ready') return
+  if (!['ready', 'partial_ready', 'ended_unexpected'].includes(meeting.status)) return
   const existing = getMinutes(meetingId)
   if (existing && existing.status === 'ready') return
   if (!listSegments(meetingId).some((seg) => segmentText(seg))) return
@@ -825,6 +1112,8 @@ async function resolveTranslations(segments, lang) {
 
 async function handleMeetings(req, res, rest, url, user) {
   const method = req.method
+  const ip = clientIp(req)
+  res.voxUserId = user.id
 
   /* /v1/meetings：只返回当前账号发起或参与过的会议 */
   if (rest.length === 0) {
@@ -838,6 +1127,15 @@ async function handleMeetings(req, res, rest, url, user) {
       if (agenda.error) return sendError(res, 400, 40001, agenda.error)
       const created = createMeeting(body, user)
       if (agenda.items.length) replaceAgenda(created.meetingId, agenda.items)
+      res.voxMeetingId = created.meetingId
+      res.voxRole = 'host'
+      logEvent('info', 'meeting_create', {
+        meetingId: created.meetingId,
+        userId: user.id,
+        recording: Boolean(body.recording),
+        captions: Boolean(body.captions),
+        ip
+      })
       return sendOk(res, created)
     }
     return methodNotAllowed(res)
@@ -867,6 +1165,15 @@ async function handleMeetings(req, res, rest, url, user) {
       return sendError(res, 403, 40303, '主持人已锁定会议，暂时无法加入')
     }
     const updated = addMeetingMember(meeting.id, user.id, user.displayName || user.username)
+    res.voxMeetingId = updated.id
+    res.voxRole = isHost(updated, user) ? 'host' : 'member'
+    logEvent('info', 'meeting_join', {
+      meetingId: updated.id,
+      userId: user.id,
+      role: res.voxRole,
+      status: updated.status,
+      ip
+    })
     return sendOk(res, { meetingId: updated.id, meeting: forUser(updated, user) })
   }
 
@@ -884,6 +1191,10 @@ async function handleMeetings(req, res, rest, url, user) {
   }
 
   const meeting = getMeeting(rest[0])
+  if (meeting) {
+    res.voxMeetingId = meeting.id
+    res.voxRole = isHost(meeting, user) ? 'host' : 'member'
+  }
 
   /* /v1/meetings/:id */
   if (rest.length === 1) {
@@ -952,6 +1263,7 @@ async function handleMeetings(req, res, rest, url, user) {
         if (meeting.status !== 'scheduled') {
           return sendError(res, 400, 40001, '会议已结束，不能重新开始；如需继续讨论请新建会议')
         }
+        hostOfflineNotified.delete(meeting.id)
         const updated = updateMeeting(meeting.id, {
           status: 'live',
           startedAt: `今天 ${pad(now.getHours())}:${pad(now.getMinutes())}`,
@@ -961,6 +1273,13 @@ async function handleMeetings(req, res, rest, url, user) {
           hostSeenMs: now.getTime()
         })
         setCurrentMeeting(meeting.id, 0)
+        logEvent('info', 'meeting_start', {
+          meetingId: meeting.id,
+          userId: user.id,
+          startedMs: now.getTime(),
+          members: updated.members ? updated.members.length : meeting.members.length,
+          ip
+        })
         return sendOk(res, { meeting: forUser(updated, user) })
       }
       /* 只有进行中的会议可以结束；重复结束已完成的会议幂等返回，不动计时与状态 */
@@ -983,8 +1302,16 @@ async function handleMeetings(req, res, rest, url, user) {
         agendaIndex: -1,
         agendaStartedAtMs: 0
       })
+      hostOfflineNotified.delete(meeting.id)
       setCurrentMeeting('', durationSec)
       publish(meeting.id, 'meeting', { status: 'ready', at: Date.now() })
+      logEvent('info', 'meeting_end', {
+        meetingId: meeting.id,
+        userId: user.id,
+        durationSec,
+        hostGapMs: meeting.hostSeenMs ? Date.now() - meeting.hostSeenMs : null,
+        ip
+      })
       return sendOk(res, { meeting: forUser(updated, user) })
     }
 
@@ -1004,11 +1331,28 @@ async function handleMeetings(req, res, rest, url, user) {
       return sendOk(res, { consentAt: getMemberConsent(meeting.id, user.id) })
     }
 
-    /* /v1/meetings/:id/heartbeat —— 主持人心跳，用于掉线 60 秒自动结束 */
+    /* /v1/meetings/:id/heartbeat —— 主持人心跳，用于掉线巡检（先提示重连，超时才结束） */
     if (sub === 'heartbeat') {
       if (method !== 'POST') return methodNotAllowed(res)
       if (!isHost(meeting, user)) return forbidden(res, '只有主持人需要上报心跳')
-      updateMeeting(meeting.id, { hostSeenMs: Date.now() })
+      const now = Date.now()
+      const previousSeen = Number(meeting.hostSeenMs) || 0
+      const gapMs = previousSeen ? now - previousSeen : 0
+      updateMeeting(meeting.id, { hostSeenMs: now })
+      /* 若之前播报过“重连中”，恢复心跳后立即广播已连接，不用等下一轮巡检 */
+      const recovered = hostOfflineNotified.delete(meeting.id)
+      if (recovered) {
+        publish(meeting.id, 'meeting', { status: 'live', hostOffline: false, at: now })
+      }
+      logEvent('info', 'host_heartbeat', {
+        meetingId: meeting.id,
+        userId: user.id,
+        gapMs,
+        recovered,
+        status: meeting.status,
+        startedMs: meeting.startedMs || 0,
+        ip
+      })
       return sendOk(res, { ok: true })
     }
 
@@ -1114,8 +1458,13 @@ async function handleMeetings(req, res, rest, url, user) {
     /* /v1/meetings/:id/minutes  本地 AI 会议纪要 */
     if (sub === 'minutes') {
       if (method === 'GET') {
-        const minutes = getMinutes(meeting.id)
+        let minutes = getMinutes(meeting.id)
         const source = buildAiSource(listSegments(meeting.id), meetingParticipants(meeting, listParticipants()))
+        /* 已完成的历史会议还没有纪要（或之前生成失败）：打开详情时自动补生成，规则兜底保证不会再空白 */
+        if (source.items.length > 0 && (!minutes || minutes.status === 'failed') && !minutesBusyFor(meeting.id)) {
+          scheduleMinutes(meeting.id)
+          minutes = getMinutes(meeting.id)
+        }
         const stale = Boolean(minutes && minutes.status === 'ready' && minutes.sourceHash && minutes.sourceHash !== source.sourceHash)
         return sendOk(res, { minutes, stale, hasText: source.items.length > 0, ai: aiConfig() })
       }
@@ -1188,12 +1537,17 @@ async function handleMeetings(req, res, rest, url, user) {
           })
         }
 
-        rows.forEach((row) => insertSubtitle(meeting.id, row))
+        const baseCursor = countSubtitles(meeting.id)
+        const saved = rows.map((row, index) => {
+          const inserted = insertSubtitle(meeting.id, row)
+          /* 同时带上全局序号与会议内游标：客户端据此去重并把断线补齐的游标推进到准确位置 */
+          return { ...row, seq: inserted.seq, cursor: baseCursor + index + 1 }
+        })
         /* 落库后立刻推给房间里的长连接，其他人不用等下一轮轮询 */
-        rows.forEach((row) => publish(meeting.id, 'caption', row))
+        saved.forEach((row) => publish(meeting.id, 'caption', row))
         return sendJson(res, 201, {
           code: 0,
-          data: { inserted: rows.length, cursor: countSubtitles(meeting.id) }
+          data: { inserted: saved.length, cursor: baseCursor + saved.length }
         })
       }
       return methodNotAllowed(res)
@@ -1230,10 +1584,11 @@ async function handleMeetings(req, res, rest, url, user) {
           const text = String(item.text || '').trim()
           if (!pid || !text || text.length > MAX_SUBTITLE_TEXT) continue
           const row = { pid, t, text, draft: false }
-          insertSubtitle(meeting.id, row)
+          const saved = insertSubtitle(meeting.id, row)
           inserted += 1
-          /* draftId 只随广播下发，不写库；客户端据此把对应草稿原地替换成正式字幕 */
-          publish(meeting.id, 'caption', { ...row, draftId })
+          /* draftId 只随广播下发，不写库；cursor 为该条落库后的会议内游标，客户端用它对账 */
+          const cursor = countSubtitles(meeting.id)
+          publish(meeting.id, 'caption', { ...row, seq: saved.seq, cursor, draftId })
         } else if (kind === 'discard') {
           if (pid && draftId) publish(meeting.id, 'caption_discard', { pid, draftId })
         }
@@ -1364,11 +1719,22 @@ async function handleMeetings(req, res, rest, url, user) {
         if (!type) return sendError(res, 400, 40001, '事件类型不能为空')
         const t = Number(body.t)
         const eventBody = body.body && typeof body.body === 'object' ? body.body : null
+        const eventPid = String(body.pid || '').slice(0, 64)
+        const eventT = Number.isFinite(t) && t > 0 ? Math.round(t * 10) / 10 : 0
         insertTrackEvent(meeting.id, {
-          pid: String(body.pid || '').slice(0, 64),
-          t: Number.isFinite(t) && t > 0 ? Math.round(t * 10) / 10 : 0,
+          pid: eventPid,
+          t: eventT,
           type,
           body: eventBody
+        })
+        logEvent('info', 'meeting_event', {
+          meetingId: meeting.id,
+          userId: user.id,
+          role: isHost(meeting, user) ? 'host' : 'member',
+          type,
+          t: eventT,
+          pid: eventPid,
+          ip
         })
         /* 录音暂停 / 继续由主持人上报，转成全员可听的提示音事件；非主持人上报不广播 */
         if (
@@ -1397,6 +1763,7 @@ async function handleMeetings(req, res, rest, url, user) {
         'X-Accel-Buffering': 'no'
       })
       res.write(': connected\n\n')
+      res.write(eventFrame('ping', { t: Date.now() }))
 
       const backlog = listSubtitles(meeting.id, start)
       backlog.items.forEach((item) => res.write(eventFrame('caption', item)))
@@ -1416,13 +1783,33 @@ async function handleMeetings(req, res, rest, url, user) {
           captions: Boolean(meeting.captions),
           agendaIndex: meeting.agendaIndex,
           agendaStartedAtMs: meeting.agendaStartedAtMs,
+          hostOffline: hostOfflineNotified.has(meeting.id),
           at: Date.now()
         })
       )
       res.write(eventFrame('agenda', agendaState(meeting)))
 
+      const sseStartedAt = Date.now()
+      const sseRole = isHost(meeting, user) ? 'host' : 'member'
+      logEvent('info', 'sse_open', {
+        meetingId: meeting.id,
+        userId: user.id,
+        role: sseRole,
+        after: start,
+        ip
+      })
       const unsubscribe = subscribe(meeting.id, res)
-      req.on('close', unsubscribe)
+      req.on('close', () => {
+        unsubscribe()
+        logEvent('info', 'sse_close', {
+          meetingId: meeting.id,
+          userId: user.id,
+          role: sseRole,
+          durationMs: Date.now() - sseStartedAt,
+          aborted: Boolean(req.aborted),
+          ip
+        })
+      })
       return undefined
     }
 
@@ -1612,6 +1999,53 @@ async function handleMeetings(req, res, rest, url, user) {
     }
     const todos = current.todos.map((todo) => (todo.id === todoId ? { ...todo, done: Boolean(body.done) } : todo))
     return sendOk(res, { minutes: saveMinutes(meeting.id, { todos }) })
+  }
+
+  /* /v1/meetings/:id/audio-mix/download —— 把全部参会者音轨合并成一个多音轨文件（仅主持人）
+   * format=mp4 | mkv；音轨按时间轴对齐且严格等长，导入 PR 一次即可拿到所有人的音轨
+   * 同时写一条导出历史，7 天内可在「历史导出」里重新下载 */
+  if (rest.length === 3 && rest[1] === 'audio-mix' && rest[2] === 'download') {
+    if (method !== 'GET') return methodNotAllowed(res)
+    if (!meeting) return sendError(res, 404, 40401, '会议不存在')
+    if (!isMember(meeting, user)) return forbidden(res)
+    if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以合并导出全部音轨')
+    if (meeting.status === 'expired') return sendError(res, 410, 41001, '录音已按保留策略清理')
+    const format = String(url.searchParams.get('format') || 'mp4').toLowerCase()
+    if (format !== 'mp4' && format !== 'mkv') {
+      return sendError(res, 400, 40001, '合并多音轨仅支持 MP4 或 MKV')
+    }
+    let mixed = null
+    try {
+      mixed = await ensureMeetingAudioMix(meeting, format)
+    } catch (err) {
+      if (err && err.code === 'NO_TRACKS') {
+        return sendError(res, 400, 40001, '这场会议没有可合并的音轨')
+      }
+      console.error('[voxnote-server] 多音轨合并失败', meeting.id, format, err && err.message)
+      const hint =
+        err && err.code === 'ENOENT'
+          ? '服务器未安装 ffmpeg，暂时只能下载单路音轨'
+          : '多音轨合并失败，请稍后重试或改用单路音轨下载'
+      return sendError(res, 500, 50002, hint)
+    }
+    const fileName = `${titleBase(meeting)}_${monthDay(meeting)}_多音轨.${mixed.ext}`
+    const now = new Date()
+    const at = `${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`
+    const expiresAt = Date.now() + EXPORT_TTL_DAYS * 24 * 60 * 60 * 1000
+    insertExport(
+      meeting.id,
+      {
+        id: `exp_${stamp(now)}_m_${randomCode(3)}`,
+        name: fileName,
+        type: 'AUDIO',
+        size: formatSize(mixed.size),
+        at,
+        status: 'done',
+        expiresAt
+      },
+      JSON.stringify({ combined: true, format: mixed.ext, meetingId: meeting.id })
+    )
+    return streamAsset(req, res, { id: 'mix' }, fileName, mixed)
   }
 
   /* /v1/meetings/:id/assets/:assetId/file —— 回放 / 下载单段录音 */
@@ -1837,13 +2271,53 @@ const server = http.createServer(async (req, res) => {
    * 直连部署只认 socket 地址，X-Forwarded-For 可被伪造，不参与判断 */
   const ip = clientIp(req)
   const pathname = url.pathname
+  const accessStartedAt = Date.now()
+  res.voxUserId = ''
+  res.voxMeetingId = ''
+  res.voxRole = ''
+  res.on('finish', () => {
+    try {
+      const ms = Date.now() - accessStartedAt
+      const isMeetingApi = pathname === '/v1/meetings' || pathname.startsWith('/v1/meetings/')
+      /* SSE 与心跳有专门的结构化日志，这里不再重复记录 */
+      const isSse = req.method === 'GET' && /^\/v1\/meetings\/[^/]+\/events$/.test(pathname)
+      const isHeartbeat = pathname.startsWith('/v1/meetings/') && pathname.endsWith('/heartbeat')
+      if (isSse || isHeartbeat) return
+      /* 会议接口全量记录；非会议接口只记录错误和慢请求，避免轮询日志淹没排障信息 */
+      if (!isMeetingApi && res.statusCode < 400 && ms < 1500) return
+      const fields = {
+        method: req.method,
+        path: pathname,
+        status: res.statusCode,
+        ms,
+        aborted: Boolean(req.aborted)
+      }
+      if (res.voxUserId) fields.userId = res.voxUserId
+      if (res.voxMeetingId) fields.meetingId = res.voxMeetingId
+      if (res.voxRole) fields.role = res.voxRole
+      if (isMeetingApi) fields.ip = ip
+      const query = safeQueryOf(url)
+      if (query) fields.query = query
+      logEvent(res.statusCode >= 500 ? 'error' : 'info', 'http', fields)
+    } catch (e) {
+      /* 访问日志失败不影响响应 */
+    }
+  })
+  const isAssetUpload = req.method === 'POST' && /^\/v1\/meetings\/[^/]+\/assets$/.test(pathname)
+  const isCaptionStream = req.method === 'POST' && /^\/v1\/meetings\/[^/]+\/caption-stream$/.test(pathname)
   const rate = pathname.startsWith('/update/')
     ? { key: `rate:update:${ip}`, limit: RATE_UPDATE, windowMs: RATE_UPDATE_WINDOW_MS }
-    : /\/assets\/[^/]+\/(file|download)$/.test(pathname)
-      ? { key: `rate:media:${ip}`, limit: RATE_MEDIA, windowMs: RATE_WINDOW_MS }
-      : req.method === 'GET' || req.method === 'HEAD'
-        ? { key: `rate:read:${ip}`, limit: RATE_READ, windowMs: RATE_WINDOW_MS }
-        : { key: `rate:write:${ip}`, limit: RATE_WRITE, windowMs: RATE_WINDOW_MS }
+    : isAssetUpload
+      ? { key: `rate:asset:${ip}`, limit: RATE_ASSET, windowMs: RATE_WINDOW_MS }
+      : isCaptionStream
+        ? { key: `rate:caption:${ip}`, limit: RATE_CAPTION, windowMs: RATE_WINDOW_MS }
+        : pathname.startsWith('/v1/asr/')
+          ? { key: `rate:asr:${ip}`, limit: RATE_ASR, windowMs: RATE_WINDOW_MS }
+          : /\/assets\/[^/]+\/(file|download)$/.test(pathname)
+            ? { key: `rate:media:${ip}`, limit: RATE_MEDIA, windowMs: RATE_WINDOW_MS }
+            : req.method === 'GET' || req.method === 'HEAD'
+              ? { key: `rate:read:${ip}`, limit: RATE_READ, windowMs: RATE_WINDOW_MS }
+              : { key: `rate:write:${ip}`, limit: RATE_WRITE, windowMs: RATE_WINDOW_MS }
   const quota = consume(rate.key, rate.limit, rate.windowMs)
   if (!quota.allowed) {
     res.writeHead(429, {
@@ -1944,6 +2418,60 @@ const server = http.createServer(async (req, res) => {
         return sendError(res, 400, 40001, '保留天数需在 0~3650 之间（0 表示永久）')
       }
       return sendOk(res, { retentionDays: setUserRetention(user.id, raw) })
+    }
+
+    /* PATCH /v1/me/profile —— 更新个人资料（用户名 / 显示名称 / 简介 / 头像 data URL）
+     * 日志只记录改动字段与结果，不记录头像内容与简介正文 */
+    if (resource === 'me' && rest.length === 1 && rest[0] === 'profile') {
+      const user = userFromToken(req.headers.authorization)
+      if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
+      if (req.method !== 'PATCH') return methodNotAllowed(res)
+      const body = await readBody(req, PROFILE_BODY_BYTES)
+      if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON 或内容过大')
+      try {
+        const result = updateProfile(user.id, body)
+        logEvent('info', 'profile_update', {
+          userId: user.id,
+          changed: result.changed,
+          hasAvatar: Boolean(result.user.avatar)
+        })
+        return sendOk(res, { user: result.user })
+      } catch (err) {
+        logEvent('info', 'profile_update_failed', {
+          userId: user.id,
+          status: err.status || 400,
+          reason: err.message
+        })
+        return sendError(res, err.status || 400, 40001, err.message)
+      }
+    }
+
+    /* POST /v1/me/password —— 修改密码：返回新令牌，其它设备的旧令牌立即失效 */
+    if (resource === 'me' && rest.length === 1 && rest[0] === 'password') {
+      const user = userFromToken(req.headers.authorization)
+      if (!user) return sendError(res, 401, 40102, '登录已失效，请重新登录')
+      if (req.method !== 'POST') return methodNotAllowed(res)
+      const key = `password:${user.id}`
+      const state = blocked(key, PASSWORD_MAX_FAILS, PASSWORD_WINDOW_MS)
+      if (state.blocked) {
+        return sendError(res, 429, 42901, `尝试过于频繁，请 ${retryText(state.retryAfterSec)}后再试`)
+      }
+      const body = await readBody(req)
+      if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+      try {
+        const result = changePassword(user.id, body)
+        reset(key)
+        logEvent('info', 'password_change', { userId: user.id })
+        return sendOk(res, result)
+      } catch (err) {
+        if (err.message === '当前密码不正确') hit(key, PASSWORD_WINDOW_MS)
+        logEvent('info', 'password_change_failed', {
+          userId: user.id,
+          status: err.status || 400,
+          reason: err.message
+        })
+        return sendError(res, err.status || 400, 40001, err.message)
+      }
     }
 
     /* GET /v1/search?q=&limit=&offset= —— 跨会议搜索字幕（FTS5，只搜当前账号可见且未过期的会议） */
@@ -2248,17 +2776,33 @@ const server = http.createServer(async (req, res) => {
         res.end(bytes)
         return undefined
       }
-      /* 原始分轨音频导出记录：内容存的是 { assetId, format }，下载时回到录音文件流（或转换后的 MP4 / MKV） */
+      /* 原始分轨音频导出记录：内容存的是 { assetId, format } 或 { combined: true, format }，
+       * 下载时回到录音文件流 / 转换文件 / 合并多音轨缓存 */
       if (item.type === 'AUDIO') {
-        let assetId = ''
-        let format = 'webm'
+        let meta = {}
         try {
-          const meta = JSON.parse(content || '{}')
-          assetId = meta.assetId || ''
-          format = String(meta.format || 'webm').toLowerCase()
+          meta = JSON.parse(content || '{}') || {}
         } catch (e) {
-          assetId = ''
+          meta = {}
         }
+        /* 合并多音轨：包含全部参会者声音，只允许主持人下载 */
+        if (meta.combined) {
+          if (!isHost(itemMeeting, user)) return forbidden(res, '只有主持人可以下载合并音轨')
+          const mixFormat = String(meta.format || 'mp4').toLowerCase() === 'mkv' ? 'mkv' : 'mp4'
+          let mixed = null
+          try {
+            mixed = await ensureMeetingAudioMix(itemMeeting, mixFormat)
+          } catch (err) {
+            if (err && err.code === 'NO_TRACKS') {
+              return sendError(res, 400, 40001, '这场会议没有可合并的音轨')
+            }
+            console.error('[voxnote-server] 多音轨合并失败', item.meeting_id, mixFormat, err && err.message)
+            return sendError(res, 500, 50002, '多音轨文件生成失败，请回到导出页重新导出')
+          }
+          return streamAsset(req, res, { id: 'mix' }, item.name, mixed)
+        }
+        const assetId = meta.assetId || ''
+        const format = String(meta.format || 'webm').toLowerCase()
         const asset = assetId ? findAsset(assetId) : null
         if (!asset || asset.meetingId !== item.meeting_id) {
           return sendError(res, 404, 40401, '录音文件不存在')
@@ -2306,14 +2850,29 @@ const server = http.createServer(async (req, res) => {
     return sendError(res, 404, 40401, '接口不存在')
   } catch (err) {
     console.error('[voxnote-server]', err)
+    logEvent('error', 'request_error', {
+      method: req.method,
+      path: url.pathname,
+      userId: res.voxUserId || '',
+      meetingId: res.voxMeetingId || '',
+      error: String((err && err.message) || err || '').slice(0, 300),
+      stack: err && err.stack ? String(err.stack).split('\n').slice(0, 6).join('\n') : ''
+    })
     return sendError(res, 500, 50001, '服务器内部错误')
   }
 })
 
-/* 结束与掉线规则：单场最长 4 小时，主持人掉线 60 秒判异常结束（可用环境变量缩短，便于联调） */
+/* 结束与掉线规则：单场最长 4 小时；主持人掉线先播报“网络重连中”（默认 45 秒），
+ * 超过 120 秒仍未恢复才判异常结束（可用环境变量缩短，便于联调） */
 const MAX_MEETING_MS = Number(process.env.MAX_MEETING_MS) || 4 * 60 * 60 * 1000
-const HOST_OFFLINE_MS = Number(process.env.HOST_OFFLINE_MS) || 60 * 1000
-const SWEEP_INTERVAL_MS = Number(process.env.SWEEP_INTERVAL_MS) || 30 * 1000
+const HOST_OFFLINE_MS = Number(process.env.HOST_OFFLINE_MS) || 120 * 1000
+const HOST_OFFLINE_SOFT_MS = Math.min(
+  Number(process.env.HOST_OFFLINE_SOFT_MS) || 45 * 1000,
+  Math.max(1000, Math.floor(HOST_OFFLINE_MS / 2))
+)
+const SWEEP_INTERVAL_MS = Number(process.env.SWEEP_INTERVAL_MS) || 15 * 1000
+/* 已向全员播报过“主持人网络重连中”的会议，恢复后再播报一次“已重新连接” */
+const hostOfflineNotified = new Set()
 
 function sweepLiveMeetings() {
   const now = Date.now()
@@ -2330,15 +2889,56 @@ function sweepLiveMeetings() {
       reason = 'host_offline'
       durationSec = Math.round((now - started) / 1000)
     }
-    if (!reason) return
+    if (!reason) {
+      /* 短暂抖动：先播报重连提示，不等同于结束会议 */
+      const offline = Boolean(seen) && now - seen > HOST_OFFLINE_SOFT_MS
+      if (offline && !hostOfflineNotified.has(meeting.id)) {
+        hostOfflineNotified.add(meeting.id)
+        publish(meeting.id, 'meeting', { status: 'live', hostOffline: true, at: now })
+        logEvent('warn', 'host_offline_soft', {
+          meetingId: meeting.id,
+          ownerId: meeting.ownerId,
+          startedMs: started,
+          hostSeenMs: seen,
+          offlineMs: now - seen,
+          thresholdMs: HOST_OFFLINE_SOFT_MS
+        })
+      } else if (!offline && hostOfflineNotified.has(meeting.id)) {
+        hostOfflineNotified.delete(meeting.id)
+        publish(meeting.id, 'meeting', { status: 'live', hostOffline: false, at: now })
+        logEvent('info', 'host_offline_recovered', {
+          meetingId: meeting.id,
+          ownerId: meeting.ownerId,
+          offlineMs: now - seen
+        })
+      }
+      return
+    }
 
+    hostOfflineNotified.delete(meeting.id)
     updateMeeting(meeting.id, {
       status: 'ended_unexpected',
       durationSec,
       participants: Math.max(1, meeting.members.length)
     })
     setCurrentMeeting('', durationSec)
-    publish(meeting.id, 'meeting', { status: 'ended_unexpected', reason, durationSec })
+    publish(meeting.id, 'meeting', {
+      status: 'ended_unexpected',
+      reason,
+      durationSec,
+      offlineSec: reason === 'host_offline' ? Math.round(HOST_OFFLINE_MS / 1000) : undefined
+    })
+    logEvent('warn', 'meeting_ended_unexpected', {
+      meetingId: meeting.id,
+      ownerId: meeting.ownerId,
+      reason,
+      durationSec,
+      startedMs: started,
+      hostSeenMs: seen,
+      offlineMs: now - seen,
+      thresholdMs: reason === 'host_offline' ? HOST_OFFLINE_MS : MAX_MEETING_MS,
+      offlineSec: reason === 'host_offline' ? Math.round(HOST_OFFLINE_MS / 1000) : undefined
+    })
   })
 }
 
@@ -2376,4 +2976,11 @@ retentionBoot.unref()
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`voxnote-server listening on http://localhost:${PORT}`)
+  logEvent('info', 'server_start', {
+    port: PORT,
+    hostOfflineSoftMs: HOST_OFFLINE_SOFT_MS,
+    hostOfflineMs: HOST_OFFLINE_MS,
+    sweepIntervalMs: SWEEP_INTERVAL_MS,
+    maxMeetingMs: MAX_MEETING_MS
+  })
 })

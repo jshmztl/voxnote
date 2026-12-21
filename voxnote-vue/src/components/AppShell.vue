@@ -1,11 +1,13 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
-import { auth, displayName, logout } from '../data/auth'
+import { auth, avatarSrc, displayName, logout } from '../data/auth'
 import { liveRoom } from '../data/liveRoom'
+import { hasInstalledAsrModel, hasSeenStartupAsrPrompt, markStartupAsrPrompt } from '../data/asrSetup'
 import HelpCenter from './HelpCenter.vue'
 import SettingsDrawer from './SettingsDrawer.vue'
+import AsrSetupModal from './AsrSetupModal.vue'
 import logoUrl from '../assets/logo.png'
 
 const route = useRoute()
@@ -19,6 +21,32 @@ const settingsOpen = ref(false)
 
 const inRoom = computed(() => route.name === 'room')
 const inLiveMeeting = computed(() => inRoom.value && liveRoom.active)
+
+/* 首次打开软件：本机还没有语音识别模型时弹出引导，用户可选择会议中 / 会议后使用的模型并一键下载 */
+const asrSetupOpen = ref(false)
+let startupAsrTimer = null
+
+onMounted(() => {
+  if (typeof window === 'undefined' || !window.voxnote || !window.voxnote.captions) return
+  if (hasSeenStartupAsrPrompt()) return
+  startupAsrTimer = setTimeout(async () => {
+    /* 若已直接进入会前预览 / 会议页，由会议页的首次参会引导负责，避免两个弹窗叠在一起 */
+    if (route.name === 'room' || route.name === 'prejoin' || inLiveMeeting.value) return
+    if (!window.voxnote || !window.voxnote.captions || !window.voxnote.captions.modelStatus) return
+    try {
+      const status = await window.voxnote.captions.modelStatus()
+      markStartupAsrPrompt()
+      if (!hasInstalledAsrModel(status)) asrSetupOpen.value = true
+    } catch (e) {
+      /* 查询失败时不标记，下次启动再提醒 */
+    }
+  }, 700)
+})
+
+onBeforeUnmount(() => {
+  if (startupAsrTimer) clearTimeout(startupAsrTimer)
+  startupAsrTimer = null
+})
 
 /* 只要路由不再是会议页，就收起会中设置抽屉 */
 watch(
@@ -38,7 +66,7 @@ const leaveNavOpen = computed({
 const leavingNav = ref(false)
 const leaveNavNote = computed(() =>
   liveRoom.isHost
-    ? '离开本页将退出当前会议，录音会先保存；主持人离开超过 60 秒会议会自动结束。需要立即结束会议，请留在会议页使用「结束」按钮。'
+    ? '离开本页将退出当前会议，录音会先保存；主持人离开超过 120 秒会议会自动结束。需要立即结束会议，请留在会议页使用「结束」按钮。'
     : '离开本页将退出当前会议，录音会先保存，会议继续进行，可用会议号或邀请链接重新加入。'
 )
 
@@ -65,6 +93,7 @@ async function confirmNavLeave() {
 
 const userName = computed(() => displayName())
 const userInitial = computed(() => userName.value.charAt(0))
+const userAvatar = computed(() => avatarSrc())
 
 function signOut() {
   /* 会中不允许直接退出登录，避免把进行中的会议一起带走 */
@@ -93,6 +122,7 @@ const statusText = computed(() => {
   if (route.name === 'export') return '字幕导出'
   if (route.name === 'device') return '设备检测'
   if (route.name === 'meeting-detail') return '会议详情'
+  if (route.name === 'profile') return '个人资料'
   return '未在会议中'
 })
 const isLive = computed(() => route.name === 'room')
@@ -163,12 +193,29 @@ function isActive(item) {
       <div class="nav-status" :class="{ live: isLive }">
         <span class="dot" />{{ statusText }}
       </div>
-      <div class="nav-user">
-        <div class="avatar sm" style="--c: #007AFF">{{ userInitial }}</div>
-        <div class="nav-user-meta">
-          <strong>{{ userName }}</strong>
+      <div class="nav-user" :class="{ active: route.name === 'profile' }">
+        <RouterLink
+          v-if="!inRoom"
+          to="/profile"
+          class="nav-profile"
+          title="个人资料与账号设置"
+          aria-label="打开个人资料设置"
+        >
+          <FpAvatar class="nav-avatar" size="sm" :src="userAvatar" :text="userInitial" />
+          <div class="nav-user-meta">
+            <strong>{{ userName }}</strong>
+            <span class="nav-profile-hint">个人资料</span>
+          </div>
+          <Icon class="nav-profile-arrow" name="chevron-right" :size="14" />
+        </RouterLink>
+        <div v-else class="nav-profile is-static" title="会议进行中暂不可修改个人资料">
+          <FpAvatar class="nav-avatar" size="sm" :src="userAvatar" :text="userInitial" />
+          <div class="nav-user-meta">
+            <strong>{{ userName }}</strong>
+            <span class="nav-profile-hint">会议进行中</span>
+          </div>
         </div>
-        <button type="button" class="nav-logout" title="退出登录" @click="signOut">
+        <button type="button" class="nav-logout" title="退出登录" aria-label="退出登录" @click="signOut">
           <Icon name="log-out" :size="15" />
         </button>
       </div>
@@ -181,6 +228,7 @@ function isActive(item) {
 
   <HelpCenter v-model:visible="helpOpen" />
   <SettingsDrawer v-model:visible="settingsOpen" />
+  <AsrSetupModal v-model:visible="asrSetupOpen" context="startup" />
 
   <FpModal v-model:visible="leaveNavOpen" title="离开会议">
     <template #header>

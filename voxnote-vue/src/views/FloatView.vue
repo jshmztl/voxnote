@@ -119,7 +119,12 @@ const recTitle = computed(() => {
 
     <div class="float-speakers">
       <div v-if="speaker" class="float-speaker">
-        <span class="float-avatar" :style="{ '--c': speaker.c || '#0A84FF' }">{{ speaker.initial || '?' }}</span>
+        <UserAvatar
+          class="float-avatar"
+          :name="speaker.name"
+          :src="speaker.avatar"
+          :color="speaker.c || '#0A84FF'"
+        />
         <span class="float-name">{{ speaker.name }}</span>
         <span class="float-bars" :title="`音量 ${speaker.volume}%`">
           <i
@@ -307,7 +312,7 @@ const recTitle = computed(() => {
   gap: 6px;
   min-width: 0;
 }
-.float-avatar {
+.float-avatar.avatar {
   width: 18px;
   height: 18px;
   border-radius: 50%;
@@ -319,6 +324,7 @@ const recTitle = computed(() => {
   font-size: 9.5px;
   font-weight: 700;
   line-height: 1;
+  box-shadow: none;
   transition: box-shadow 0.28s ease;
 }
 .float-card.speaking .float-avatar {

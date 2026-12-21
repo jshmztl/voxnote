@@ -19,12 +19,17 @@ import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { rankDownloadCandidates, resolveUpdate, UPDATE_CDN_BASE, UPDATE_CNB_REPO, UPDATE_REPO } from './update.js'
+import { createHostHeartbeat } from './heartbeat.js'
+import { clientLog } from './client-log.js'
 import { getMainWindow, hideMainWindowToTray } from './window.js'
 import { handleApiRequest } from './api.js'
 import { getMediaStatus } from './permissions.js'
 import { getDatabase } from './db.js'
 import {
+  cancelModelDownload,
+  downloadModel,
   ensureHardwareProfile,
+  ensureManualDir,
   findModel,
   importModelFile,
   isModelInstalled,
@@ -34,6 +39,7 @@ import {
   resolveCaptionModel,
   resolvePostModel,
   runtimeDir,
+  scanManualModel,
   setModelPrefs
 } from './asr-model.js'
 import { AsrHost } from './asr-host.js'
@@ -54,7 +60,8 @@ import {
   disableTray,
   showFloatAuto,
   minimizeMainToTray,
-  quitApp
+  quitApp,
+  finishQuit
 } from './shell.js'
 
 /* TRTC 凭据只从环境变量读取，绝不写入仓库与安装包；缺省时 POC 页面按 SKIP 处理 */
@@ -88,6 +95,13 @@ async function sha256File(filePath) {
 function updateFetch(url, init) {
   return net.fetch(url, init)
 }
+
+/* 主持人心跳走主进程：与渲染层解耦，关闭到托盘、页面卡顿或请求队列堵塞时仍能持续续约 */
+const hostHeartbeat = createHostHeartbeat({
+  fetchImpl: (url, init) => net.fetch(url, init),
+  onEvent: (event, fields) => clientLog(event, fields)
+})
+app.on('will-quit', () => hostHeartbeat.stop())
 
 /* 下载单个候选源到 filePath；15 秒后平均速度仍低于 60 KB/s 直接中止，交给下一个候选源。
  * onProgress({ loaded, total, speed }) 节流回调（约 200ms 一次），供设置页显示下载进度与速度。 */
@@ -363,6 +377,20 @@ export function registerIpc() {
     node: process.versions.node
   }))
 
+  /* 主持人心跳：渲染层进房后启动，离会 / 结束时停止；由主进程独立定时上报 */
+  /* 渲染层诊断日志：写入同一份客户端日志文件，便于和主进程心跳时间线对齐 */
+  ipcMain.on('diag:log', (_event, payload) => {
+    if (!payload || typeof payload !== 'object') return
+    clientLog(String(payload.event || ''), payload.fields && typeof payload.fields === 'object' ? payload.fields : {})
+  })
+  clientLog('app_ipc_ready', { version: app.getVersion(), platform: process.platform })
+
+  ipcMain.handle('meeting:heartbeat-start', (_event, payload) => hostHeartbeat.start(payload || {}))
+  ipcMain.handle('meeting:heartbeat-stop', () => {
+    hostHeartbeat.stop()
+    return true
+  })
+
   ipcMain.handle('cache:info', () => cacheInfo())
   ipcMain.handle('cache:clear', async () => {
     const before = await cacheInfo()
@@ -627,7 +655,9 @@ export function registerIpc() {
     return true
   })
 
-  /* ---------- 语音识别模型管理（Qwen3-ASR 0.6B / 1.7B，应用不下载；界面给地址，用户下载后自行导入，可删除） ---------- */
+  /* ---------- 语音识别模型管理（Qwen3-ASR 0.6B / 1.7B）----------
+   * 主流程：应用内一键下载到本地模型目录并自动校验、安装；
+   * 网络失败时回退手动下载：把文件放进本地模型目录（models/asr/manual）后扫描导入，或直接选文件导入；模型可随时删除。 */
   const modelStatusReady = async () => {
     await ensureHardwareProfile()
     return modelStatus()
@@ -669,6 +699,66 @@ export function registerIpc() {
     }
   })
 
+  /* 应用内自动下载模型：依次尝试可用下载源，带进度地下载并自动校验、安装到应用本地模型目录。
+   * 全部来源失败时返回 ok:false + manual:true，界面自动展开手动下载兜底面板。 */
+  ipcMain.handle('captions:model-download', async (_event, modelId) => {
+    const target = findModel(modelId) || resolveCaptionModel()
+    const model = findModel(target.id)
+    if (!model) return { canceled: false, ok: false, error: '未知的语音识别模型', status: modelStatus() }
+    await ensureHardwareProfile()
+    /* 下载完成会替换模型文件，先停掉正在使用模型的引擎 */
+    await stopCaptionEngine()
+    await stopPostEngine()
+    try {
+      const res = await downloadModel(model.id)
+      return { canceled: false, modelId: model.id, ...res, status: modelStatus() }
+    } catch (e) {
+      const canceled = Boolean(e && e.canceled)
+      return {
+        canceled,
+        ok: false,
+        modelId: model.id,
+        manual: canceled ? false : true,
+        error: (e && e.message) || String(e),
+        status: modelStatus()
+      }
+    }
+  })
+
+  ipcMain.handle('captions:model-download-cancel', async (_event, modelId) => ({
+    ok: cancelModelDownload(modelId)
+  }))
+
+  /* 打开应用本地模型目录（models/asr/manual），手动下载的模型放这里不会被浏览器下载目录清理影响 */
+  ipcMain.handle('captions:model-open-folder', async () => {
+    const dir = ensureManualDir()
+    const error = await shell.openPath(dir)
+    return { ok: !error, path: dir, error: error || '' }
+  })
+
+  /* 扫描本地模型目录（manual/ 与目标模型目录）里的 .gguf / .zip 并导入校验 */
+  ipcMain.handle('captions:model-scan-manual', async (_event, modelId) => {
+    const target = findModel(modelId) || resolveCaptionModel()
+    const model = findModel(target.id)
+    if (!model) return { canceled: false, ok: false, manual: true, error: '未知的语音识别模型', status: modelStatus() }
+    await ensureHardwareProfile()
+    await stopCaptionEngine()
+    await stopPostEngine()
+    try {
+      const res = await scanManualModel(model.id)
+      return { canceled: false, modelId: model.id, ...res, status: modelStatus() }
+    } catch (e) {
+      return {
+        canceled: false,
+        modelId: model.id,
+        ok: false,
+        manual: true,
+        error: (e && e.message) || String(e),
+        status: modelStatus()
+      }
+    }
+  })
+
   ipcMain.handle('captions:model-remove', async (_event, modelId) => {
     const target = findModel(modelId) || resolveCaptionModel()
     await ensureHardwareProfile()
@@ -684,7 +774,7 @@ export function registerIpc() {
     if (selection && selection.captionModelId !== undefined) {
       const model = findModel(selection.captionModelId)
       if (!model) throw new Error('未知的语音识别模型')
-      if (!isModelInstalled(model.id)) throw new Error(`请先导入 ${model.displayName} 模型`)
+      if (!isModelInstalled(model.id)) throw new Error(`请先下载 ${model.displayName} 模型`)
       patch.captionModelId = model.id
     }
     if (selection && selection.postModelId !== undefined) {
@@ -693,7 +783,7 @@ export function registerIpc() {
       } else {
         const model = findModel(selection.postModelId)
         if (!model) throw new Error('未知的语音识别模型')
-        if (!isModelInstalled(model.id)) throw new Error(`请先导入 ${model.displayName} 模型`)
+        if (!isModelInstalled(model.id)) throw new Error(`请先下载 ${model.displayName} 模型`)
         patch.postModelId = model.id
       }
     }
@@ -727,7 +817,7 @@ export function registerIpc() {
     const model = resolveCaptionModel()
     if (!isModelInstalled(model.id)) {
       const sizeText = (model.sizeBytes / 1024 / 1024).toFixed(1)
-      throw new Error(`尚未安装语音识别模型 ${model.displayName}（约 ${sizeText} MB），请先下载并导入`)
+      throw new Error(`尚未安装语音识别模型 ${model.displayName}（约 ${sizeText} MB），请先下载模型`)
     }
     if (captionSession && captionSession.host && captionSession.host.alive && captionSession.modelId === model.id) {
       return { ok: true, already: true, ...captionInfo(captionSession.host), modelId: model.id, modelName: model.displayName }
@@ -930,5 +1020,11 @@ export function registerIpc() {
       return { ok: true }
     }
     return { ok: false, error: '未知操作' }
+  })
+
+  /* 渲染层完成“主持人优雅结束会议”后通知主进程真正退出 */
+  ipcMain.handle('window:confirm-quit', () => {
+    finishQuit('renderer')
+    return true
   })
 }

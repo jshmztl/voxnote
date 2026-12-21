@@ -1,26 +1,30 @@
-/* 主进程 · 语音识别模型文件管理（Qwen3-ASR，transcribe.cpp GGUF，用户自行下载后导入）
+/* 主进程 · 语音识别模型文件管理（Qwen3-ASR，transcribe.cpp GGUF）
  * 提供两档模型供自由选择：Qwen3-ASR-0.6B（快、省资源，适合实时字幕）与 Qwen3-ASR-1.7B（更准，适合会后识别）。
- * 应用内不下载模型：界面展示下载地址，用户用浏览器下载后点「选择模型文件」导入（支持单文件 .gguf，也支持整包 .zip），
- * 校验文件大小与 SHA-256 后放到 userData/models/asr/<模型目录>/；可随时删除。
+ * 默认在应用内一键下载、校验并安装到 userData/models/asr/<模型目录>/（downloadModel）；
+ * 网络不佳时回退手动下载：把文件放到 userData/models/asr/manual/ 后扫描导入，或通过文件选择器导入任意位置文件。
+ * 两种方式最终都会校验文件大小与 SHA-256，安装后可随时删除。
  * 推理运行时（asr-host.exe + transcribe.cpp DLL + warmup.pcm，约 55MB）随安装包一起分发。 */
-import { app, BrowserWindow } from 'electron'
+import { app, BrowserWindow, net } from 'electron'
 import os from 'node:os'
 import {
+  closeSync,
   createReadStream,
   createWriteStream,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
   unlinkSync,
   writeFileSync
 } from 'node:fs'
-import { join, extname } from 'node:path'
+import { basename, join, extname } from 'node:path'
 import { createHash } from 'node:crypto'
-import { Transform } from 'node:stream'
+import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { tmpdir } from 'node:os'
 import { execFile } from 'node:child_process'
@@ -109,8 +113,45 @@ export function runtimeDir() {
   return dev ? join(__dirname, '../../resources/asr-runtime') : join(process.resourcesPath, 'asr-runtime')
 }
 
-function modelRoot() {
+export function modelRoot() {
   return join(app.getPath('userData'), 'models', 'asr')
+}
+
+/* 手动下载兜底目录：应用本地数据目录下的 models/asr/manual，
+ * 不依赖浏览器下载目录，用户清理 Downloads 也不会把模型删掉 */
+export function manualDir() {
+  return join(modelRoot(), 'manual')
+}
+
+export function ensureManualDir() {
+  const dir = manualDir()
+  mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+function downloadCacheDir() {
+  return join(modelRoot(), '.downloads')
+}
+
+/* 自动下载的临时文件后缀：沿用来源链接的 .zip / .gguf，供导入流程识别 */
+function sourceExtension(source) {
+  try {
+    const ext = extname(new URL(source.url).pathname).toLowerCase()
+    return ext === '.zip' ? '.zip' : '.gguf'
+  } catch {
+    return '.gguf'
+  }
+}
+
+function readHeadBytes(filePath, count = 4) {
+  const fd = openSync(filePath, 'r')
+  try {
+    const buffer = Buffer.alloc(count)
+    const read = readSync(fd, buffer, 0, count, 0)
+    return buffer.subarray(0, read)
+  } finally {
+    closeSync(fd)
+  }
 }
 
 function prefsPath() {
@@ -276,7 +317,8 @@ function emitProgress(payload) {
 }
 
 function describeModel(model) {
-  const importing = Boolean(job && job.modelId === model.id)
+  const active = Boolean(job && job.modelId === model.id)
+  const downloading = active && (job.phase === 'connecting' || job.phase === 'downloading')
   return {
     id: model.id,
     displayName: model.displayName,
@@ -284,14 +326,18 @@ function describeModel(model) {
     description: model.description,
     recommendedFor: model.recommendedFor,
     installed: isModelInstalled(model.id),
-    importing,
-    phase: importing ? job.phase : '',
+    importing: active && !downloading,
+    downloading,
+    busy: active,
+    phase: active ? job.phase : '',
     sizeBytes: model.sizeBytes,
     sha256: model.sha256,
     fileName: model.fileName,
     path: modelFilePath(model.id),
+    dir: modelDir(model.id),
+    manualDir: manualDir(),
     sources: model.sources,
-    error: importing && job.phase === 'failed' ? job.error : ''
+    error: active && job.phase === 'failed' ? job.error : ''
   }
 }
 
@@ -304,6 +350,8 @@ export function modelStatus() {
     postModelId: prefs.postModelId,
     effectiveCaptionId: caption.id,
     effectivePostId: post ? post.id : '',
+    storageRoot: modelRoot(),
+    manualDir: manualDir(),
     hardware: hardwareProfile(),
     models: ASR_MODELS.map(describeModel)
   }
@@ -371,18 +419,27 @@ async function extractZip(zipPath, targetDir) {
   )
 }
 
-/* 导入用户自行下载的模型文件（.gguf 单文件，或含模型的整包 .zip）：
+/* 导入模型文件（.gguf 单文件，或含模型的整包 .zip）：
  * 1) zip 先解压到临时目录并找到 GGUF；2) 校验大小；3) 带进度复制到模型目录；4) 校验 SHA-256 后原子替换；5) 写安装标记。
- * 进度通过 asrModel:progress 广播（phase: preparing/extracting/importing/verifying/done/failed，附 modelId）。 */
-export async function importModelFile(filePath, modelId) {
+ * 进度通过 asrModel:progress 广播（phase: preparing/extracting/importing/verifying/done/failed，附 modelId）。
+ * 自动下载完成后会复用已有 job（options.reuseJob=true）继续走同一套校验与安装流程。 */
+export async function importModelFile(filePath, modelId, options = {}) {
   const model = findModel(modelId)
   if (!model) throw new Error('未知的语音识别模型')
-  if (job) throw new Error('正在导入模型，请稍候')
+  if (job && !options.reuseJob) throw new Error('正在下载或导入模型，请稍候')
   const ext = extname(String(filePath || '')).toLowerCase()
   if (!['.gguf', '.zip'].includes(ext)) throw new Error('请选择 .gguf 模型文件，或包含模型的整包 .zip')
   if (!existsSync(filePath)) throw new Error('找不到所选文件')
 
-  job = { modelId: model.id, phase: 'preparing', error: '' }
+  if (job) {
+    job.modelId = model.id
+    job.phase = 'preparing'
+    job.error = ''
+    if (options.origin) job.origin = options.origin
+  } else {
+    job = { modelId: model.id, phase: 'preparing', error: '', origin: options.origin || 'import' }
+  }
+  const origin = job.origin || 'import'
   const tempDir = join(tmpdir(), `voxnote-asr-import-${Date.now()}`)
   const target = modelFilePath(model.id)
   const tempTarget = `${target}.importing`
@@ -391,7 +448,7 @@ export async function importModelFile(filePath, modelId) {
     let source = filePath
     if (ext === '.zip') {
       job.phase = 'extracting'
-      emitProgress({ modelId: model.id, phase: 'extracting', percent: 0 })
+      emitProgress({ modelId: model.id, phase: 'extracting', origin, percent: 0 })
       mkdirSync(tempDir, { recursive: true })
       createdTempDir = true
       await extractZip(filePath, tempDir)
@@ -413,7 +470,7 @@ export async function importModelFile(filePath, modelId) {
     const startedAt = Date.now()
     let loaded = 0
     let lastReport = 0
-    emitProgress({ modelId: model.id, phase: 'importing', loaded: 0, total, percent: 0, speed: 0 })
+    emitProgress({ modelId: model.id, phase: 'importing', origin, loaded: 0, total, percent: 0, speed: 0 })
     const counter = new Transform({
       transform(chunk, _encoding, callback) {
         loaded += chunk.length
@@ -424,6 +481,7 @@ export async function importModelFile(filePath, modelId) {
           emitProgress({
             modelId: model.id,
             phase: 'importing',
+            origin,
             loaded,
             total,
             percent: Math.min(100, Math.round((loaded / total) * 1000) / 10),
@@ -442,7 +500,7 @@ export async function importModelFile(filePath, modelId) {
 
     /* 完整性校验：SHA-256 必须与官方 GGUF 一致 */
     job.phase = 'verifying'
-    emitProgress({ modelId: model.id, phase: 'verifying', loaded: total, total, percent: 100, speed: 0 })
+    emitProgress({ modelId: model.id, phase: 'verifying', origin, loaded: total, total, percent: 100, speed: 0 })
     const actual = await sha256File(tempTarget)
     if (actual !== model.sha256) {
       rmSync(tempTarget, { force: true })
@@ -457,7 +515,12 @@ export async function importModelFile(filePath, modelId) {
     writeFileSync(
       join(modelDir(model.id), 'installed.json'),
       JSON.stringify(
-        { id: model.id, sha256: actual, source: filePath, importedAt: new Date().toISOString() },
+        {
+          id: model.id,
+          sha256: actual,
+          source: options.sourceLabel || filePath,
+          importedAt: new Date().toISOString()
+        },
         null,
         2
       )
@@ -469,7 +532,7 @@ export async function importModelFile(filePath, modelId) {
       setModelPrefs({ captionModelId: model.id })
     }
     job = null
-    emitProgress({ modelId: model.id, phase: 'done', loaded: total, total, percent: 100, speed: 0 })
+    emitProgress({ modelId: model.id, phase: 'done', origin, loaded: total, total, percent: 100, speed: 0 })
     return { ok: true, status: modelStatus() }
   } catch (e) {
     const message = (e && e.message) || String(e)
@@ -478,12 +541,327 @@ export async function importModelFile(filePath, modelId) {
       job.phase = 'failed'
       job.error = message
     }
-    emitProgress({ modelId: model.id, phase: 'failed', message })
+    emitProgress({ modelId: model.id, phase: 'failed', origin, manual: true, message })
     throw new Error(message)
   } finally {
     job = null
     if (createdTempDir) rmSync(tempDir, { recursive: true, force: true })
   }
+}
+
+/* ---------- 应用内自动下载（主流程）；失败时由界面切换为手动下载 + 本地目录扫描 ---------- */
+const DOWNLOAD_STALL_MS = 30000
+
+function canceledDownloadError() {
+  const error = new Error('已取消下载')
+  error.canceled = true
+  return error
+}
+
+function validateDownloadedFile(filePath, ext, model) {
+  const size = existsSync(filePath) ? statSync(filePath).size : 0
+  if (!size) throw new Error('下载的文件为空')
+  if (ext === '.gguf') {
+    if (size !== model.sizeBytes) {
+      throw new Error(`模型文件大小不正确（应为 ${formatSize(model.sizeBytes)}，实际 ${formatSize(size)}）`)
+    }
+    const magic = readHeadBytes(filePath, 4).toString('latin1')
+    if (magic !== 'GGUF') throw new Error('下载内容不是有效的 GGUF 模型文件')
+    return
+  }
+  if (size < 1024) throw new Error('下载的压缩包过小，可能不是有效的模型包')
+  const head = readHeadBytes(filePath, 2)
+  if (head.length < 2 || head[0] !== 0x50 || head[1] !== 0x4b) {
+    throw new Error('下载内容不是有效的 zip 压缩包')
+  }
+}
+
+/* 用 Electron net.fetch 流式下载单个来源（走 Chromium 网络栈，自动跟随重定向并尊重系统代理） */
+async function downloadSourceToFile(source, model, destPath, { signal, onStart, onProgress }) {
+  let stalled = false
+  const local = new AbortController()
+  const forwardAbort = () => local.abort()
+  if (signal) {
+    if (signal.aborted) local.abort()
+    else signal.addEventListener('abort', forwardAbort, { once: true })
+  }
+  let stallTimer = null
+  const armStall = () => {
+    if (stallTimer) clearTimeout(stallTimer)
+    stallTimer = setTimeout(() => {
+      stalled = true
+      local.abort()
+    }, DOWNLOAD_STALL_MS)
+  }
+  try {
+    armStall()
+    const response = await net.fetch(source.url, {
+      redirect: 'follow',
+      signal: local.signal,
+      headers: {
+        'User-Agent': `VoxNote/${app.getVersion()}`,
+        Accept: '*/*'
+      }
+    })
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    if (!response.body) throw new Error('服务器没有返回文件内容')
+    armStall()
+
+    const ext = sourceExtension(source)
+    const contentLength = Number(response.headers.get('content-length')) || 0
+    const total = contentLength > 0 ? contentLength : ext === '.gguf' ? model.sizeBytes : 0
+    if (onStart) onStart({ loaded: 0, total, percent: total > 0 ? 0 : null, speed: 0 })
+
+    const startedAt = Date.now()
+    let loaded = 0
+    let lastReport = 0
+    const counter = new Transform({
+      transform(chunk, _encoding, callback) {
+        armStall()
+        loaded += chunk.length
+        const now = Date.now()
+        if (now - lastReport >= 250 || (total > 0 && loaded >= total)) {
+          lastReport = now
+          const elapsed = Math.max(0.2, (now - startedAt) / 1000)
+          if (onProgress) {
+            onProgress({
+              loaded,
+              total,
+              percent: total > 0 ? Math.min(100, Math.round((loaded / total) * 1000) / 10) : null,
+              speed: loaded / elapsed
+            })
+          }
+        }
+        callback(null, chunk)
+      }
+    })
+    await pipeline(Readable.fromWeb(response.body), counter, createWriteStream(destPath))
+    if (total > 0 && loaded !== total) {
+      throw new Error(`下载未完成（${formatSize(loaded)} / ${formatSize(total)}）`)
+    }
+  } catch (err) {
+    if (signal && signal.aborted) throw canceledDownloadError()
+    if (stalled) throw new Error('下载超时，网络连接中断或速度过慢')
+    throw new Error((err && err.message) || String(err))
+  } finally {
+    if (stallTimer) clearTimeout(stallTimer)
+    if (signal) signal.removeEventListener('abort', forwardAbort)
+  }
+}
+
+/* 应用内自动下载模型：按 sources 顺序依次尝试，下载到本地 .downloads 临时目录，
+ * 校验文件形态后复用 importModelFile 完成解压 / 大小 / SHA-256 校验并原子安装到应用模型目录。 */
+export async function downloadModel(modelId) {
+  const model = findModel(modelId)
+  if (!model) throw new Error('未知的语音识别模型')
+  if (job) throw new Error('正在下载或导入模型，请稍候')
+  const sources = Array.isArray(model.sources) ? model.sources : []
+  if (!sources.length) throw new Error('该模型没有配置下载源')
+
+  mkdirSync(downloadCacheDir(), { recursive: true })
+  job = { modelId: model.id, phase: 'connecting', error: '', kind: 'download', origin: 'download', canceled: false, controller: null }
+  const basePath = join(downloadCacheDir(), `${model.id}-${Date.now()}`)
+  let downloadPath = ''
+  let delegated = false
+  try {
+    const failures = []
+    let chosen = null
+    for (let index = 0; index < sources.length; index += 1) {
+      const source = sources[index]
+      if (job.canceled) throw canceledDownloadError()
+      const ext = sourceExtension(source)
+      const tempPath = `${basePath}${ext}`
+      const basePayload = {
+        modelId: model.id,
+        origin: 'download',
+        sourceId: source.id,
+        sourceLabel: source.label,
+        sourceIndex: index + 1,
+        sourceTotal: sources.length
+      }
+      job.phase = 'connecting'
+      emitProgress({
+        ...basePayload,
+        phase: 'connecting',
+        loaded: 0,
+        total: ext === '.gguf' ? model.sizeBytes : 0,
+        percent: 0,
+        message:
+          index === 0
+            ? `正在连接 ${source.label}…`
+            : `正在尝试备用下载源 ${source.label}…`
+      })
+      const controller = new AbortController()
+      job.controller = controller
+      try {
+        await downloadSourceToFile(source, model, tempPath, {
+          signal: controller.signal,
+          onStart(info) {
+            job.phase = 'downloading'
+            job.controller = controller
+            emitProgress({ ...basePayload, ...info, phase: 'downloading' })
+          },
+          onProgress(info) {
+            emitProgress({ ...basePayload, ...info, phase: 'downloading' })
+          }
+        })
+        validateDownloadedFile(tempPath, ext, model)
+        downloadPath = tempPath
+        chosen = source
+        break
+      } catch (err) {
+        rmSync(tempPath, { force: true })
+        if (job.canceled || (err && err.canceled)) throw canceledDownloadError()
+        failures.push(`${source.label}：${(err && err.message) || err}`)
+        if (index < sources.length - 1) {
+          emitProgress({
+            ...basePayload,
+            phase: 'connecting',
+            sourceIndex: index + 2,
+            loaded: 0,
+            total: 0,
+            percent: 0,
+            message: `${source.label} 下载失败，正在切换备用源…`
+          })
+        }
+      }
+    }
+    if (!downloadPath || !chosen) {
+      const error = new Error(
+        `自动下载失败（已尝试全部 ${sources.length} 个下载源）。可以改用手动下载：把模型文件放到应用本地模型目录后点「扫描并导入」。${failures.length ? `详情：${failures.join('；')}` : ''}`
+      )
+      error.manual = true
+      throw error
+    }
+    if (job.canceled) throw canceledDownloadError()
+
+    job.controller = null
+    job.phase = 'preparing'
+    emitProgress({
+      modelId: model.id,
+      origin: 'download',
+      phase: 'preparing',
+      loaded: model.sizeBytes,
+      total: model.sizeBytes,
+      percent: 100,
+      speed: 0,
+      message: '下载完成，正在校验并安装…'
+    })
+    /* 复用导入流程：解压 / 校验大小 / 复制到模型目录 / SHA-256 / 原子替换 */
+    delegated = true
+    await importModelFile(downloadPath, model.id, {
+      reuseJob: true,
+      origin: 'download',
+      sourceLabel: chosen.url
+    })
+    return {
+      ok: true,
+      source: chosen.id,
+      sourceLabel: chosen.label,
+      status: modelStatus()
+    }
+  } catch (err) {
+    if (!delegated) {
+      if (job && job.canceled) {
+        emitProgress({ modelId: model.id, origin: 'download', phase: 'canceled', canceled: true, message: '已取消下载' })
+        throw canceledDownloadError()
+      }
+      const message = (err && err.message) || String(err)
+      if (job) {
+        job.phase = 'failed'
+        job.error = message
+      }
+      emitProgress({
+        modelId: model.id,
+        origin: 'download',
+        phase: 'failed',
+        manual: true,
+        message
+      })
+    }
+    throw err
+  } finally {
+    if (downloadPath) rmSync(downloadPath, { force: true })
+    rmSync(downloadCacheDir(), { recursive: true, force: true })
+    job = null
+  }
+}
+
+/* 取消正在进行的自动下载（导入 / 校验阶段不提供取消，避免破坏模型目录） */
+export function cancelModelDownload(modelId) {
+  if (!job) return false
+  if (modelId && job.modelId !== modelId) return false
+  if (!job.controller || !['connecting', 'downloading'].includes(job.phase)) return false
+  job.canceled = true
+  try {
+    job.controller.abort()
+  } catch {
+    /* 忽略已结束的请求 */
+  }
+  return true
+}
+
+function collectCandidateFiles(dir, depth, acc) {
+  if (depth > 3) return
+  let entries = []
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      collectCandidateFiles(full, depth + 1, acc)
+      continue
+    }
+    const ext = extname(entry.name).toLowerCase()
+    if (!['.gguf', '.zip'].includes(ext)) continue
+    try {
+      acc.push({ path: full, name: entry.name, ext, mtimeMs: statSync(full).mtimeMs })
+    } catch {
+      /* 文件被占用或删除时忽略 */
+    }
+  }
+}
+
+function manualCandidateScore(file, model) {
+  const base = file.name.toLowerCase()
+  const token = model.dirName.toLowerCase()
+  const shortToken = model.id.includes('1.7b') ? '1.7b' : '0.6b'
+  if (base === model.fileName.toLowerCase()) return 100
+  if (base.includes(token) || base.includes(model.id.toLowerCase())) return 80
+  if (base.includes(shortToken) && /qwen3.*asr/i.test(base)) return 70
+  if (file.ext === '.gguf') return 40
+  if (file.ext === '.zip') return 30
+  return 0
+}
+
+/* 扫描应用本地模型目录（manual/ 与目标模型目录）里用户手动放入的 .gguf / .zip 并导入 */
+export async function scanManualModel(modelId) {
+  const model = findModel(modelId)
+  if (!model) throw new Error('未知的语音识别模型')
+  if (job) throw new Error('正在下载或导入模型，请稍候')
+  ensureManualDir()
+  const candidates = []
+  collectCandidateFiles(manualDir(), 0, candidates)
+  collectCandidateFiles(modelDir(model.id), 0, candidates)
+  const ranked = candidates
+    .map((file) => ({ ...file, score: manualCandidateScore(file, model) }))
+    .filter((file) => file.score > 0)
+    .sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs)
+  if (!ranked.length) {
+    const error = new Error(
+      `本地模型目录中没有找到 ${model.displayName} 的模型文件（${model.fileName} 或整包 .zip）。请把下载好的文件放到：${manualDir()}`
+    )
+    error.notFound = true
+    throw error
+  }
+  return importModelFile(ranked[0].path, model.id, {
+    origin: 'manual',
+    sourceLabel: `manual:${ranked[0].path}`
+  })
 }
 
 /* 删除已导入的模型文件和所在目录（调用方保证先停掉识别引擎） */

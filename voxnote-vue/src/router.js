@@ -8,6 +8,7 @@ import TimelineView from './views/TimelineView.vue'
 import ExportView from './views/ExportView.vue'
 import ReplayView from './views/ReplayView.vue'
 import SettingsView from './views/SettingsView.vue'
+import ProfileView from './views/ProfileView.vue'
 import LoginView from './views/LoginView.vue'
 import InviteView from './views/InviteView.vue'
 import FloatView from './views/FloatView.vue'
@@ -35,6 +36,7 @@ const router = createRouter({
     { path: '/room/:id', name: 'room', component: RoomView },
     { path: '/room', redirect: '/' },
     { path: '/settings', name: 'settings', component: SettingsView },
+    { path: '/profile', name: 'profile', component: ProfileView },
     { path: '/:pathMatch(.*)*', redirect: '/' }
   ],
   scrollBehavior: () => ({ top: 0 })

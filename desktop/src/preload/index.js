@@ -51,12 +51,16 @@ contextBridge.exposeInMainWorld('voxnote', {
   },
   captions: {
     // 会中实时字幕（主持人端）：Qwen3-ASR 本地模型（0.6B / 1.7B 可选），按人分轨 VAD + 滚动草稿 + 句末定稿
-    // 应用不下载模型：界面展示官方/国内下载地址，用户自行下载后 importModel 选择文件导入（.gguf 或整包 .zip，自动校验并放到模型目录）
+    // 主流程：downloadModel 在应用内自动下载、校验并安装到应用本地模型目录；网络不佳时回退手动下载（手动文件放本地模型目录后 scanManualModel 导入）
     modelStatus: () => ipcRenderer.invoke('captions:model-status'),
+    downloadModel: (modelId) => ipcRenderer.invoke('captions:model-download', modelId),
+    cancelModelDownload: (modelId) => ipcRenderer.invoke('captions:model-download-cancel', modelId),
+    scanManualModel: (modelId) => ipcRenderer.invoke('captions:model-scan-manual', modelId),
+    openModelFolder: () => ipcRenderer.invoke('captions:model-open-folder'),
     importModel: (modelId, filePath) => ipcRenderer.invoke('captions:model-import', modelId, filePath),
     removeModel: (modelId) => ipcRenderer.invoke('captions:model-remove', modelId),
     selectModel: (selection) => ipcRenderer.invoke('captions:model-select', selection || {}),
-    // 导入进度：{ modelId, phase: preparing/extracting/importing/verifying/done/failed, loaded, total, percent, speed, message }
+    // 进度：{ modelId, origin, phase: connecting/downloading/preparing/extracting/importing/verifying/done/failed/canceled, loaded, total, percent, speed, sourceLabel, message }
     onModelProgress: (handler) => {
       const listener = (_event, payload) => handler(payload)
       ipcRenderer.on('asrModel:progress', listener)
@@ -72,6 +76,15 @@ contextBridge.exposeInMainWorld('voxnote', {
       ipcRenderer.on('captions:event', listener)
       return () => ipcRenderer.removeListener('captions:event', listener)
     }
+  },
+  meeting: {
+    // 主持人心跳由主进程独立定时上报，不受窗口隐藏 / 渲染层卡顿影响
+    startHeartbeat: (payload) => ipcRenderer.invoke('meeting:heartbeat-start', payload || {}),
+    stopHeartbeat: () => ipcRenderer.invoke('meeting:heartbeat-stop')
+  },
+  diag: {
+    // 渲染层诊断事件（可见性 / 焦点 / 网络 / SSE / 生命周期），落入客户端 logs/client.log
+    log: (event, fields) => ipcRenderer.send('diag:log', { event, fields })
   },
   asr: {
     // 会后识别模型状态（与 captions.modelStatus 同源，实时字幕 / 会后识别各有选择）
@@ -119,7 +132,14 @@ contextBridge.exposeInMainWorld('voxnote', {
       const listener = () => handler()
       ipcRenderer.on('window:close-requested', listener)
       return () => ipcRenderer.removeListener('window:close-requested', listener)
-    }
+    },
+    // 主持人会中退出程序：主进程先请求渲染层优雅结束会议，完成后回传 confirmQuit
+    onQuitRequested: (handler) => {
+      const listener = () => handler()
+      ipcRenderer.on('window:quit-requested', listener)
+      return () => ipcRenderer.removeListener('window:quit-requested', listener)
+    },
+    confirmQuit: () => ipcRenderer.invoke('window:confirm-quit')
   },
   shortcuts: {
     // 全局快捷键：仅会议中注册，触发后主进程推回渲染层执行动作

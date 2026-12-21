@@ -33,13 +33,15 @@ const translateTo = ref('off')
 /* 原始分轨音频：主持人可下载全部，参会者仅可下载本人音轨 */
 const assets = ref([])
 const downloadingAsset = ref('')
+const mixing = ref(false)
 
 /* 音频导出格式：mp4 = AAC 通用兼容（默认），mkv = Opus 无损封装，webm = 原始分轨不转换；
+ * 合并多音轨支持 mp4 / mkv（统一编码 AAC，保证时间轴对齐与等长）；
  * 选择记在本地，下次进来保持上次的格式 */
 const audioFormatOptions = [
-  { value: 'mp4', label: 'MP4', hint: 'MP4 · AAC 编码，Windows / 手机 / 剪辑软件都能直接打开' },
-  { value: 'mkv', label: 'MKV', hint: 'MKV · 无损封装原始 Opus 音质，转换最快' },
-  { value: 'webm', label: 'WebM', hint: 'WebM · 原始分轨格式，不做转换' }
+  { value: 'mp4', label: 'MP4', hint: 'MP4 · AAC 编码，Windows / 手机 / 剪辑软件（PR）都能直接打开；支持合并多音轨' },
+  { value: 'mkv', label: 'MKV', hint: 'MKV · 单轨为原始 Opus 无损封装；合并多音轨时统一转成 AAC' },
+  { value: 'webm', label: 'WebM', hint: 'WebM · 原始分轨格式，不做转换（仅支持单轨下载）' }
 ]
 const audioFormat = ref('mp4')
 try {
@@ -156,6 +158,8 @@ const previewTitle = computed(() => `导出预览 · ${formatName[format.value]}
 const sizeTooltip = (value) => `${value} px`
 const finalized = computed(() => segments.value.filter((seg) => seg.final).length)
 const isHost = computed(() => Boolean(meeting.value && meeting.value.role === 'host'))
+/* 合并多音轨按人统计路数（同一人多段合为一条音轨） */
+const mixTrackCount = computed(() => new Set(assets.value.map((item) => item.pid || '').filter(Boolean)).size)
 const translating = computed(() => translateTo.value !== 'off' && format.value !== 'png')
 
 /* 从时间轴进来时带着选中的片段，「仅当前段」导出的就是这一段 */
@@ -522,6 +526,42 @@ async function downloadAsset(asset) {
   }
 }
 
+/* 合并导出：全部参会者音轨合成一个多音轨 MP4 / MKV，按时间轴对齐且等长，PR 一次导入全部音轨 */
+async function downloadMix() {
+  if (mixing.value || downloadingAsset.value) return
+  if (!assets.value.length) {
+    showToast({ message: '这场会议没有可合并的音轨', tone: 'warning' })
+    return
+  }
+  if (audioFormat.value !== 'mp4' && audioFormat.value !== 'mkv') {
+    showToast({ message: '合并多音轨仅支持 MP4 或 MKV，请先切换导出格式', tone: 'warning' })
+    return
+  }
+  mixing.value = true
+  try {
+    const ext = audioFormat.value
+    const raw = String((meeting.value && meeting.value.title) || '会议').split('·')[0].trim()
+    const base = raw.replace(/[\\/:*?"<>|]/g, '') || '会议'
+    const fileName = `${base}_多音轨.${ext}`
+    if (exportDirCapable && exportDir.value) {
+      const savedPath = await API.downloadAudioMix(meetingId.value, fileName, saveBlobToDir, ext)
+      showToast({ message: `已导出到 ${savedPath || exportDir.value}`, tone: 'success' })
+    } else {
+      await API.downloadAudioMix(meetingId.value, fileName, null, ext)
+      showToast({ message: `已开始下载多音轨 ${ext.toUpperCase()} 文件`, tone: 'success' })
+    }
+    API.listExports(meetingId.value)
+      .then((items) => {
+        history.value = items || []
+      })
+      .catch(() => {})
+  } catch (e) {
+    showToast({ message: e.message, tone: 'error' })
+  } finally {
+    mixing.value = false
+  }
+}
+
 async function load() {
   loading.value = true
   error.value = ''
@@ -777,10 +817,30 @@ onMounted(load)
       <div>
         <h2>原始分轨音频</h2>
         <p>
-          逐人独立音轨，不混音 · {{ isHost ? '主持人可下载全部音轨' : '参会者仅可下载本人音轨' }}
+          逐人独立音轨，不混音 ·
+          {{ isHost ? '主持人可合并导出多音轨文件，也可下载单路音轨' : '参会者仅可下载本人音轨' }}
         </p>
       </div>
-      <span class="badge neutral mono">{{ assets.length }} 路</span>
+      <span class="badge neutral mono">{{ mixTrackCount }} 人 · {{ assets.length }} 段</span>
+    </div>
+    <div v-if="isHost" class="export-dir-bar mix-bar">
+      <span class="export-dir-ico"><Icon name="audio-lines" :size="15" /></span>
+      <div class="export-dir-meta">
+        <span class="export-dir-label">合并为多音轨文件</span>
+        <span class="export-dir-value">
+          把全部 {{ mixTrackCount }} 人的音轨按时间轴对齐合成一个
+          {{ audioFormat === 'webm' ? 'MP4 / MKV' : audioFormat.toUpperCase() }}，每条等长并带姓名，PR 一次导入即可
+        </span>
+      </div>
+      <FpButton
+        size="sm"
+        variant="primary"
+        :loading="mixing"
+        :disabled="Boolean(downloadingAsset) || !assets.length || meeting.status === 'expired'"
+        @click="downloadMix"
+      >
+        <Icon name="download" :size="13" />{{ mixing ? '正在合并…' : '合并导出' }}
+      </FpButton>
     </div>
     <div class="export-dir-bar export-format-bar">
       <span class="export-dir-ico"><Icon name="file-text" :size="15" /></span>
@@ -836,6 +896,11 @@ onMounted(load)
 
 <style scoped>
 .audio-card { margin-top: 16px; }
+.export-dir-bar.mix-bar {
+  background: color-mix(in srgb, var(--color-accent) 9%, var(--surface-3));
+  border-color: color-mix(in srgb, var(--color-accent) 32%, var(--color-border));
+}
+.mix-bar .export-dir-label { color: var(--color-accent); }
 .export-dir-bar {
   display: flex; align-items: center; gap: 10px;
   margin: 2px 0 8px; padding: 10px 12px;
@@ -880,7 +945,7 @@ onMounted(load)
   width: 30px;
   height: 30px;
   border-radius: 10px;
-  background: rgba(10, 132, 255, 0.12);
+  background: var(--color-accent-soft, rgba(10, 132, 255, 0.12));
   color: var(--color-accent, #0a84ff);
   flex-shrink: 0;
 }

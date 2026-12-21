@@ -25,7 +25,15 @@
     user_delete: ['删除用户', 'danger'],
     meeting_end: ['结束会议', 'warning'],
     meeting_purge: ['清理会议', 'warning'],
-    meeting_delete: ['删除会议', 'danger']
+    meeting_delete: ['删除会议', 'danger'],
+    ai_config_update: ['更新 AI 配置', 'accent'],
+    ai_config_test: ['测试 AI 连接', 'neutral']
+  }
+
+  const AI_PRESETS = {
+    deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+    qwen: { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+    siliconflow: { baseUrl: 'https://api.siliconflow.cn/v1', model: 'deepseek-ai/DeepSeek-V3' }
   }
 
   const state = {
@@ -36,6 +44,7 @@
     users: [],
     meetings: [],
     audit: [],
+    ai: null,
     userQuery: '',
     meetingQuery: '',
     meetingFilter: 'all',
@@ -236,6 +245,7 @@
       renderUsers()
       renderMeetings()
       if (state.tab === 'audit') await loadAudit()
+      if (state.tab === 'ai' && !silent) await loadAiConfig()
     } catch (err) {
       if (!silent) toast(err.message || '加载失败', 'error')
     } finally {
@@ -253,6 +263,107 @@
     } catch (err) {
       toast(err.message || '加载日志失败', 'error')
     }
+  }
+
+  async function loadAiConfig() {
+    try {
+      const data = await api('/ai-config')
+      state.ai = data.config || null
+      renderAiConfig()
+    } catch (err) {
+      const errorEl = $('#ai-error')
+      if (errorEl) errorEl.textContent = err.message || '加载 AI 配置失败'
+      toast(err.message || '加载 AI 配置失败', 'error')
+    }
+  }
+
+  /* ---------- 渲染：AI 配置 ---------- */
+
+  function renderAiConfig() {
+    const cfg = state.ai
+    if (!cfg) return
+    $('#ai-enabled').checked = Boolean(cfg.enabled)
+    $('#ai-base-url').value = cfg.baseUrl || ''
+    $('#ai-model').value = cfg.model || ''
+    $('#ai-timeout').value = String(Math.round((Number(cfg.timeoutMs) || 60000) / 1000))
+    $('#ai-api-key').value = ''
+    $('#ai-clear-key').checked = false
+    $('#ai-preset').value = ''
+    $('#ai-error').textContent = ''
+    const hint = $('#ai-key-hint')
+    if (cfg.hasKey) {
+      hint.textContent = `已保存 API Key：${cfg.keyHint}（留空保持不变 · ${cfg.externalReady ? '配置已生效' : '保存并启用后生效'}）`
+    } else {
+      hint.textContent = cfg.enabled ? '尚未配置 API Key，请填写后保存' : '尚未配置 API Key；启用外部 API 前需要填写'
+    }
+  }
+
+  async function onAiSave(event) {
+    event.preventDefault()
+    const errorEl = $('#ai-error')
+    errorEl.textContent = ''
+    const apiKey = String($('#ai-api-key').value || '').trim()
+    const clearKey = $('#ai-clear-key').checked
+    if (clearKey && apiKey) {
+      errorEl.textContent = '不能同时填写新 API Key 并勾选清除密钥'
+      return
+    }
+    const timeoutSec = Number($('#ai-timeout').value)
+    if (!Number.isFinite(timeoutSec) || timeoutSec < 10 || timeoutSec > 300) {
+      errorEl.textContent = '单次请求超时需为 10–300 秒'
+      return
+    }
+    const body = {
+      enabled: $('#ai-enabled').checked,
+      baseUrl: $('#ai-base-url').value.trim(),
+      model: $('#ai-model').value.trim(),
+      timeoutMs: Math.round(timeoutSec * 1000),
+      apiKey,
+      clearKey
+    }
+    const btn = $('#ai-save')
+    btn.disabled = true
+    btn.textContent = '保存中…'
+    try {
+      const data = await api('/ai-config', { method: 'POST', body })
+      state.ai = data.config || null
+      renderAiConfig()
+      toast(state.ai && state.ai.externalReady ? '外部大模型 API 配置已保存并生效' : 'AI 配置已保存', 'ok')
+      if (state.tab === 'audit') loadAudit()
+    } catch (err) {
+      errorEl.textContent = err.message || '保存失败'
+    } finally {
+      btn.disabled = false
+      btn.textContent = '保存配置'
+    }
+  }
+
+  async function onAiTest() {
+    const errorEl = $('#ai-error')
+    errorEl.textContent = ''
+    const btn = $('#ai-test')
+    btn.disabled = true
+    btn.textContent = '测试中…'
+    try {
+      const data = await api('/ai-config/test', { method: 'POST' })
+      toast(`连接成功：${data.model} · ${data.latencyMs}ms`, 'ok')
+      if (state.tab === 'audit') loadAudit()
+    } catch (err) {
+      errorEl.textContent = err.message || '连接测试失败'
+      toast('连接测试失败', 'error')
+    } finally {
+      btn.disabled = false
+      btn.textContent = '测试连接'
+    }
+  }
+
+  function onAiPresetChange() {
+    const preset = AI_PRESETS[$('#ai-preset').value]
+    if (!preset) return
+    $('#ai-base-url').value = preset.baseUrl
+    $('#ai-model').value = preset.model
+    $('#ai-enabled').checked = true
+    $('#ai-error').textContent = ''
   }
 
   /* ---------- 渲染：概览 ---------- */
@@ -547,10 +658,11 @@
     document.querySelectorAll('#tabs .tab').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.tab === tab)
     })
-    ;['users', 'meetings', 'audit'].forEach((name) => {
+    ;['users', 'meetings', 'ai', 'audit'].forEach((name) => {
       $('#panel-' + name).classList.toggle('hidden', name !== tab)
     })
     if (tab === 'audit') loadAudit()
+    if (tab === 'ai') loadAiConfig()
   }
 
   /* ---------- 修改密码 ---------- */
@@ -625,6 +737,9 @@
     $('#password-form').addEventListener('submit', onPasswordSubmit)
     $('#reset-close').addEventListener('click', () => $('#dlg-reset').close())
     $('#reset-copy').addEventListener('click', copyResetPassword)
+    $('#ai-form').addEventListener('submit', onAiSave)
+    $('#ai-test').addEventListener('click', onAiTest)
+    $('#ai-preset').addEventListener('change', onAiPresetChange)
 
     $('#dlg-confirm').addEventListener('close', () => {
       const resolve = state.confirmResolve

@@ -214,6 +214,10 @@ const minutesStatus = computed(() => {
   return { label: '未生成', type: '' }
 })
 
+/* Ollama 不可用时服务端会用本地规则摘要兜底，此时 minutes.model === 'rule' */
+const minutesFallback = computed(() => Boolean(minutes.value && minutes.value.model === 'rule'))
+const aiModelName = computed(() => (aiInfo.value && aiInfo.value.model) || 'qwen2.5:7b')
+
 const canGenerateMinutes = computed(() => {
   const m = meeting.value
   if (!m || !isHost.value) return false
@@ -487,7 +491,7 @@ const statusRows = computed(() => {
   }
   if (m.status === 'ended_unexpected') {
     return [
-      { label: '结束方式', value: '主持人掉线或达到时长上限' },
+      { label: '结束方式', value: '主持人掉线超过 120 秒或达到时长上限' },
       { label: '后处理', value: '可重新发起识别' },
       { label: '字幕段', value: `${m.segments} 段` },
       { label: '缺口', value: `${detail.value.stats.gaps} 处` }
@@ -786,7 +790,7 @@ async function confirmDelete() {
           </div>
           <div v-if="isHostRole && postModel === null" class="detail-model-warn">
             <Icon name="alert-triangle" :size="14" />
-            <span>当前设备未安装会后识别模型，任务会保持等待，到设置里导入后自动继续。</span>
+            <span>当前设备未安装会后识别模型，任务会保持等待，到设置里下载模型后自动继续。</span>
             <FpButton size="sm" variant="glass" @click="router.push('/settings')">去设置导入模型</FpButton>
           </div>
         </div>
@@ -846,8 +850,14 @@ async function confirmDelete() {
         <div class="card-head">
           <div>
             <h2>会议纪要</h2>
-            <p v-if="aiInfo">
-              本地模型 {{ aiInfo.model }} · 本机 Ollama 生成，不调用云端服务
+            <p v-if="minutesFallback">
+              当前为本地规则摘要 · AI 服务（{{ aiModelName }}）暂不可用，恢复后可重新生成
+            </p>
+            <p v-else-if="aiInfo && aiInfo.provider === 'external'">
+              AI 模型 {{ aiInfo.model }} · 由外部大模型 API 生成，会议字幕会发送到所配置的模型服务
+            </p>
+            <p v-else-if="aiInfo">
+              AI 模型 {{ aiInfo.model }} · 由 Ollama 本地生成，不调用第三方云端服务
             </p>
           </div>
           <FpTag :type="minutesStatus.type || undefined" size="sm">{{ minutesStatus.label }}</FpTag>
@@ -872,7 +882,7 @@ async function confirmDelete() {
               <span>{{ minutes.error || '本地模型不可用，请确认 Ollama 已启动' }}</span>
             </div>
           </div>
-          <p class="minutes-note">不影响录制、字幕与原文导出；模型恢复后可重新生成。</p>
+          <p class="minutes-note">不影响录制、字幕与原文导出；可点击「重新生成」重试，AI 模型不可用时会自动改用本地规则摘要。</p>
         </template>
 
         <template v-else-if="minutes && minutes.status === 'ready'">
@@ -883,6 +893,15 @@ async function confirmDelete() {
               <span>当前纪要与最新字幕不一致，建议主持人重新生成。</span>
             </div>
           </div>
+
+          <FpAlert
+            v-if="minutesFallback"
+            class="minutes-fallback"
+            type="warning"
+            title="AI 模型暂不可用，当前为本地规则摘要"
+          >
+            已根据字幕内容自动提取摘要、决议与待办；AI 模型服务恢复后，主持人点击「重新生成」可升级为 AI 纪要。
+          </FpAlert>
 
           <section v-if="minutes.summary" class="minutes-section">
             <h3>摘要</h3>
@@ -924,7 +943,8 @@ async function confirmDelete() {
           </section>
 
           <p v-if="minutes.model" class="minutes-foot">
-            生成模型：{{ minutes.model }} · 仅依据字幕内容生成，重要结论请人工核对
+            {{ minutesFallback ? '生成方式：本地规则摘要（AI 模型不可用）' : `生成模型：${minutes.model}` }}
+            · 仅依据字幕内容生成，重要结论请人工核对
           </p>
         </template>
 
@@ -1007,7 +1027,7 @@ async function confirmDelete() {
           </div>
           <div v-for="person in detail.participants" :key="person.id" class="detail-row">
             <div class="detail-person">
-              <div class="avatar sm" :style="{ '--c': person.color }">{{ person.name.charAt(0) }}</div>
+              <UserAvatar size="sm" :name="person.name" :src="person.avatar" :color="person.color" />
               <div>
                 <strong>{{ person.name }}</strong>
                 <span>{{ person.role }}</span>
@@ -1079,7 +1099,7 @@ async function confirmDelete() {
             </div>
             <div v-for="asset in detail.assets" :key="asset.id" class="detail-row">
               <div class="detail-person">
-                <div class="avatar sm" :style="{ '--c': asset.color }">{{ asset.name.charAt(0) }}</div>
+                <UserAvatar size="sm" :name="asset.name" :src="asset.avatar" :color="asset.color" />
                 <div>
                   <strong>{{ asset.name }}</strong>
                   <span>片段 {{ asset.part }}</span>
@@ -1171,7 +1191,7 @@ async function confirmDelete() {
   align-items: center;
   justify-content: center;
   border-radius: 50%;
-  background: rgba(10, 132, 255, 0.12);
+  background: var(--color-accent-soft, rgba(10, 132, 255, 0.12));
   color: var(--color-accent, #0a84ff);
   font-size: 11px;
 }
@@ -1204,6 +1224,7 @@ async function confirmDelete() {
 .minutes-alert div { display: flex; flex-direction: column; gap: 2px; }
 .minutes-alert strong { font-size: 12.5px; font-weight: 600; }
 .minutes-alert span { font-size: 12px; color: var(--color-text-secondary); }
+.minutes-fallback { margin: 0 0 14px; }
 .minutes-section { margin-top: 16px; }
 .minutes-section h3 {
   font-size: 12px;
@@ -1252,7 +1273,7 @@ async function confirmDelete() {
 .keyword-chip {
   padding: 3px 10px;
   border-radius: var(--r-pill);
-  background: rgba(10, 132, 255, 0.1);
+  background: var(--color-accent-soft, rgba(10, 132, 255, 0.1));
   color: var(--color-accent, #0a84ff);
   font-size: 11.5px;
 }
@@ -1291,7 +1312,7 @@ async function confirmDelete() {
   flex-shrink: 0;
   padding: 2px 8px;
   border-radius: var(--r-pill);
-  background: rgba(10, 132, 255, 0.12);
+  background: var(--color-accent-soft, rgba(10, 132, 255, 0.12));
   color: var(--color-accent, #0a84ff);
   font-size: 11px;
   margin-top: 1px;

@@ -6,6 +6,7 @@ import { app, BrowserWindow, globalShortcut, Menu, Tray, nativeImage, screen } f
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { APP_ORIGIN } from './protocol.js'
+import { clientLog } from './client-log.js'
 import { getMainWindow, isDevRuntimeMode, setForceQuit, setMeetingActive } from './window.js'
 
 const DEV_SERVER_URL = process.env.ELECTRON_RENDERER_URL
@@ -40,12 +41,13 @@ let suppressMinimizeHook = false
 
 function sendToMain(channel, payload) {
   const win = getMainWindow()
-  if (win && !win.isDestroyed()) win.webContents.send(channel, payload)
+  if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload)
 }
 
 function showMainWindow() {
   const win = getMainWindow()
   if (!win || win.isDestroyed()) return
+  clientLog('window_show', { trayMode })
   if (win.isMinimized()) win.restore()
   win.show()
   win.focus()
@@ -229,13 +231,15 @@ function minimizeMainToTray() {
   if (!ensureIdleTray()) {
     suppressMinimizeHook = true
     win.minimize()
+    clientLog('window_minimize', { trayMode, tray: false })
     setTimeout(() => {
       suppressMinimizeHook = false
     }, 300)
     return { ok: false, error: '系统托盘不可用，已最小化到任务栏' }
   }
   win.hide()
-  showFloatAuto()
+  const floated = showFloatAuto()
+  clientLog('window_minimize', { trayMode, tray: true, floatShown: Boolean(floated) })
   return { ok: true }
 }
 
@@ -272,7 +276,37 @@ function handleTrayLeave() {
   }
 }
 
+/* 会中主持人退出程序：先让渲染层把会议正常结束（/end + 排队会后识别），
+ * 最多等 10 秒；渲染层不在或超时再兜底强退，避免服务端只能等掉线巡检判异常 */
+let quitRequested = false
+let quitFallbackTimer = null
+
 function quitApp() {
+  clientLog('quit_requested', {
+    trayMode,
+    isHost: Boolean(trayState && trayState.isHost),
+    graceful: !quitRequested && trayMode === 'meeting' && Boolean(trayState && trayState.isHost)
+  })
+  if (!quitRequested && trayMode === 'meeting' && trayState && trayState.isHost) {
+    const win = getMainWindow()
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+      quitRequested = true
+      sendToMain('window:quit-requested')
+      quitFallbackTimer = setTimeout(() => finishQuit('fallback'), 10000)
+      if (quitFallbackTimer.unref) quitFallbackTimer.unref()
+      return
+    }
+  }
+  finishQuit('direct')
+}
+
+function finishQuit(source = 'direct') {
+  if (quitFallbackTimer) {
+    clearTimeout(quitFallbackTimer)
+    quitFallbackTimer = null
+  }
+  quitRequested = false
+  clientLog('app_quit', { source, trayMode })
   setForceQuit(true)
   destroyTray()
   closeFloat()
@@ -302,7 +336,7 @@ function refreshTrayMenu() {
     { label: muted ? '取消静音' : '静音', click: () => sendToMain('room:tray-action', { action: 'mute' }) },
     { label: host ? '离开会议（需在主窗口确认）' : '离开会议', click: handleTrayLeave },
     { type: 'separator' },
-    { label: '退出', click: quitApp }
+    { label: host ? '退出程序（将结束会议）' : '退出', click: quitApp }
   ])
   tray.setContextMenu(menu)
   const title = trayState && trayState.title ? trayState.title : '会议进行中'
@@ -409,5 +443,6 @@ export {
   minimizeMainToTray,
   showFloatAuto,
   quitApp,
+  finishQuit,
   shutdownShell
 }

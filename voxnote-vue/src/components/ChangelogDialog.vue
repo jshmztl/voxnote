@@ -152,8 +152,8 @@ function close() {
   background: rgba(52, 199, 89, 0.14);
 }
 .changelog-label.improve {
-  color: #0a74d8;
-  background: rgba(10, 132, 255, 0.13);
+  color: var(--color-accent, #0a74d8);
+  background: var(--color-accent-soft, rgba(10, 132, 255, 0.13));
 }
 .changelog-label.fix {
   color: #b86a00;

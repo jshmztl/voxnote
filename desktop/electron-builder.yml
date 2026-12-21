@@ -15,7 +15,7 @@ files:
 asar: true
 # 运行时资源：
 # - icon.png：窗口/任务栏/托盘图标（软件 logo），由 window.js / shell.js 读取
-# - asr-runtime/：本地语音识别运行时（asr-host.exe + transcribe.cpp DLL + warmup.pcm），模型 GGUF 由用户自行下载后导入
+# - asr-runtime/：本地语音识别运行时（asr-host.exe + transcribe.cpp DLL + warmup.pcm），模型 GGUF 由应用内下载或用户手动放入本地模型目录后导入
 extraResources:
   - from: build/icon.png
     to: icon.png

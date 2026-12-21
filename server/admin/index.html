@@ -23,6 +23,7 @@
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
     <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+    <symbol id="i-ai" viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M9 12h.01"/><path d="M15 12h.01"/><path d="M9 16h6"/><path d="M12 3v4"/><path d="M8 3h8"/></symbol>
   </svg>
 
   <!-- 登录 -->
@@ -32,7 +33,7 @@
         <img src="/icon.png" alt="">
         <div>
           <h1>声笺后台</h1>
-          <p>管理注册用户与会议状态</p>
+          <p>管理用户、会议与 AI 模型配置</p>
         </div>
       </div>
       <label class="field">
@@ -63,6 +64,9 @@
         </button>
         <button type="button" class="tab" data-tab="meetings">
           <svg class="ico"><use href="#i-radio"/></svg><span>会议</span><em id="badge-meetings">0</em>
+        </button>
+        <button type="button" class="tab" data-tab="ai">
+          <svg class="ico"><use href="#i-ai"/></svg><span>AI 模型</span>
         </button>
         <button type="button" class="tab" data-tab="audit">
           <svg class="ico"><use href="#i-activity"/></svg><span>日志</span>
@@ -119,6 +123,70 @@
           <span class="count" id="meetings-count"></span>
         </div>
         <div id="meetings-list" class="rows"></div>
+      </section>
+
+      <section id="panel-ai" class="panel hidden">
+        <div class="ai-card">
+          <div class="ai-head">
+            <div class="ai-title">
+              <span class="ai-badge"><svg class="ico"><use href="#i-ai"/></svg></span>
+              <div>
+                <h2>会议纪要 AI 模型</h2>
+                <p>配置外部 OpenAI 兼容大模型 API，用于生成会议纪要、章节与字幕翻译。配置只保存在服务端数据库，不会下发给客户端，API Key 不会在页面中回显明文。</p>
+              </div>
+            </div>
+          </div>
+          <form id="ai-form" class="ai-form" autocomplete="off" novalidate>
+            <label class="ai-switch">
+              <input id="ai-enabled" type="checkbox">
+              <span class="ai-switch-ui" aria-hidden="true"></span>
+              <span class="ai-switch-label">
+                启用外部大模型 API
+                <em>关闭时使用服务端 Ollama；外部 API 或 Ollama 不可用时自动降级为本地规则摘要</em>
+              </span>
+            </label>
+            <div class="ai-grid">
+              <label class="field">
+                <span>服务商预设</span>
+                <select id="ai-preset">
+                  <option value="">自定义 / 保持当前</option>
+                  <option value="deepseek">DeepSeek（推荐）</option>
+                  <option value="qwen">通义千问 · DashScope 兼容模式</option>
+                  <option value="siliconflow">硅基流动 SiliconFlow</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>模型名称</span>
+                <input id="ai-model" type="text" maxlength="100" placeholder="如 deepseek-chat" spellcheck="false">
+              </label>
+              <label class="field ai-span2">
+                <span>API 地址（OpenAI 兼容 Base URL）</span>
+                <input id="ai-base-url" type="url" maxlength="300" placeholder="https://api.deepseek.com/v1" spellcheck="false">
+              </label>
+              <label class="field ai-span2">
+                <span>API Key</span>
+                <input id="ai-api-key" type="password" maxlength="300" autocomplete="new-password" spellcheck="false" placeholder="填写新密钥后保存；留空表示保持当前密钥">
+              </label>
+            </div>
+            <p id="ai-key-hint" class="ai-hint"></p>
+            <div class="ai-row">
+              <label class="field ai-timeout">
+                <span>单次请求超时（秒）</span>
+                <input id="ai-timeout" type="number" min="10" max="300" step="5" value="60">
+              </label>
+              <label class="ai-check">
+                <input id="ai-clear-key" type="checkbox">
+                <span>清除已保存的 API Key</span>
+              </label>
+            </div>
+            <p class="ai-note"><svg class="ico"><use href="#i-shield"/></svg><span>启用后，会议字幕文本会发送到所配置的外部模型服务商以生成纪要 / 章节 / 翻译；请确认符合你的数据合规要求。「测试连接」使用已保存的配置。</span></p>
+            <p id="ai-error" class="form-error" role="alert"></p>
+            <div class="ai-actions">
+              <button type="button" class="btn ghost" id="ai-test">测试连接</button>
+              <button type="submit" class="btn primary" id="ai-save">保存配置</button>
+            </div>
+          </form>
+        </div>
       </section>
 
       <section id="panel-audit" class="panel hidden">

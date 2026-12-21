@@ -244,7 +244,7 @@ onBeforeUnmount(() => {
   line-height: 1.7;
 }
 .unc-label.new { color: #1b8a4b; background: rgba(52, 199, 89, 0.14); }
-.unc-label.improve { color: #0a74d8; background: rgba(10, 132, 255, 0.13); }
+.unc-label.improve { color: var(--color-accent, #0a74d8); background: var(--color-accent-soft, rgba(10, 132, 255, 0.13)); }
 .unc-label.fix { color: #b86a00; background: rgba(255, 149, 0, 0.15); }
 .unc-items {
   margin: 0;

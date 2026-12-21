@@ -82,7 +82,7 @@ async function loop() {
     }
     const model = await pickPostModel()
     if (!model) {
-      /* 没有可用模型时不领任务，等用户在设置里导入模型后自动继续 */
+      /* 没有可用模型时不领任务，等用户在设置里下载模型后自动继续 */
       await wait(IDLE_MS)
       continue
     }

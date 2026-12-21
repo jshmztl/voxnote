@@ -1,6 +1,6 @@
 /* 声笺 · 管理后台服务（独立进程）
  * - 默认只监听 127.0.0.1:8788，不暴露公网；通过 SSH 本地端口转发访问（链路全程由 SSH 加密）
- * - 只管理「注册用户」与「会议状态」，不提供字幕 / 录音 / 纪要等内容查看与下载
+ * - 管理「注册用户」「会议状态」与服务端 AI 模型配置，不提供字幕 / 录音 / 纪要等内容查看与下载
  * - 管理员密码 scrypt 加盐哈希；会话令牌仅存 SHA-256 摘要；Cookie 为 HttpOnly + SameSite=Strict
  * - 所有写操作要求 X-CSRF-Token；校验 Host / Origin 防 DNS Rebinding 与跨站请求
  * - 单账号失败锁定 + 单 IP 全局失败限速 + 审计日志
@@ -26,6 +26,15 @@ import {
   setCurrentMeeting,
   updateMeeting
 } from './db.js'
+import {
+  AI_CONFIG_KEY,
+  chatCompletionsUrl,
+  externalApiReady,
+  maskApiKey,
+  normalizeAiSettings,
+  normalizeBaseUrl,
+  validateAiBaseUrl
+} from './ai-config.js'
 
 const DIR = dirname(fileURLToPath(import.meta.url))
 const ADMIN_DIR = join(DIR, 'admin')
@@ -101,7 +110,12 @@ db.exec(`
     detail TEXT,
     ip TEXT
   );
-  CREATE INDEX IF NOT EXISTS idx_admin_audit_at ON admin_audit(at)
+  CREATE INDEX IF NOT EXISTS idx_admin_audit_at ON admin_audit(at);
+
+  CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
 `)
 
 /* ---------- 小工具 ---------- */
@@ -466,6 +480,97 @@ function listMeetings() {
   }))
 }
 
+/* ---------- 外部大模型 API 配置（只保存在服务端，密钥不回传管理台明文） ---------- */
+
+function readStoredAiSettings() {
+  const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(AI_CONFIG_KEY)
+  let raw = {}
+  try {
+    if (row && row.value) raw = JSON.parse(row.value) || {}
+  } catch (e) {
+    raw = {}
+  }
+  return normalizeAiSettings(raw)
+}
+
+function writeStoredAiSettings(settings) {
+  db.prepare(
+    'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  ).run(AI_CONFIG_KEY, JSON.stringify(settings))
+}
+
+function adminAiConfigView(settings) {
+  return {
+    enabled: Boolean(settings.enabled),
+    baseUrl: settings.baseUrl,
+    model: settings.model,
+    timeoutMs: settings.timeoutMs,
+    hasKey: Boolean(settings.apiKey),
+    keyHint: maskApiKey(settings.apiKey),
+    externalReady: externalApiReady(settings),
+    ollamaModel: process.env.OLLAMA_MODEL || 'qwen2.5:7b'
+  }
+}
+
+function aiTestContent(data) {
+  const choice = data && Array.isArray(data.choices) ? data.choices[0] : null
+  const message = choice && choice.message ? choice.message : null
+  let content = message ? message.content : ''
+  if (Array.isArray(content)) {
+    content = content
+      .map((part) => (typeof part === 'string' ? part : part && typeof part.text === 'string' ? part.text : ''))
+      .join('')
+  }
+  return String(content || '').trim()
+}
+
+async function testExternalAi(settings) {
+  const url = chatCompletionsUrl(settings.baseUrl)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), Math.min(20000, settings.timeoutMs))
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${settings.apiKey}`
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: settings.model,
+        stream: false,
+        temperature: 0,
+        max_tokens: 16,
+        messages: [{ role: 'user', content: '请只回复 OK' }]
+      })
+    })
+    const text = await res.text().catch(() => '')
+    if (!res.ok) {
+      let hint = `接口返回 ${res.status}`
+      if (res.status === 401 || res.status === 403) hint = '鉴权失败，API Key 不正确或无权限'
+      else if (res.status === 404) hint = '模型或接口地址不存在，请检查 Base URL 与模型名'
+      else if (res.status === 429) hint = '请求过于频繁或额度不足'
+      const detail = String(text || '').replace(/\s+/g, ' ').slice(0, 140)
+      return { ok: false, error: `${hint}${detail ? `：${detail}` : ''}` }
+    }
+    let data = null
+    try {
+      data = JSON.parse(text)
+    } catch (e) {
+      data = null
+    }
+    const content = aiTestContent(data)
+    if (!content) return { ok: false, error: '接口返回成功但内容为空，请确认模型名是否正确' }
+    return { ok: true, reply: content.slice(0, 40) }
+  } catch (err) {
+    if (err && err.name === 'AbortError') return { ok: false, error: '连接超时，请检查接口地址与服务器出网情况' }
+    const message = String((err && err.message) || err).replace(/\s+/g, ' ').slice(0, 160)
+    return { ok: false, error: `连接失败：${message}` }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /* ---------- API ---------- */
 
 async function handleApi(req, res, url) {
@@ -572,6 +677,75 @@ async function handleApi(req, res, url) {
     rows.forEach((row) => { byStatus[row.status] = row.c })
     const total = rows.reduce((sum, row) => sum + row.c, 0)
     return sendJson(res, 200, { users, meetings: { total, byStatus } })
+  }
+
+  /* 读取 AI 配置（密钥只返回掩码） */
+  if (parts.length === 2 && parts[1] === 'ai-config' && method === 'GET') {
+    const settings = readStoredAiSettings()
+    return sendJson(res, 200, { config: adminAiConfigView(settings) })
+  }
+
+  /* 保存 AI 配置：写入服务端 meta 表，客户端不会拿到 API Key */
+  if (parts.length === 2 && parts[1] === 'ai-config' && method === 'POST') {
+    const parsed = await readBody(req)
+    if (parsed.error) return sendJson(res, 400, { error: parsed.error })
+    const body = parsed.body || {}
+    const current = readStoredAiSettings()
+    const enabled = body.enabled === true
+    const baseUrl = normalizeBaseUrl(body.baseUrl)
+    const model = String(body.model || '').trim()
+    const timeoutMs = Number(body.timeoutMs)
+    const clearKey = body.clearKey === true
+    const newKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : ''
+
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 10000 || timeoutMs > 300000) {
+      return sendJson(res, 400, { error: '超时时间需为 10–300 秒' })
+    }
+    const urlProblem = validateAiBaseUrl(baseUrl)
+    if (urlProblem) return sendJson(res, 400, { error: urlProblem })
+    if (model.length > 100 || /[\r\n\t\x00-\x1f]/.test(model)) {
+      return sendJson(res, 400, { error: '模型名称格式不正确' })
+    }
+    if (clearKey && newKey) {
+      return sendJson(res, 400, { error: '不能同时填写新 API Key 并勾选清除密钥' })
+    }
+    if (newKey.length > 300 || /[\r\n\t\x00-\x1f]/.test(newKey)) {
+      return sendJson(res, 400, { error: 'API Key 格式不正确' })
+    }
+    const apiKey = clearKey ? '' : newKey || current.apiKey
+    if (enabled) {
+      if (!baseUrl) return sendJson(res, 400, { error: '启用外部大模型 API 前请填写 API 地址' })
+      if (!model) return sendJson(res, 400, { error: '启用外部大模型 API 前请填写模型名称' })
+      if (!apiKey) return sendJson(res, 400, { error: '启用外部大模型 API 前请填写 API Key' })
+    }
+    const next = { enabled, baseUrl, model, apiKey, timeoutMs: Math.round(timeoutMs) }
+    writeStoredAiSettings(next)
+    const keyChange = clearKey ? '密钥已清除' : newKey ? '密钥已更新' : apiKey ? '密钥保持不变' : '未设置密钥'
+    audit(
+      actor,
+      'ai_config_update',
+      'AI 模型',
+      `${enabled ? '启用' : '关闭'}外部大模型 API · ${model || '未设置模型'} · ${baseUrl || '未设置地址'} · ${keyChange} · 超时 ${Math.round(timeoutMs / 1000)} 秒`,
+      ip
+    )
+    return sendJson(res, 200, { ok: true, config: adminAiConfigView(next) })
+  }
+
+  /* 测试外部大模型连接（使用已保存的配置，不会回传密钥） */
+  if (parts.length === 3 && parts[1] === 'ai-config' && parts[2] === 'test' && method === 'POST') {
+    const settings = readStoredAiSettings()
+    if (!externalApiReady(settings)) {
+      return sendJson(res, 400, { error: '请先启用并保存完整的外部大模型 API 配置' })
+    }
+    const startedAt = Date.now()
+    const result = await testExternalAi(settings)
+    const latencyMs = Date.now() - startedAt
+    if (!result.ok) {
+      audit(actor, 'ai_config_test', 'AI 模型', `测试失败 · ${settings.model} · ${result.error.slice(0, 120)}`, ip)
+      return sendJson(res, 400, { error: result.error })
+    }
+    audit(actor, 'ai_config_test', 'AI 模型', `测试成功 · ${settings.model} · ${latencyMs}ms`, ip)
+    return sendJson(res, 200, { ok: true, model: settings.model, latencyMs, reply: result.reply })
   }
 
   /* 用户列表 */

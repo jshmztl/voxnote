@@ -5,10 +5,17 @@ import { showToast } from 'fluidpill'
 import TRTC from 'trtc-sdk-v5'
 import PageHeader from '../components/PageHeader.vue'
 import AsrModelSources from '../components/AsrModelSources.vue'
-import { API } from '../data/api'
+import AsrSetupModal from '../components/AsrSetupModal.vue'
+import { API, API_BASE } from '../data/api'
+import {
+  hasSeenMeetingAsrPrompt,
+  markMeetingAsrPrompt,
+  markStartupAsrPrompt
+} from '../data/asrSetup'
+import { authToken } from '../data/http'
 import { activeMeeting, armedMeeting } from '../data/session'
 import { enterLiveRoom, leaveLiveRoom, registerLeaveHandler } from '../data/liveRoom'
-import { displayName, fetchRtcCredential } from '../data/auth'
+import { avatarSrc, displayName, fetchRtcCredential } from '../data/auth'
 import { loadSettings, saveSettings } from '../data/settings'
 import { createObsBridge } from '../data/obsBridge'
 import { createEnhancedMic, normalizeDenoiseMode, DENOISE_LABELS, DENOISE_MODES } from '../data/denoise'
@@ -48,6 +55,10 @@ const denoiseEngine = ref('')
 const recording = ref(true)
 const inviteOpen = ref(false)
 const leaveOpen = ref(false)
+/* 结束会议确认弹窗：主持人可在结束前自行选择会后识别模型 */
+const endPostStatus = ref(null)
+const endPostChoice = ref('auto')
+const endPostLoading = ref(false)
 const deviceOpen = ref(false)
 const deviceLoading = ref(false)
 const micList = ref([])
@@ -58,9 +69,14 @@ const inviteLink = ref('')
 /* 邀请二维码跟着实际访问地址走，手机扫码即可打开落地页 */
 const inviteQr = computed(() => qrSvg(inviteLink.value, { cellSize: 4, margin: 1 }))
 const subListRef = ref(null)
+/* 字幕自动跟随：用户往上翻看历史时暂停跟随并显示「回到最新」提示，避免看起来像卡住不动 */
+const subsFollowPaused = ref(false)
+const subsUnread = ref(0)
 const volumes = ref({})
 const selfMuted = ref(false)
 const connectionState = ref('')
+/* 成员端看到的主持人临时离线提示：短暂网络波动先等待重连，不立即结束会议 */
+const hostReconnecting = ref(false)
 /* 网络质量：TRTC 每 2 秒上报一次，连续几次同向变化才判定，避免单次抖动误报 */
 const netQuality = ref(0)
 const netLoss = ref(0)
@@ -168,17 +184,29 @@ const activeDrafts = new Map() // draftId -> { id, pid, seq }
 const settledDraftIds = new Set()
 let subCursor = 0
 let subSeq = 0
-/* 字幕指纹：本机写进去的那句会被事件流推回来，按指纹跳过；重连补历史也靠它去重 */
+/* 字幕去重：优先按服务端 seq 去重（相同文本重复出现也不会误丢），
+ * 同时保留指纹兜底兼容旧服务端 / 本机定稿回推 */
 const seenCaptions = new Set()
+const seenCaptionSeqs = new Set()
+/* 当前会议已见过的最大字幕 seq：EventSource 自动重连会复用它建连时的旧 after 游标，
+ * 服务端因此重放整段历史；按 seq 单调前进可挡住旧字幕回灌，避免冲掉当前最新字幕 */
+let highestCaptionSeq = 0
 let captionPostChain = Promise.resolve()
 let captionEventOff = null
 let captionModelOff = null
-/* 语音识别模型（Qwen3-ASR 0.6B / 1.7B）：首次开启实时字幕时引导导入，可在设置页切换或删除 */
+/* 语音识别模型（Qwen3-ASR 0.6B / 1.7B）：首次开启实时字幕时引导一键下载，网络不佳可展开手动下载兜底 */
 const captionModelOpen = ref(false)
 const captionModel = ref({ captionModelId: '', effectiveCaptionId: '', models: [] })
 const captionModelProgress = ref(null)
 const captionModelError = ref('')
 const captionModelBusy = ref(false)
+const captionManualOpen = ref(false)
+/* 引导弹窗里用户临时选择的会议中模型（可在 0.6B / 1.7B 间切换，下载或启用后写回偏好） */
+const captionPickId = ref('')
+/* 首次参会模型引导弹窗 */
+const asrSetupOpen = ref(false)
+const asrSetupContext = ref('meeting')
+let pendingCaptionAfterSetup = false
 /* 当前实时字幕所用的模型（未安装时也返回该模型对象，用于展示大小与下载地址） */
 const captionTarget = computed(() => {
   const status = captionModel.value || {}
@@ -189,6 +217,12 @@ const captionTarget = computed(() => {
     list[0] || { id: '', displayName: 'Qwen3-ASR-0.6B', installed: false, sizeBytes: 850423456, fileName: 'Qwen3-ASR-0.6B-Q8_0.gguf', sources: [] }
   )
 })
+const captionModels = computed(() =>
+  captionModel.value && Array.isArray(captionModel.value.models) ? captionModel.value.models : []
+)
+const captionPickModel = computed(
+  () => captionModels.value.find((item) => item.id === captionPickId.value) || captionTarget.value
+)
 const captionEngineState = ref({ state: 'idle', message: '' })
 /* 主持人端字幕音频采集：pid -> { ctx, source, processor, sink, stream, ... } */
 const captionTaps = new Map()
@@ -200,20 +234,33 @@ function captionKey(item) {
   return `${item.pid}|${item.t}|${item.text}`
 }
 
+function trimSeenSet(set, limit = 4000, dropCount = 1000) {
+  if (set.size <= limit) return
+  let drop = dropCount
+  set.forEach((value) => {
+    if (drop > 0) {
+      set.delete(value)
+      drop -= 1
+    }
+  })
+}
+
 function rememberCaption(item) {
+  const seq = item && item.seq !== undefined && item.seq !== null ? Number(item.seq) : NaN
+  const hasSeq = Number.isFinite(seq)
+  if (hasSeq && seenCaptionSeqs.has(seq)) return false
   const key = captionKey(item)
-  if (seenCaptions.has(key)) return false
-  seenCaptions.add(key)
-  /* 长会议只留最近一段指纹，避免集合无限膨胀 */
-  if (seenCaptions.size > 3000) {
-    let drop = 1000
-    seenCaptions.forEach((value) => {
-      if (drop > 0) {
-        seenCaptions.delete(value)
-        drop -= 1
-      }
-    })
+  if (seenCaptions.has(key)) {
+    if (hasSeq) {
+      seenCaptionSeqs.add(seq)
+      trimSeenSet(seenCaptionSeqs)
+    }
+    return false
   }
+  seenCaptions.add(key)
+  if (hasSeq) seenCaptionSeqs.add(seq)
+  trimSeenSet(seenCaptions)
+  trimSeenSet(seenCaptionSeqs)
   return true
 }
 
@@ -222,13 +269,20 @@ let localUserId = ''
 let eventStream = null
 let captionTimer = null
 let heartbeatTimer = null
+/* SSE 活性看门狗：服务端每 15 秒发一次具名 ping；超过 45 秒完全没收到任何事件
+ * 就认为长连接已经半开 / 僵死，主动重建并用 HTTP 按游标补齐字幕 */
+const SSE_PING_STALE_MS = 45000
+const SSE_WATCHDOG_MS = 8000
+let sseWatchdogTimer = null
+let lastSseActivityAt = 0
+let subPollBusy = false
 const remoteTimers = new Set()
 let memberTimer = null
 let obsBridge = null
 
 /* 主持人按人分轨录音：pid → 一路独立的 MediaRecorder 与上传队列 */
 const tracks = new Map()
-const trackStats = ref({ live: 0, uploaded: 0, lost: 0, pending: 0, silent: 0 })
+const trackStats = ref({ live: 0, uploaded: 0, lost: 0, pending: 0 })
 
 /* 每片 8 秒：断网最多丢这一片，不必等会议结束才传 */
 const CHUNK_MS = 8000
@@ -243,6 +297,10 @@ const tabItems = [
 ]
 
 const isHost = computed(() => Boolean(meeting.value && meeting.value.role === 'host'))
+const endPostModels = computed(() =>
+  endPostStatus.value && Array.isArray(endPostStatus.value.models) ? endPostStatus.value.models : []
+)
+const endPostHasInstalled = computed(() => endPostModels.value.some((item) => item.installed))
 const meetingNoText = computed(() => fmtMeetingNo(meeting.value && meeting.value.meetingNo) || '—')
 const locked = computed(() => Boolean(meeting.value && meeting.value.locked))
 
@@ -292,6 +350,7 @@ const shellSpeakers = computed(() => {
       pid: id,
       name,
       initial: name.charAt(0),
+      avatar: person.avatar || '',
       c: person.c || avatarColor(id),
       role: person.role || '',
       host: person.role === '主持人',
@@ -369,6 +428,9 @@ async function startDesktopShell() {
       else if (action === 'leave') leaveMeeting()
     })
   )
+  if (typeof v.window.onQuitRequested === 'function') {
+    shellCleanups.push(v.window.onQuitRequested(handleQuitRequested))
+  }
   try {
     await v.tray.enable(shellState.value)
   } catch (e) {
@@ -449,6 +511,7 @@ const meta = computed(() => {
   if (locked.value) items.push({ text: '已锁定' })
   if (connectionState.value) items.push({ text: connectionState.value })
   if (netQualityText.value) items.push({ text: netQualityText.value })
+  if (!isHost.value && hostReconnecting.value) items.push({ text: '主持人网络重连中…' })
   /* OBS 联动状态：只有主持人这一侧能看到连接情况 */
   if (isHost.value) {
     if (obsRecording.value) {
@@ -490,8 +553,12 @@ function fmtTime(seconds) {
 function pById(id) {
   return (
     participants.value.find((item) => item.id === id) ||
-    participants.value[0] || { name: '未知', role: '', c: '#8E8E93' }
+    participants.value[0] || { name: '未知', role: '', c: '#8E8E93', avatar: '' }
   )
+}
+
+function isSelfSub(item) {
+  return Boolean(item && item.pid && item.pid === localUserId)
 }
 
 function volumeOf(pid) {
@@ -508,29 +575,55 @@ function volHeight(pid, bar) {
   return 32 + Math.min(58, volumeOf(pid))
 }
 
-/* 字幕列表滚动：默认跟随最新一条；用户往上翻看历史时不抢滚动位置，滑回底部后恢复自动跟随 */
-let subsPinned = true
+/* 字幕列表滚动：默认跟随最新一条；用户往上翻看历史时暂停跟随并显示未读提示，
+ * 滑回底部或点击「回到最新」后恢复自动跟随。
+ * 注意：程序化设置 scrollTop 也会触发 scroll 事件，但此时距底部 < 阈值，不会误暂停。 */
+let subsFollow = true
+const SUBS_BOTTOM_GAP = 56
 function onSubsScroll() {
   const el = subListRef.value
   if (!el) return
-  subsPinned = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < SUBS_BOTTOM_GAP
+  if (nearBottom) {
+    if (!subsFollow) {
+      subsFollow = true
+      subsFollowPaused.value = false
+      subsUnread.value = 0
+    }
+  } else if (subsFollow) {
+    subsFollow = false
+    subsFollowPaused.value = true
+  }
+}
+function noteNewSubs(count = 1) {
+  if (!subsFollow && count > 0) subsUnread.value += count
 }
 function scrollSubs(force = false) {
+  const shouldFollow = force || subsFollow
+  if (!shouldFollow) return
   nextTick(() => {
     const el = subListRef.value
     if (!el) return
-    if (force || subsPinned) el.scrollTop = el.scrollHeight
+    if (!force && !subsFollow) return
+    el.scrollTop = el.scrollHeight
+    subsFollow = true
+    subsFollowPaused.value = false
+    subsUnread.value = 0
   })
 }
+function jumpToLatest() {
+  subsFollow = true
+  subsFollowPaused.value = false
+  subsUnread.value = 0
+  scrollSubs(true)
+}
 watch(tab, (value) => {
-  if (value === 'subs') {
-    subsPinned = true
-    scrollSubs(true)
-  }
+  if (value === 'subs') jumpToLatest()
 })
 
 function applySubtitles(items, replace) {
   let next = replace ? [] : subs.value.slice()
+  let freshCount = 0
   if (replace) activeDrafts.clear()
   for (const item of items) {
     /* 服务端的字幕可能来自还没进过 TRTC 事件的参会者，先把人补进列表 */
@@ -567,9 +660,15 @@ function applySubtitles(items, replace) {
         }
       }
     }
-    if (replaceIndex >= 0) next[replaceIndex] = row
-    else next.push(row)
+    if (replaceIndex >= 0) {
+      next[replaceIndex] = row
+      if (!replace) freshCount += 1
+    } else {
+      next.push(row)
+      if (!replace) freshCount += 1
+    }
   }
+  if (!replace) noteNewSubs(freshCount)
   subs.value = next.slice(-40)
   scrollSubs()
 }
@@ -588,6 +687,7 @@ function upsertRemote(userId) {
   participants.value.push({
     id: userId,
     name: `参会者 ${userId.slice(-4)}`,
+    avatar: '',
     role: '参会者',
     c: avatarColor(userId),
     muted: false
@@ -618,11 +718,13 @@ async function refreshMembers() {
         if (item.name) existing.name = item.name
         if (item.role) existing.role = item.role
         if (color) existing.c = color
+        if (typeof item.avatar === 'string') existing.avatar = item.avatar
         return
       }
       participants.value.push({
         id: item.id,
         name: item.name || `参会者 ${item.id.slice(-4)}`,
+        avatar: item.avatar || '',
         role: item.role || '参会者',
         c: color || avatarColor(item.id),
         muted: false
@@ -770,8 +872,9 @@ async function enterRoom(target, { rejoin = false } = {}) {
     {
       id: credential.userId,
       name: credential.displayName || displayName(),
+      avatar: avatarSrc(),
       role: isHost.value ? '主持人' : '参会者',
-      c: '#0A84FF',
+      c: 'var(--color-accent)',
       muted: startMuted
     },
     ...participants.value
@@ -1054,6 +1157,13 @@ async function load() {
     await enterRoom(current)
     /* 桌面端：进房成功后注册快捷键并启用托盘，离会时在 teardown 统一释放 */
     startDesktopShell()
+    diagLog('meeting_joined', {
+      meetingId: current.id,
+      role: current.role,
+      recording: Boolean(recording.value),
+      captions: Boolean(captions.value),
+      visibility: document.visibilityState
+    })
     /* 进房成功就把界面放出来，麦克风在后台继续开，不再让用户对着“正在接入会议”干等 */
     loading.value = false
     const micTask = openMic().catch(() => null)
@@ -1068,18 +1178,35 @@ async function load() {
       startObsSync()
     }
     scheduleMemberRefresh()
+    let modelInfo = null
+    if (window.voxnote && window.voxnote.captions && window.voxnote.captions.modelStatus) {
+      modelInfo = await window.voxnote.captions.modelStatus().catch(() => null)
+      if (modelInfo) captionModel.value = modelInfo
+    }
+    /* 首次参加会议：本机还没有任何语音识别模型时弹出引导（会议中 / 会议后模型可自行选择并下载） */
+    let firstMeetingSetup = false
+    if (modelInfo && window.voxnote && window.voxnote.captions && !hasSeenMeetingAsrPrompt()) {
+      markMeetingAsrPrompt()
+      markStartupAsrPrompt()
+      const anyInstalled =
+        Array.isArray(modelInfo.models) && modelInfo.models.some((item) => item.installed)
+      if (!anyInstalled) {
+        firstMeetingSetup = true
+        asrSetupContext.value = isHost.value ? 'meeting' : 'member'
+        pendingCaptionAfterSetup = Boolean(isHost.value && captions.value)
+        if (isHost.value) captions.value = false
+        captionModelOpen.value = false
+        asrSetupOpen.value = true
+      }
+    }
     if (captions.value) {
       if (isHost.value && window.voxnote && window.voxnote.captions) {
-        const modelInfo = await window.voxnote.captions.modelStatus().catch(() => null)
-        if (modelInfo) captionModel.value = modelInfo
         if (modelInfo && captionTarget.value.installed) {
           await startCaptionFeed()
-        } else {
+        } else if (!firstMeetingSetup) {
           /* 会前勾选了字幕但本机还没有模型：引导下载，下载完成后自动开启 */
           captions.value = false
-          captionModelError.value = ''
-          captionModelProgress.value = null
-          captionModelOpen.value = true
+          openCaptionModelDialog()
         }
       }
       /* 成员端只显示字幕面板（由主持人电脑统一识别，经 SSE 实时广播），不需要模型 */
@@ -1089,7 +1216,12 @@ async function load() {
 
     const feed = await API.fetchSubtitles(current.id, 0).catch(() => ({ items: [], cursor: 0 }))
     subCursor = feed.cursor || 0
-    ;(feed.items || []).forEach((item) => rememberCaption(item))
+    highestCaptionSeq = 0
+    ;(feed.items || []).forEach((item) => {
+      const seq = Number(item && item.seq)
+      if (Number.isFinite(seq) && seq > highestCaptionSeq) highestCaptionSeq = seq
+      rememberCaption(item)
+    })
     applySubtitles(feed.items || [], true)
 
     /* 实时字幕走事件流；连不上再降级成 5 秒轮询 */
@@ -1102,6 +1234,7 @@ async function load() {
     error.value = /进房|麦克风|凭证|网络|账号服务/.test(raw)
       ? `${raw}，请检查网络或代理后重试`
       : raw
+    diagLog('meeting_enter_failed', { error: raw.slice(0, 200) })
     meeting.value = null
     teardown()
   } finally {
@@ -1109,44 +1242,131 @@ async function load() {
   }
 }
 
+/* 接收一条远端字幕：丢弃旧 seq 的重放；本机已显示的定稿被 SSE 推回时按指纹跳过，
+ * 但仍推进 highestCaptionSeq，保证后续字幕继续单调接收 */
+function ingestCaptionItem(item) {
+  const seq = Number(item && item.seq)
+  if (Number.isFinite(seq)) {
+    if (seq <= highestCaptionSeq) return false
+    highestCaptionSeq = seq
+  }
+  return rememberCaption(item)
+}
+
 async function pollSubtitles() {
-  if (!meeting.value || !roomReady.value) return
+  if (subPollBusy || !meeting.value || !roomReady.value) return
+  subPollBusy = true
   try {
     const data = await API.fetchSubtitles(meeting.value.id, subCursor)
     if (!data || !Array.isArray(data.items)) return
-    const fresh = data.items.filter((item) => rememberCaption(item))
+    const fresh = data.items.filter((item) => ingestCaptionItem(item))
     if (fresh.length) applySubtitles(fresh, false)
-    subCursor = typeof data.cursor === 'number' ? data.cursor : subCursor
+    if (typeof data.cursor === 'number') subCursor = Math.max(subCursor, data.cursor)
   } catch (e) {
     /* 轮询失败静默，下一轮重试 */
+  } finally {
+    subPollBusy = false
   }
 }
 
-/* SSE 事件流：字幕与录音状态由服务端主动推，延迟从 5 秒降到一次网络往返 */
+function markSseActivity() {
+  lastSseActivityAt = Date.now()
+}
+
+function stopEventWatchdog() {
+  if (!sseWatchdogTimer) return
+  clearInterval(sseWatchdogTimer)
+  sseWatchdogTimer = null
+}
+
+function startEventWatchdog() {
+  stopEventWatchdog()
+  sseWatchdogTimer = setInterval(() => {
+    if (!meeting.value || !roomReady.value || captionTimer) return
+    if (!eventStream) {
+      restartEvents('missing')
+      return
+    }
+    const silentMs = Date.now() - lastSseActivityAt
+    if (silentMs > SSE_PING_STALE_MS) {
+      diagLog('sse_stale_reconnect', {
+        meetingId: meeting.value.id,
+        role: currentRole(),
+        silentMs,
+        cursor: subCursor
+      })
+      restartEvents('stale_watchdog')
+    }
+  }, SSE_WATCHDOG_MS)
+}
+
+function restartEvents(reason) {
+  if (!meeting.value || !roomReady.value) return
+  diagLog('sse_restart', {
+    meetingId: meeting.value.id,
+    role: currentRole(),
+    reason,
+    cursor: subCursor
+  })
+  startEvents()
+  /* 立即走一次 HTTP 补齐，不必等新长连接把 backlog 推完 */
+  pollSubtitles()
+}
+
+/* 回到前台 / 网络恢复 / 重新聚焦时调用：补拉漏掉的字幕，并检查长连接是否已经僵死 */
+function resumeSubtitleSync(reason) {
+  if (!meeting.value || !roomReady.value) return
+  pollSubtitles()
+  if (captionTimer) return
+  if (!eventStream || Date.now() - lastSseActivityAt > SSE_PING_STALE_MS - 5000) {
+    restartEvents(reason)
+  }
+}
+
+/* SSE 事件流：字幕与录音状态由服务端主动推，延迟从 5 秒降到一次网络往返。
+ * 断线 / 半开连接由 EventSource 自动重连 + onOpen 补拉 + 看门狗三保险恢复。 */
 function startEvents() {
   stopEvents()
+  stopPollingFallback()
   if (!meeting.value) return
   const meetingId = meeting.value.id
   let opened = false
+  lastSseActivityAt = Date.now()
 
   eventStream = API.subscribeEvents(meetingId, {
     after: subCursor,
     onCaption(item) {
-      if (!rememberCaption(item)) return
+      markSseActivity()
+      const cursorValue = Number(item && item.cursor)
+      const hasCursor = Number.isFinite(cursorValue)
+      if (hasCursor) subCursor = Math.max(subCursor, cursorValue)
+      if (!ingestCaptionItem(item)) return
+      if (!hasCursor) subCursor += 1
       applySubtitles([item], false)
-      subCursor += 1
     },
     onCaptionDraft(item) {
+      markSseActivity()
       applyCaptionDraft(item)
     },
     onCaptionDiscard(item) {
+      markSseActivity()
       applyCaptionDiscard(item)
     },
+    onCursor(payload) {
+      markSseActivity()
+      const cursor = Number(payload && payload.cursor)
+      if (Number.isFinite(cursor)) subCursor = Math.max(subCursor, cursor)
+    },
+    onPing() {
+      markSseActivity()
+    },
     onCaptions(payload) {
+      markSseActivity()
       if (!payload) return
       applyHostCaptionsState(payload.captions)
     },
     onRecording(payload) {
+      markSseActivity()
       if (!payload) return
       /* 录音开始 / 暂停 / 继续 / 停止：全员按状态变化播放提示音（不入分轨） */
       const state = payload.state || (payload.recording ? 'recording' : 'stopped')
@@ -1159,9 +1379,11 @@ function startEvents() {
       meeting.value = { ...meeting.value, recording: Boolean(payload.recording) }
     },
     onAgenda(payload) {
+      markSseActivity()
       applyAgenda(payload)
     },
     onMember(payload) {
+      markSseActivity()
       if (!payload) return
       /* 全员静音：除主持人外全部静音；被静音端提示后可自行解除 */
       if (payload.action === 'mute-all') {
@@ -1203,7 +1425,27 @@ function startEvents() {
       }
     },
     onMeeting(payload) {
+      markSseActivity()
       if (!payload) return
+      /* 主持人短暂离线：先提示网络重连中，恢复后再提示继续；超时才结束会议 */
+      if (typeof payload.hostOffline === 'boolean') {
+        const was = hostReconnecting.value
+        hostReconnecting.value = payload.hostOffline
+        if (was !== payload.hostOffline) {
+          diagLog('host_offline_state', {
+            meetingId: meetingId,
+            role: currentRole(),
+            offline: payload.hostOffline
+          })
+        }
+        if (!isHost.value) {
+          if (payload.hostOffline && !was) {
+            showToast({ message: '主持人网络不稳定，正在等待重连…', tone: 'warning' })
+          } else if (!payload.hostOffline && was) {
+            showToast({ message: '主持人已重新连接，会议继续', tone: 'success' })
+          }
+        }
+      }
       /* 锁定状态由服务端广播，主持人 / 参会者保持同步 */
       if (typeof payload.locked === 'boolean' && meeting.value) {
         meeting.value = { ...meeting.value, locked: payload.locked }
@@ -1214,6 +1456,7 @@ function startEvents() {
       if (payload.status === 'ready') {
         if (isHost.value) return
         const endedId = meeting.value && meeting.value.id
+        diagLog('meeting_ended_ready', { meetingId: endedId || meetingId })
         teardown()
         armedMeeting.clear()
         showToast({ message: '主持人已结束会议，可以查看会议记录', tone: 'info' })
@@ -1227,13 +1470,20 @@ function startEvents() {
       }
       if (payload.status !== 'ended_unexpected') return
       const id = meeting.value && meeting.value.id
+      diagLog('meeting_ended_unexpected', {
+        meetingId: id || meetingId,
+        reason: payload.reason || '',
+        offlineSec: Number(payload.offlineSec) || 0,
+        role: currentRole()
+      })
       finishRecording().catch(() => {})
       teardown()
       armedMeeting.clear()
+      const offlineSec = Number(payload.offlineSec) || 120
       showToast({
         message:
           payload.reason === 'host_offline'
-            ? '主持人掉线超过 60 秒，会议已结束'
+            ? `主持人掉线超过 ${offlineSec} 秒，会议已结束`
             : '会议达到 4 小时上限，已自动结束',
         tone: 'warning'
       })
@@ -1245,18 +1495,37 @@ function startEvents() {
       }
     },
     onOpen() {
+      markSseActivity()
+      const reconnected = opened
       opened = true
+      diagLog('sse_open', { meetingId, role: currentRole(), reconnected, cursor: subCursor })
       stopPollingFallback()
+      /* EventSource 自动重连会复用建连时的旧 after 游标，这里用 HTTP 按当前游标补拉，
+       * 保证断线期间 / 半开期间漏掉的定稿字幕不会丢 */
+      if (reconnected) pollSubtitles()
     },
     onError(source) {
-      /* 0/1 时 EventSource 自己会重连；彻底关掉（鉴权失效、接口 404）才降级轮询 */
-      if (!opened || source.readyState === 2) fallbackToPolling()
+      const readyState = source && source.readyState
+      diagLog('sse_error', {
+        meetingId,
+        readyState,
+        silentMs: lastSseActivityAt ? Date.now() - lastSseActivityAt : -1
+      })
+      /* 首次建连失败或连接被彻底关闭（鉴权失效、接口 404）→ 降级 5 秒轮询；
+       * 其余情况交给 EventSource 自动重连，若长时间没有心跳则由看门狗强制重建 */
+      if (!opened || readyState === 2) fallbackToPolling()
+      else if (lastSseActivityAt && Date.now() - lastSseActivityAt > SSE_PING_STALE_MS) {
+        restartEvents('error_stale')
+      }
     }
   })
+  startEventWatchdog()
 }
 
 function stopEvents() {
+  stopEventWatchdog()
   if (eventStream) {
+    diagLog('sse_closed', { meetingId: (meeting.value && meeting.value.id) || '' })
     eventStream.close()
     eventStream = null
   }
@@ -1266,6 +1535,7 @@ function fallbackToPolling() {
   stopEvents()
   if (captionTimer) return
   captionTimer = setInterval(pollSubtitles, 5000)
+  pollSubtitles()
 }
 
 function stopPollingFallback() {
@@ -1532,70 +1802,13 @@ function nextPart(pid) {
 function refreshTrackStats() {
   let uploaded = 0
   let lost = 0
-  let silent = 0
   let pending = 0
   tracks.forEach((state) => {
     uploaded += state.uploaded
     lost += state.lost
-    silent += state.silent || 0
     pending += state.pending.length
   })
-  trackStats.value = { live: tracks.size, uploaded, lost, pending, silent }
-}
-
-/* 空场判断：每路音轨挂一个分析器，分片到达时看这 8 秒的峰值
- * 低于阈值只推进时间轴、不上传音频，首片永远上传（保住 webm 头） */
-const SILENCE_PEAK = 0.012
-
-function createMeter(stream) {
-  const Ctor = window.AudioContext || window.webkitAudioContext
-  if (!Ctor || !stream) return null
-  try {
-    const ctx = new Ctor()
-    const source = ctx.createMediaStreamSource(stream)
-    const analyser = ctx.createAnalyser()
-    analyser.fftSize = 2048
-    source.connect(analyser)
-    return { ctx, analyser, data: new Float32Array(analyser.fftSize), peak: 0 }
-  } catch (e) {
-    return null
-  }
-}
-
-function sampleMeter(state) {
-  const meter = state.meter
-  if (!meter) return
-  meter.analyser.getFloatTimeDomainData(meter.data)
-  let peak = 0
-  for (let i = 0; i < meter.data.length; i += 1) {
-    const value = Math.abs(meter.data[i])
-    if (value > peak) peak = value
-  }
-  if (peak > meter.peak) meter.peak = peak
-}
-
-/* 取走这一片的峰值并清零，顺带判断是否静音 */
-function takeSilence(state, seq) {
-  const meter = state.meter
-  if (!meter || seq === 0) return false
-  const peak = meter.peak
-  meter.peak = 0
-  return peak < SILENCE_PEAK
-}
-
-function disposeMeter(state) {
-  if (state.meterTimer) {
-    clearInterval(state.meterTimer)
-    state.meterTimer = 0
-  }
-  if (state.meter) {
-    try {
-      state.meter.ctx.close()
-    } catch (e) {
-      /* 分析器已关闭时忽略 */
-    }
-    state.meter = null
-  }
+  trackStats.value = { live: tracks.size, uploaded, lost, pending }
 }
 
 /* 开一路录音：每 CHUNK_MS 切一片立刻上传，服务端按 (pid, part, seq) 串成同一个文件 */
@@ -1618,14 +1831,14 @@ function startTrack(pid, stream, { remote = false } = {}) {
     /* 墙钟起点：与 OBS 录制起点对齐用，会后合成画面时靠它算偏移 */
     startedAtMs: Date.now(),
     startedAt: Date.now(),
+    /* 暂停区间：录音暂停时 MediaRecorder 不产出音频，这段时长不能算进音轨时长 */
+    pausedAt: 0,
+    pausedMs: 0,
     seq: 0,
     uploaded: 0,
     lost: 0,
-    /* 已上传/跳过的累计时长：服务端据此算音轨时长，静音分片也能保持时间轴连续 */
+    /* 已上传分片的累计录制时长（扣除暂停）：服务端据此算音轨时长 */
     sentMs: 0,
-    silent: 0,
-    meter: null,
-    meterTimer: 0,
     /* 待传分片：按 seq 有序，失败退避重试，网络恢复后从断点继续 */
     pending: [],
     pumping: false,
@@ -1644,13 +1857,11 @@ function startTrack(pid, stream, { remote = false } = {}) {
   }
   recorder.start(CHUNK_MS)
   /* 暂停期间新挂上来的音轨（如刚入会的远端成员）也要保持暂停 */
-  if (recordingPaused.value) recorder.pause()
-  state.recorder = recorder
-  /* 分析器每 500 ms 采一次峰值，分片到达时判断这 8 秒有没有人说话 */
-  state.meter = createMeter(stream)
-  if (state.meter) {
-    state.meterTimer = setInterval(() => sampleMeter(state), 500)
+  if (recordingPaused.value) {
+    recorder.pause()
+    state.pausedAt = Date.now()
   }
+  state.recorder = recorder
   tracks.set(pid, state)
   refreshTrackStats()
   return state
@@ -1658,15 +1869,21 @@ function startTrack(pid, stream, { remote = false } = {}) {
 
 /* 分片串行上传且保序：服务端按 (pid, part, seq) 幂等落盘，
  * 所以重传同一片不会写重，但顺序不能乱——断点没传上去就停在这里等。
- * 空场分片（这一片几乎没声音）只发元数据，不传音频，节省流量与存储 */
+ * 所有分片都上传（包括静音段），保证导出音轨与本地录音、时间轴严格等长，便于逐轨对照 */
 function enqueueChunk(state, blob) {
   const seq = state.seq
   state.seq += 1
-  state.sentMs += CHUNK_MS
-  const silent = takeSilence(state, seq)
-  if (silent) state.silent += 1
-  state.pending.push({ blob: silent ? null : blob, seq, tries: 0, silent })
+  /* 按真实录制时间记账（扣除暂停）：最后不足 8 秒的尾片不再被算成整 8 秒 */
+  state.sentMs = recordedMs(state)
+  state.pending.push({ blob, seq, tries: 0, durationMs: state.sentMs })
   pumpUploads(state)
+}
+
+/* 这一路实际录制了多久：墙钟起点到现在，扣除暂停时间。
+ * 停止录音后等待上传收尾的时间不计入，避免等待时间把时长拉长 */
+function recordedMs(state, now = Date.now()) {
+  const paused = state.pausedMs + (state.pausedAt ? Math.max(0, now - state.pausedAt) : 0)
+  return Math.max(0, now - state.startedAt - paused)
 }
 
 function pumpUploads(state) {
@@ -1685,14 +1902,10 @@ async function runQueue(state) {
           part: state.part,
           offsetMs: state.offsetMs,
           startedAtMs: state.startedAtMs,
-          durationMs: state.sentMs,
+          durationMs: item.durationMs,
           seq: item.seq
         }
-        if (item.silent) {
-          await API.advanceSilentChunk(state.meetingId, meta)
-        } else {
-          await API.uploadAssetChunk(state.meetingId, item.blob, meta)
-        }
+        await API.uploadAssetChunk(state.meetingId, item.blob, meta)
         state.pending.shift()
         state.uploaded += 1
         refreshTrackStats()
@@ -1778,9 +1991,10 @@ async function stopTrack(pid) {
       recorder.stop()
     })
   }
+  /* 真实录制时长在 MediaRecorder 停下这一刻定格：后面的上传收尾等待不算录制时间 */
+  const stoppedAt = Date.now()
   /* 远端音轨归 TRTC 管，停掉会把别人的声音一起掐了 */
   if (!state.remote) state.stream.getTracks().forEach((track) => track.stop())
-  disposeMeter(state)
   /* 收尾时把待传分片尽量补齐，实在传不完才计丢失 */
   await flushUploads(state)
   refreshTrackStats()
@@ -1789,12 +2003,14 @@ async function stopTrack(pid) {
     try {
       const blob = new Blob(state.chunks, { type: 'audio/webm' })
       const buffer = await blob.arrayBuffer()
+      /* 与上报给服务端的最后一个 durationMs 用同一个值，本地录音与导出音轨时长严格一致 */
+      const localMs = state.sentMs || recordedMs(state, stoppedAt)
       await window.voxnote.recording.save(
         {
           meetingId: state.meetingId,
           userId: localUserId,
           mimeType: blob.type,
-          durationSec: Math.max(1, Math.round((Date.now() - state.startedAt) / 1000)),
+          durationSec: Math.max(1, Math.round(localMs / 1000)),
           startedAt: new Date(state.startedAt).toISOString()
         },
         buffer
@@ -1836,7 +2052,10 @@ function scheduleRemoteAttach(pid) {
 function pauseAllTracks() {
   tracks.forEach((state) => {
     const recorder = state.recorder
-    if (recorder && recorder.state === 'recording') recorder.pause()
+    if (recorder && recorder.state === 'recording') {
+      recorder.pause()
+      state.pausedAt = Date.now()
+    }
   })
   recordingPaused.value = true
 }
@@ -1844,7 +2063,13 @@ function pauseAllTracks() {
 function resumeAllTracks() {
   tracks.forEach((state) => {
     const recorder = state.recorder
-    if (recorder && recorder.state === 'paused') recorder.resume()
+    if (recorder && recorder.state === 'paused') {
+      recorder.resume()
+      if (state.pausedAt) {
+        state.pausedMs += Date.now() - state.pausedAt
+        state.pausedAt = 0
+      }
+    }
   })
   recordingPaused.value = false
 }
@@ -2052,15 +2277,28 @@ function formatModelSpeed(bytesPerSec) {
   return `${Math.max(1, Math.round(n / 1024))} KB/s`
 }
 
+function isCurrentCaptionProgress(p) {
+  const id = captionPickModel.value.id || captionTarget.value.id
+  return Boolean(p && (!p.modelId || !id || p.modelId === id))
+}
+
+const captionModelDownloading = computed(() => {
+  const p = captionModelProgress.value
+  if (isCurrentCaptionProgress(p) && ['connecting', 'downloading'].includes(p.phase)) return true
+  return Boolean(captionPickModel.value.downloading)
+})
+
 const captionModelImporting = computed(() => {
   const p = captionModelProgress.value
-  if (captionTarget.value.importing) return true
-  return Boolean(p && ['preparing', 'extracting', 'importing', 'verifying'].includes(p.phase))
+  if (isCurrentCaptionProgress(p) && ['connecting', 'downloading', 'preparing', 'extracting', 'importing', 'verifying'].includes(p.phase)) {
+    return true
+  }
+  return Boolean(captionPickModel.value.importing || captionPickModel.value.downloading)
 })
 
 const captionModelPercent = computed(() => {
   const p = captionModelProgress.value
-  if (!p) return 0
+  if (!p || !isCurrentCaptionProgress(p)) return 0
   if (typeof p.percent === 'number' && Number.isFinite(p.percent)) return Math.max(0, Math.min(100, p.percent))
   if (p.phase === 'verifying' || p.phase === 'extracting' || p.phase === 'done') return 100
   return 0
@@ -2068,18 +2306,30 @@ const captionModelPercent = computed(() => {
 
 const captionModelStatusText = computed(() => {
   const p = captionModelProgress.value
-  if (!p) return ''
-  if (p.phase === 'preparing') return '正在准备导入…'
+  if (!p || !isCurrentCaptionProgress(p)) return ''
+  if (p.phase === 'connecting') return p.message || '正在连接下载源…'
+  if (p.phase === 'downloading') {
+    const parts = []
+    if (typeof p.percent === 'number' && Number.isFinite(p.percent)) parts.push(`${p.percent.toFixed(1)}%`)
+    if (p.loaded) parts.push(`${formatModelSize(p.loaded)}${p.total ? ` / ${formatModelSize(p.total)}` : ''}`)
+    if (p.speed) parts.push(formatModelSpeed(p.speed))
+    const source = p.sourceLabel ? p.sourceLabel.split('（')[0] : ''
+    return `正在下载模型${source ? `（${source}）` : ''}：${parts.join(' · ') || '已开始'}`
+  }
+  if (p.phase === 'preparing') {
+    return p.message || (p.origin === 'download' ? '下载完成，正在校验并安装…' : '正在准备导入…')
+  }
   if (p.phase === 'extracting') return '正在从压缩包中提取模型文件…'
   if (p.phase === 'importing') {
     const parts = []
     if (typeof p.percent === 'number') parts.push(`${p.percent.toFixed(1)}%`)
     if (p.loaded) parts.push(`${formatModelSize(p.loaded)}${p.total ? ` / ${formatModelSize(p.total)}` : ''}`)
     if (p.speed) parts.push(formatModelSpeed(p.speed))
-    return `正在导入模型文件：${parts.join(' · ')}`
+    return `${p.origin === 'download' ? '正在安装模型' : '正在导入模型文件'}：${parts.join(' · ')}`
   }
   if (p.phase === 'verifying') return '正在校验模型文件（SHA-256）…'
-  if (p.phase === 'done') return '模型已导入'
+  if (p.phase === 'canceled') return '已取消下载'
+  if (p.phase === 'done') return p.origin === 'download' ? '模型已下载并安装' : '模型已导入'
   return p.message || ''
 })
 
@@ -2089,43 +2339,240 @@ async function refreshCaptionModel() {
   if (status) captionModel.value = status
 }
 
+/* 打开实时字幕模型引导弹窗，默认选中当前实时字幕模型（可在弹窗内切换 0.6B / 1.7B） */
+function openCaptionModelDialog() {
+  captionModelError.value = ''
+  captionModelProgress.value = null
+  captionManualOpen.value = false
+  const list = captionModels.value
+  const preferred = captionModel.value.captionModelId || captionTarget.value.id
+  captionPickId.value = list.some((item) => item.id === preferred)
+    ? preferred
+    : captionTarget.value.id || (list[0] && list[0].id) || ''
+  captionModelOpen.value = true
+}
+
+function handleCaptionModalBeforeClose(next) {
+  if (captionModelImporting.value || captionModelBusy.value) {
+    showToast({ message: '模型正在下载，请先点击「取消下载」', tone: 'info' })
+    return
+  }
+  next()
+}
+
+function chooseCaptionModel(id) {
+  if (captionModelBusy.value || captionModelImporting.value) return
+  if (captionPickId.value === id) return
+  captionPickId.value = id
+  captionModelError.value = ''
+  captionModelProgress.value = null
+  captionManualOpen.value = false
+}
+
+/* 模型下载 / 手动导入完成后：写回实时字幕模型偏好（用户可能在弹窗里改选了 1.7B），然后自动开启字幕 */
+let captionFinishPromise = null
+function finishCaptionModelSetup(modelId) {
+  const id = modelId || captionPickModel.value.id || captionTarget.value.id
+  if (captionFinishPromise) return captionFinishPromise
+  if (!captionModelOpen.value) return refreshCaptionModel()
+  captionFinishPromise = (async () => {
+    if (!window.voxnote || !window.voxnote.captions) return
+    let status = await window.voxnote.captions.modelStatus().catch(() => null)
+    if (status) captionModel.value = status
+    const installed = Boolean(
+      status &&
+        Array.isArray(status.models) &&
+        status.models.some((item) => item.id === id && item.installed)
+    )
+    if (installed && window.voxnote.captions.selectModel) {
+      const switched = await window.voxnote.captions
+        .selectModel({ captionModelId: id })
+        .catch(() => null)
+      if (switched) {
+        status = switched
+        captionModel.value = switched
+      }
+    }
+    const model = status && Array.isArray(status.models)
+      ? status.models.find((item) => item.id === id)
+      : null
+    if (captionModelOpen.value) {
+      showToast({
+        message: `${model ? model.displayName : '语音识别模型'}已就绪，实时字幕已开启`,
+        tone: 'success'
+      })
+    }
+    if (captionModelOpen.value && meeting.value && isHost.value) {
+      captionModelOpen.value = false
+      captions.value = true
+      startCaptionFeed()
+    }
+  })().finally(() => {
+    captionFinishPromise = null
+  })
+  return captionFinishPromise
+}
+
 function bindCaptionModelEvents() {
   if (captionModelOff || !window.voxnote || !window.voxnote.captions) return
   captionModelOff = window.voxnote.captions.onModelProgress((payload) => {
     if (!payload) return
+    if (!isCurrentCaptionProgress(payload)) return
     captionModelProgress.value = payload
-    if (payload.phase === 'failed') captionModelError.value = payload.message || '导入失败'
+    if (payload.phase === 'failed') {
+      captionModelError.value = payload.message || '下载失败'
+      captionManualOpen.value = true
+      refreshCaptionModel()
+    }
+    if (payload.phase === 'canceled') refreshCaptionModel()
     if (payload.phase === 'done') {
       captionModelError.value = ''
-      refreshCaptionModel().then(() => {
-        showToast({ message: '语音识别模型已就绪', tone: 'success' })
-        /* 是从“开启字幕”引导过来的：导入完自动把字幕打开 */
-        if (captionModelOpen.value && meeting.value && isHost.value) {
-          captionModelOpen.value = false
-          captions.value = true
-          startCaptionFeed()
-        }
-      })
+      captionManualOpen.value = false
+      finishCaptionModelSetup(payload.modelId)
     }
-    if (payload.phase === 'failed') refreshCaptionModel()
   })
 }
 
-/* 选择用户自行下载的模型文件（.gguf 单文件，或整包 .zip）导入；导入完成由 onModelProgress('done') 自动开启字幕 */
-async function importCaptionModel() {
-  if (!window.voxnote || !window.voxnote.captions || captionModelBusy.value) return
+function dismissCaptionModelError() {
+  captionModelError.value = ''
+  if (captionModelProgress.value && captionModelProgress.value.phase === 'failed') {
+    captionModelProgress.value = null
+  }
+}
+
+/* 主流程：下载所选模型（或直接启用已安装的模型）→ 写回偏好 → 自动开启字幕；失败时展开手动下载兜底 */
+async function downloadCaptionModel() {
+  if (!window.voxnote || !window.voxnote.captions || !window.voxnote.captions.downloadModel) return
+  if (captionModelBusy.value || captionModelImporting.value) return
+  const target = captionPickModel.value
+  if (!target || !target.id) return
+  captionModelError.value = ''
+  captionManualOpen.value = false
+  captionModelBusy.value = true
+  bindCaptionModelEvents()
+  try {
+    if (target.installed) {
+      /* 用户选择了已经安装的另一档模型：直接切换并开启，无需重新下载 */
+      captionModelProgress.value = null
+      await finishCaptionModelSetup(target.id)
+      return
+    }
+    const result = await window.voxnote.captions.downloadModel(target.id)
+    if (result && result.status) captionModel.value = result.status
+    if (result && result.canceled) {
+      showToast({ message: '已取消下载', tone: 'info' })
+      return
+    }
+    if (result && result.ok === false) {
+      captionModelError.value = result.error || '自动下载失败，请尝试手动下载'
+      captionManualOpen.value = true
+      return
+    }
+    if (result && result.ok) await finishCaptionModelSetup(target.id)
+  } catch (e) {
+    captionModelError.value = (e && e.message) || '自动下载失败，请尝试手动下载'
+    captionManualOpen.value = true
+  } finally {
+    captionModelBusy.value = false
+  }
+}
+
+async function cancelCaptionDownload() {
+  if (!window.voxnote || !window.voxnote.captions || !window.voxnote.captions.cancelModelDownload) return
+  try {
+    await window.voxnote.captions.cancelModelDownload(captionPickModel.value.id)
+  } catch (e) {
+    /* 取消失败时等待下载请求自身返回 */
+  }
+}
+
+async function openCaptionModelFolder() {
+  if (!window.voxnote || !window.voxnote.captions || !window.voxnote.captions.openModelFolder) return
+  try {
+    const result = await window.voxnote.captions.openModelFolder()
+    if (result && result.ok === false && result.error) {
+      showToast({ message: `无法打开模型目录：${result.error}`, tone: 'error' })
+    }
+  } catch (e) {
+    showToast({ message: `无法打开模型目录：${(e && e.message) || e}`, tone: 'error' })
+  }
+}
+
+async function copyCaptionModelDir() {
+  const dir =
+    captionPickModel.value.manualDir || (captionModel.value && captionModel.value.manualDir) || ''
+  if (!dir) return
+  const ok = await copyText(dir)
+  showToast({ message: ok ? '本地模型目录路径已复制' : '复制失败，请手动复制路径', tone: ok ? 'success' : 'warning' })
+}
+
+/* 手动兜底：扫描应用本地模型目录（manual/ 与目标模型目录）中放好的文件并导入校验 */
+async function scanCaptionManual() {
+  if (!window.voxnote || !window.voxnote.captions || !window.voxnote.captions.scanManualModel) return
+  if (captionModelBusy.value || captionModelImporting.value) return
+  const target = captionPickModel.value
+  if (!target || !target.id) return
   captionModelError.value = ''
   captionModelBusy.value = true
   bindCaptionModelEvents()
   try {
-    const result = await window.voxnote.captions.importModel(captionTarget.value.id)
+    const result = await window.voxnote.captions.scanManualModel(target.id)
+    if (result && result.status) captionModel.value = result.status
+    if (result && result.ok === false) {
+      captionModelError.value = result.error || '本地模型目录中没有找到可导入的模型文件'
+      captionManualOpen.value = true
+      return
+    }
+    if (result && result.ok) await finishCaptionModelSetup(target.id)
+  } catch (e) {
+    captionModelError.value = (e && e.message) || '扫描导入失败'
+    captionManualOpen.value = true
+  } finally {
+    captionModelBusy.value = false
+  }
+}
+
+/* 选择其他位置的已下载模型文件（.gguf 单文件，或整包 .zip）导入；导入完成自动写回偏好并开启字幕 */
+async function importCaptionModel() {
+  if (!window.voxnote || !window.voxnote.captions || captionModelBusy.value) return
+  const target = captionPickModel.value
+  if (!target || !target.id) return
+  captionModelError.value = ''
+  captionModelBusy.value = true
+  bindCaptionModelEvents()
+  try {
+    const result = await window.voxnote.captions.importModel(target.id)
     if (!result || result.canceled) return
     if (result.status) captionModel.value = result.status
     if (result.ok === false) captionModelError.value = result.error || '导入失败'
+    else if (result.ok) await finishCaptionModelSetup(target.id)
   } catch (e) {
     captionModelError.value = (e && e.message) || '导入失败'
   } finally {
     captionModelBusy.value = false
+  }
+}
+
+/* 首次参会模型引导弹窗完成 / 关闭：完成且此前想开启字幕时，自动加载模型并开启实时字幕 */
+function handleAsrSetupDone(payload) {
+  if (payload && payload.status) captionModel.value = payload.status
+  else refreshCaptionModel()
+  if (isHost.value && pendingCaptionAfterSetup && meeting.value) {
+    pendingCaptionAfterSetup = false
+    captions.value = true
+    nextTick(() => startCaptionFeed())
+  } else {
+    pendingCaptionAfterSetup = false
+    if (isHost.value) showToast({ message: '语音识别模型已启用，可随时用字幕开关开启', tone: 'success' })
+  }
+  if (isHost.value) publishCaptionsState()
+}
+
+function handleAsrSetupDismiss() {
+  if (pendingCaptionAfterSetup) {
+    pendingCaptionAfterSetup = false
+    captions.value = false
+    if (isHost.value) publishCaptionsState()
   }
 }
 
@@ -2150,6 +2597,7 @@ function applyCaptionDraft(item) {
   if (item.pid && item.pid !== localUserId) upsertRemote(item.pid)
   const id = `draft-${item.draftId}`
   activeDrafts.set(item.draftId, { id, pid: item.pid, seq })
+  noteNewSubs(1)
   subs.value = subs.value.concat([{ id, pid: item.pid, t: item.t, text: item.text, draft: true }]).slice(-40)
   scrollSubs()
 }
@@ -2170,8 +2618,7 @@ function applyHostCaptionsState(on) {
   if (on === captions.value) return
   captions.value = on
   if (on) {
-    subsPinned = true
-    scrollSubs(true)
+    jumpToLatest()
   } else {
     for (const info of activeDrafts.values()) {
       subs.value = subs.value.filter((sub) => sub.id !== info.id)
@@ -2511,21 +2958,16 @@ async function stopCaptionFeed() {
 async function setCaptions(next) {
   next = Boolean(next)
   captions.value = next
-  if (next) {
-    subsPinned = true
-    scrollSubs(true)
-  }
+  if (next) jumpToLatest()
   if (!window.voxnote || !window.voxnote.captions) return
   if (!isHost.value) return
   if (next) {
     const status = await window.voxnote.captions.modelStatus().catch(() => null)
     if (status) captionModel.value = status
     if (!status || !captionTarget.value.installed) {
-      /* 首次开启/模型已被删除：先引导下载，下载完成后自动开启字幕 */
+      /* 首次开启/模型已被删除：先引导选择并下载模型，完成后自动开启字幕 */
       captions.value = false
-      captionModelError.value = ''
-      captionModelProgress.value = null
-      captionModelOpen.value = true
+      openCaptionModelDialog()
       publishCaptionsState()
       return
     }
@@ -2638,18 +3080,68 @@ function reportEvent(type, body) {
   API.reportEvent(current.id, { pid: localUserId, t: elapsed.value, type, body }).catch(() => {})
 }
 
-/* 主持人心跳：服务端 60 秒收不到就判掉线并结束会议 */
+/* 主持人心跳：桌面端交给主进程独立上报（不受渲染层卡顿 / 后台请求挂起影响）；
+ * 浏览器端退回渲染层定时请求，服务端连续收不到才会先提示重连、超时再结束会议 */
+function startRendererHeartbeat(id) {
+  diagLog('heartbeat_mode', { meetingId: id, mode: 'renderer' })
+  API.heartbeat(id).catch((e) => diagLog('heartbeat_renderer_fail', { meetingId: id, error: String((e && e.message) || e).slice(0, 160) }))
+  heartbeatTimer = setInterval(
+    () =>
+      API.heartbeat(id).catch((e) =>
+        diagLog('heartbeat_renderer_fail', { meetingId: id, error: String((e && e.message) || e).slice(0, 160) })
+      ),
+    15000
+  )
+}
+
 function startHeartbeat() {
   stopHeartbeat()
   const id = meeting.value && meeting.value.id
   if (!id || !isHost.value) return
-  API.heartbeat(id).catch(() => {})
-  heartbeatTimer = setInterval(() => API.heartbeat(id).catch(() => {}), 20000)
+  const bridge = window.voxnote && window.voxnote.meeting
+  const token = authToken()
+  if (bridge && typeof bridge.startHeartbeat === 'function' && token) {
+    diagLog('heartbeat_mode', { meetingId: id, mode: 'main' })
+    const fallback = () => {
+      if (meeting.value && meeting.value.id === id && isHost.value && !heartbeatTimer) {
+        diagLog('heartbeat_main_fallback', { meetingId: id })
+        startRendererHeartbeat(id)
+      }
+    }
+    bridge
+      .startHeartbeat({ meetingId: id, baseUrl: API_BASE, token })
+      .then((res) => {
+        if (!res || res.ok === false) fallback()
+      })
+      .catch(fallback)
+    return
+  }
+  startRendererHeartbeat(id)
 }
 
 function stopHeartbeat() {
   if (heartbeatTimer) clearInterval(heartbeatTimer)
   heartbeatTimer = null
+  const bridge = window.voxnote && window.voxnote.meeting
+  if (bridge && typeof bridge.stopHeartbeat === 'function') {
+    bridge.stopHeartbeat().catch(() => {})
+  }
+}
+
+/* 渲染层诊断事件：写入客户端 logs/client.log，不阻塞会议流程 */
+function diagLog(event, fields = {}) {
+  const bridge = window.voxnote && window.voxnote.diag
+  if (bridge && typeof bridge.log === 'function') {
+    try {
+      bridge.log(event, fields)
+    } catch (e) {
+      /* 诊断日志失败忽略 */
+    }
+  }
+}
+
+function currentRole() {
+  return isHost.value ? 'host' : 'member'
 }
 
 /* 主持人管理：静音 / 移出，被操作端通过事件流收到通知 */
@@ -2663,15 +3155,43 @@ async function manageMember(person, action) {
 }
 
 function handleOffline() {
+  diagLog('network_offline', { meetingId: (meeting.value && meeting.value.id) || '', role: currentRole() })
   beginReconnect()
 }
 
 /* 网络恢复：先续传录音分片，重连状态交给 SDK 自己回调 */
 function handleOnline() {
+  diagLog('network_online', { meetingId: (meeting.value && meeting.value.id) || '', role: currentRole() })
   resumeUploads()
+  /* 网络恢复后立刻补拉字幕并检查 SSE 长连接是否还活着 */
+  resumeSubtitleSync('network_online')
+}
+
+function handleVisibilityDiag() {
+  diagLog('visibility_change', {
+    visibility: document.visibilityState,
+    meetingId: (meeting.value && meeting.value.id) || '',
+    role: currentRole()
+  })
+  if (document.visibilityState === 'visible') resumeSubtitleSync('visibility_visible')
+}
+
+function handleFocusDiag() {
+  diagLog('window_focus', { meetingId: (meeting.value && meeting.value.id) || '' })
+  resumeSubtitleSync('window_focus')
+}
+
+function handleBlurDiag() {
+  diagLog('window_blur', { meetingId: (meeting.value && meeting.value.id) || '' })
+}
+
+function handlePageHideDiag() {
+  diagLog('page_hide', { meetingId: (meeting.value && meeting.value.id) || '', role: currentRole() })
 }
 
 function teardown() {
+  const leavingId = (meeting.value && meeting.value.id) || ''
+  if (leavingId) diagLog('meeting_teardown', { meetingId: leavingId, role: currentRole() })
   /* 先解除「会议进行中」标记：离场后自己的跳转不会被路由守卫再拦一次 */
   leaveLiveRoom()
   stopDesktopShell()
@@ -2689,6 +3209,7 @@ function teardown() {
   reconnectTimer = null
   reconnectStartedAt = 0
   reconnectAttempt = 0
+  hostReconnecting.value = false
   captionModelOpen.value = false
   stopCaptionTaps()
   remoteTimers.forEach((timer) => clearTimeout(timer))
@@ -2724,6 +3245,7 @@ async function finishRecording() {
 async function leaveMeeting(target = '/') {
   leaveOpen.value = false
   const current = meeting.value
+  diagLog('meeting_leave_click', { meetingId: (current && current.id) || '', role: currentRole() })
   await finishRecording()
   teardown()
   armedMeeting.clear()
@@ -2733,9 +3255,88 @@ async function leaveMeeting(target = '/') {
 }
 
 /* 结束会议：主持人收尾，会议进入已完成状态 */
+/* 主持人会中退出程序：主进程先发 window:quit-requested，这里把会议正常结束（/end + 排队会后识别），
+ * 再回传 confirmQuit 让主进程真正退出；即使收尾超时，主进程也会在 10 秒后兜底退出 */
+async function handleQuitRequested() {
+  const current = meeting.value
+  leaveOpen.value = false
+  diagLog('quit_requested', { meetingId: (current && current.id) || '', role: currentRole() })
+  try {
+    if (current && isHost.value) {
+      /* 先通知服务端正常结束，避免掉线巡检在收尾期间误判；尾片仍可在结束后补传 */
+      const endTask = API.endMeeting(current.id, elapsed.value).catch((e) => {
+        diagLog('quit_end_failed', { meetingId: current.id, error: String((e && e.message) || e).slice(0, 160) })
+      })
+      await finishRecording()
+      await endTask
+      await API.rerunAsr(current.id).catch(() => {})
+      diagLog('quit_end_sent', { meetingId: current.id })
+    } else if (current) {
+      await finishRecording()
+    }
+  } catch (e) {
+    /* 收尾失败不阻塞退出，主进程兜底会按时关闭 */
+  }
+  teardown()
+  if (current) {
+    armedMeeting.clear()
+    activeMeeting.set(current.id)
+  }
+  const bridge = window.voxnote && window.voxnote.window
+  if (bridge && typeof bridge.confirmQuit === 'function') {
+    await bridge.confirmQuit().catch(() => {})
+  }
+}
+
+async function loadEndPostModels() {
+  if (!window.voxnote || !window.voxnote.captions || !window.voxnote.captions.modelStatus) return
+  endPostLoading.value = true
+  try {
+    const status = await window.voxnote.captions.modelStatus()
+    if (status) {
+      endPostStatus.value = status
+      endPostChoice.value = status.postModelId || 'auto'
+      captionModel.value = status
+    }
+  } catch (e) {
+    /* 读取失败时保留原有偏好，不阻塞结束会议 */
+  } finally {
+    endPostLoading.value = false
+  }
+}
+
+async function applyEndPostChoice() {
+  if (!isHost.value || !window.voxnote || !window.voxnote.captions || !window.voxnote.captions.selectModel) return
+  const current = endPostStatus.value
+  const choice = endPostChoice.value || 'auto'
+  if (!current || current.postModelId === choice) return
+  if (choice !== 'auto') {
+    const model = (current.models || []).find((item) => item.id === choice)
+    if (!model || !model.installed) return
+  }
+  try {
+    const status = await window.voxnote.captions.selectModel({ postModelId: choice })
+    if (status) {
+      endPostStatus.value = status
+      captionModel.value = status
+    }
+  } catch (e) {
+    showToast({ message: `会后识别模型切换失败：${(e && e.message) || e}`, tone: 'warning' })
+  }
+}
+
+watch(leaveOpen, (open) => {
+  if (!open || !isHost.value) return
+  endPostStatus.value = null
+  loadEndPostModels()
+})
+
 async function endMeeting() {
   leaveOpen.value = false
   const current = meeting.value
+  diagLog('meeting_end_click', { meetingId: (current && current.id) || '', role: currentRole() })
+  /* 结束前把用户在确认弹窗里选择的会后识别模型写回本机偏好 */
+  await applyEndPostChoice()
   await finishRecording()
   teardown()
   armedMeeting.clear()
@@ -2745,6 +3346,7 @@ async function endMeeting() {
   }
   try {
     await API.endMeeting(current.id, elapsed.value)
+    diagLog('meeting_end_sent', { meetingId: current.id, durationSec: elapsed.value })
     /* 录音资产都在服务端，结束后直接把会后识别任务排上，由主持人这台设备领任务 */
     try {
       await API.rerunAsr(current.id)
@@ -2756,13 +3358,14 @@ async function endMeeting() {
       showToast({
         message: postReady
           ? '会议已结束，会后识别已排队'
-          : '会议已结束；尚未安装会后识别模型，请到「设置 → 语音识别模型」导入后自动继续',
+          : '会议已结束；尚未安装会后识别模型，请到「设置 → 语音识别模型」下载后自动继续',
         tone: postReady ? 'success' : 'warning'
       })
     } catch (e) {
       showToast({ message: '会议已结束，录音与文字稿已保存', tone: 'success' })
     }
   } catch (e) {
+    diagLog('meeting_end_failed', { meetingId: current.id, error: String((e && e.message) || e).slice(0, 160) })
     showToast({ message: `结束会议失败：${e.message}`, tone: 'error' })
   }
   activeMeeting.set(current.id)
@@ -2788,6 +3391,10 @@ onMounted(() => {
   ]
   window.addEventListener('offline', handleOffline)
   window.addEventListener('online', handleOnline)
+  document.addEventListener('visibilitychange', handleVisibilityDiag)
+  window.addEventListener('focus', handleFocusDiag)
+  window.addEventListener('blur', handleBlurDiag)
+  window.addEventListener('pagehide', handlePageHideDiag)
   if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
     navigator.mediaDevices.addEventListener('devicechange', scheduleDeviceRefresh)
   }
@@ -2800,6 +3407,10 @@ onBeforeUnmount(() => {
   timers = []
   window.removeEventListener('offline', handleOffline)
   window.removeEventListener('online', handleOnline)
+  document.removeEventListener('visibilitychange', handleVisibilityDiag)
+  window.removeEventListener('focus', handleFocusDiag)
+  window.removeEventListener('blur', handleBlurDiag)
+  window.removeEventListener('pagehide', handlePageHideDiag)
   if (navigator.mediaDevices && navigator.mediaDevices.removeEventListener) {
     navigator.mediaDevices.removeEventListener('devicechange', scheduleDeviceRefresh)
   }
@@ -2824,6 +3435,9 @@ onBeforeUnmount(() => {
     :meta="meta"
   >
     <template #actions>
+      <FpTag v-if="meeting && hostReconnecting && !isHost" type="warning" size="md">
+        主持人网络重连中…
+      </FpTag>
       <FpTag
         v-if="meeting && recordingOn"
         :type="isHost && recordingPaused ? 'warning' : 'danger'"
@@ -2908,7 +3522,7 @@ onBeforeUnmount(() => {
           :style="{ animationDelay: `${index * 0.035}s` }"
         >
           <div class="tile-top">
-            <div class="avatar" :style="{ '--c': p.c }">{{ p.name.charAt(0) }}</div>
+            <UserAvatar :name="p.name" :src="p.avatar" :color="p.c" />
             <div class="tile-id">
               <strong>{{ p.name }}</strong>
               <span>{{ p.role }}</span>
@@ -2957,21 +3571,45 @@ onBeforeUnmount(() => {
           ref="subListRef"
           class="subs-list"
           :class="`pos-${captionPos}`"
+          data-bubble-style="default"
           :style="{ fontSize: `${captionSize}px` }"
           @scroll.passive="onSubsScroll"
         >
           <template v-if="captions">
-            <div v-for="item in subs" :key="item.id" class="sub-item">
-              <div class="avatar" :style="{ '--c': pById(item.pid).c }">
-                {{ pById(item.pid).name.charAt(0) }}
-              </div>
-              <div>
+            <div
+              v-for="item in subs"
+              :key="item.id"
+              class="sub-row"
+              :class="{ self: isSelfSub(item), draft: item.draft }"
+            >
+              <UserAvatar
+                v-if="!isSelfSub(item)"
+                class="sub-avatar"
+                size="sm"
+                :name="pById(item.pid).name"
+                :src="pById(item.pid).avatar"
+                :color="pById(item.pid).c"
+              />
+              <div class="sub-body">
                 <div class="sub-meta">
-                  <strong>{{ pById(item.pid).name }}</strong>
+                  <strong>{{ isSelfSub(item) ? '我' : pById(item.pid).name }}</strong>
                   <time>{{ fmtTime(item.t) }}</time>
                 </div>
-                <div class="sub-text" :class="{ draft: item.draft }">{{ item.text }}</div>
+                <div class="sub-bubble">
+                  <span class="sub-bubble-text">{{ item.text }}</span>
+                  <span v-if="item.draft" class="sub-typing" aria-label="识别中">
+                    <i /><i /><i />
+                  </span>
+                </div>
               </div>
+              <UserAvatar
+                v-if="isSelfSub(item)"
+                class="sub-avatar"
+                size="sm"
+                :name="pById(item.pid).name"
+                :src="pById(item.pid).avatar"
+                :color="pById(item.pid).c"
+              />
             </div>
             <FpEmpty
               v-if="!subs.length"
@@ -2982,9 +3620,21 @@ onBeforeUnmount(() => {
           <FpEmpty v-else description="字幕已关闭" :image-size="64" />
         </div>
 
-        <div v-else class="subs-list">
+        <Transition name="subs-jump">
+          <button
+            v-if="tab === 'subs' && captions && subsFollowPaused"
+            type="button"
+            class="subs-jump"
+            @click="jumpToLatest"
+          >
+            <Icon name="chevron-down" :size="14" />
+            <span>{{ subsUnread > 0 ? `${subsUnread} 条新字幕` : '回到最新' }}</span>
+          </button>
+        </Transition>
+
+        <div v-if="tab !== 'subs'" class="subs-list">
           <div v-for="item in participants" :key="item.id" class="member-row">
-            <div class="avatar sm" :style="{ '--c': item.c }">{{ item.name.charAt(0) }}</div>
+            <UserAvatar size="sm" :name="item.name" :src="item.avatar" :color="item.c" />
             <div class="member-id">
               <strong>{{ item.name }}</strong>
               <span>{{ item.role }}</span>
@@ -3071,7 +3721,7 @@ onBeforeUnmount(() => {
             recording
               ? (recordingPaused
                   ? `录音已暂停 · ${trackStats.live} 路音轨${trackStats.pending ? ` · 待传 ${trackStats.pending}` : ''}`
-                  : `录音中 · ${trackStats.live} 路音轨${trackStats.pending ? ` · 待传 ${trackStats.pending}` : ''}${trackStats.silent ? ` · 静音跳过 ${trackStats.silent}` : ''}`)
+                  : `录音中 · ${trackStats.live} 路音轨${trackStats.pending ? ` · 待传 ${trackStats.pending}` : ''}`)
               : '录音已停止 · 参会者仍可继续'
           }}
         </span>
@@ -3175,11 +3825,62 @@ onBeforeUnmount(() => {
       <h3 class="modal-title">{{ isHost ? '结束这场会议？' : '离开会议？' }}</h3>
     </template>
     <p v-if="isHost" class="modal-note">
-      结束会议会停止录音与字幕，所有参会者一起退出。
+      结束会议会停止录音与字幕，所有参会者一起退出。结束后会由这台电脑执行会后识别。
     </p>
     <p v-else class="modal-note">
       离开后会议继续进行，可以用会议号重新加入。
     </p>
+    <div v-if="isHost" class="end-post">
+      <div class="end-post-head">
+        <span>会后识别模型</span>
+        <em>由本机识别录音，可自行选择模型</em>
+      </div>
+      <div v-if="endPostLoading && !endPostStatus" class="end-post-loading">正在读取本机模型…</div>
+      <div v-else-if="endPostStatus" class="end-post-options">
+        <button
+          type="button"
+          class="end-post-option"
+          :class="{ active: endPostChoice === 'auto' }"
+          @click="endPostChoice = 'auto'"
+        >
+          <span class="end-post-radio" aria-hidden="true" />
+          <span class="end-post-option-main">
+            <span class="end-post-option-title">
+              <strong>自动选择</strong>
+              <FpTag size="sm" type="primary">推荐</FpTag>
+            </span>
+            <span class="end-post-option-desc">
+              按电脑硬件自动选择：可用 GPU 且内存充足时优先 1.7B，否则 0.6B
+            </span>
+          </span>
+        </button>
+        <button
+          v-for="model in endPostModels"
+          :key="`end-post-${model.id}`"
+          type="button"
+          class="end-post-option"
+          :class="{ active: endPostChoice === model.id }"
+          :disabled="!model.installed"
+          @click="endPostChoice = model.id"
+        >
+          <span class="end-post-radio" aria-hidden="true" />
+          <span class="end-post-option-main">
+            <span class="end-post-option-title">
+              <strong>{{ model.displayName }}</strong>
+              <FpTag size="sm" :type="model.installed ? 'success' : undefined">
+                {{ model.installed ? '已安装' : '未安装' }}
+              </FpTag>
+            </span>
+            <span class="end-post-option-desc">
+              {{ model.id.includes('1.7') ? '识别更准确，耗时更长' : '速度快、占用低' }}
+            </span>
+          </span>
+        </button>
+      </div>
+      <p v-if="endPostStatus && !endPostHasInstalled" class="end-post-tip">
+        本机还没有可用的会后识别模型；可先用「自动选择」结束会议，再到「设置 → 语音识别模型」下载，任务会自动继续。
+      </p>
+    </div>
     <template #footer>
       <FpButton variant="ghost" @click="leaveOpen = false">取消</FpButton>
       <FpButton v-if="isHost" variant="glass" @click="leaveMeeting">暂时离开</FpButton>
@@ -3189,33 +3890,148 @@ onBeforeUnmount(() => {
     </template>
   </FpModal>
 
-  <FpModal v-model:visible="captionModelOpen" title="导入语音识别模型">
+  <FpModal
+    v-model:visible="captionModelOpen"
+    :before-close="handleCaptionModalBeforeClose"
+    title="下载语音识别模型"
+  >
     <template #header>
-      <h3 class="modal-title">开启实时字幕需要先导入语音识别模型</h3>
+      <h3 class="modal-title">开启实时字幕前选择语音识别模型</h3>
     </template>
     <p class="modal-note">
-      实时字幕由主持人电脑上的本地模型 {{ captionTarget.displayName }} 识别，所有参会者都能实时看到带发言人姓名的字幕。
-      模型文件约 {{ formatModelSize(captionTarget.sizeBytes || 850423456) }}（{{ captionTarget.fileName || 'Qwen3-ASR-0.6B-Q8_0.gguf' }}）。
-      应用不内置模型：请复制下面任一地址到浏览器下载（推荐第一个国内加速地址），下载后点「选择模型文件」导入，应用会自动校验并放到模型目录，导入成功后自动开启字幕。
-      如需更高精度的 Qwen3-ASR-1.7B，可在「设置 → 语音识别模型」导入并设为实时字幕模型。
+      实时字幕由主持人电脑上的本地模型识别，所有参会者都能实时看到带发言人头像与姓名的气泡字幕。
+      请在下方选择会议中要使用的模型：0.6B 响应更快、适合实时字幕；1.7B 识别更准、占用更高。
+      点击主按钮后，应用会自动下载到本地模型目录、校验大小与 SHA-256 并安装，完成后自动加载模型并开启字幕；
+      网络不稳定时，可展开「手动下载」，把下载好的文件放到应用本地模型目录后扫描导入。
     </p>
-    <AsrModelSources :sources="captionTarget.sources || []" />
+    <div class="caption-model-choice">
+      <div class="caption-model-choice-label">会议中 · 实时字幕模型</div>
+      <div class="caption-model-options">
+        <button
+          v-for="model in captionModels"
+          :key="`caption-pick-${model.id}`"
+          type="button"
+          class="caption-model-option"
+          :class="{ active: captionPickModel.id === model.id }"
+          :disabled="captionModelImporting || captionModelBusy"
+          @click="chooseCaptionModel(model.id)"
+        >
+          <span class="caption-model-radio" aria-hidden="true" />
+          <span class="caption-model-option-main">
+            <span class="caption-model-option-title">
+              <strong>{{ model.displayName }}</strong>
+              <FpTag v-if="model.id === 'qwen3-asr-0.6b'" size="sm" type="primary">推荐实时字幕</FpTag>
+              <FpTag size="sm" :type="model.installed ? 'success' : 'warning'">
+                {{ model.installed ? '已安装' : `约 ${formatModelSize(model.sizeBytes)}` }}
+              </FpTag>
+            </span>
+            <span class="caption-model-option-desc">
+              {{ model.id.includes('1.7') ? '识别更准确，占用内存 / 显存更高' : '响应更快、占用更低' }}
+            </span>
+          </span>
+        </button>
+      </div>
+      <div class="caption-model-choice-hint">
+        {{ captionPickModel.displayName }} · 约 {{ formatModelSize(captionPickModel.sizeBytes || 850423456) }}
+        （{{ captionPickModel.fileName || 'Qwen3-ASR-0.6B-Q8_0.gguf' }}）
+        <template v-if="captionPickModel.installed"> · 已安装，点击下方按钮直接启用</template>
+      </div>
+    </div>
     <div v-if="captionModelImporting" class="caption-model-progress">
       <div class="update-progress-track">
         <div class="update-progress-bar" :style="{ width: `${captionModelPercent}%` }" />
       </div>
       <div class="update-progress-text">{{ captionModelStatusText }}</div>
     </div>
-    <p v-if="captionModelError || (captionModelProgress && captionModelProgress.phase === 'failed')" class="caption-model-error">
+    <FpAlert
+      v-if="captionModelError || (captionModelProgress && captionModelProgress.phase === 'failed')"
+      :key="captionModelError || captionModelProgress.message"
+      class="caption-model-error-banner"
+      type="error"
+      title="模型下载失败"
+      closable
+      @close="dismissCaptionModelError"
+    >
       {{ captionModelError || captionModelProgress.message }}
-    </p>
+    </FpAlert>
+
+    <div v-if="captionManualOpen" class="caption-model-manual">
+      <FpAlert type="info" title="手动下载兜底">
+        在下方地址任选一个下载模型，把下载好的 .gguf 或整包 .zip 放到应用的本地模型目录，再点「扫描并导入」。
+        该目录位于应用数据目录下，清理浏览器下载目录不会影响它。
+      </FpAlert>
+      <div class="caption-model-path">
+        <div class="caption-model-path-copy">
+          <span>应用本地模型目录</span>
+          <code>{{ captionPickModel.manualDir || captionModel.manualDir || '正在读取路径…' }}</code>
+        </div>
+        <div class="caption-model-path-actions">
+          <FpButton size="sm" variant="glass" @click="openCaptionModelFolder">
+            <Icon name="folder" :size="14" />打开目录
+          </FpButton>
+          <FpButton size="sm" variant="glass" @click="copyCaptionModelDir">
+            <Icon name="copy" :size="14" />复制路径
+          </FpButton>
+        </div>
+      </div>
+      <AsrModelSources :sources="captionPickModel.sources || []" />
+      <div class="caption-model-manual-actions">
+        <FpButton size="sm" variant="primary" :loading="captionModelBusy && !captionModelImporting" :disabled="captionModelImporting" @click="scanCaptionManual">
+          <Icon name="search" :size="14" />扫描并导入
+        </FpButton>
+        <FpButton size="sm" variant="ghost" :disabled="captionModelImporting" @click="importCaptionModel">
+          <Icon name="upload" :size="14" />选择其他位置文件
+        </FpButton>
+      </div>
+    </div>
+    <button
+      v-else
+      type="button"
+      class="caption-model-manual-toggle"
+      @click="captionManualOpen = true"
+    >
+      <Icon name="folder" :size="13" />网络有问题？切换为手动下载
+    </button>
+
     <template #footer>
-      <FpButton variant="ghost" @click="captionModelOpen = false">暂不开启</FpButton>
-      <FpButton variant="primary" :loading="captionModelImporting || captionModelBusy" @click="importCaptionModel">
-        <Icon name="upload" :size="15" />选择模型文件并开启
+      <FpButton
+        variant="ghost"
+        :disabled="captionModelImporting || captionModelBusy"
+        @click="captionModelOpen = false"
+      >
+        暂不开启
+      </FpButton>
+      <FpButton v-if="captionModelDownloading" variant="ghost" @click="cancelCaptionDownload">
+        <Icon name="x" :size="15" />取消下载
+      </FpButton>
+      <FpButton
+        variant="primary"
+        :loading="captionModelImporting || captionModelBusy"
+        :disabled="captionModelImporting || captionModelBusy"
+        @click="downloadCaptionModel"
+      >
+        <Icon v-if="!captionModelImporting && !captionModelBusy" name="download" :size="15" />
+        {{
+          captionModelDownloading
+            ? '正在下载模型…'
+            : captionModelImporting
+              ? '正在校验并安装…'
+              : captionPickModel.installed
+                ? `使用 ${captionPickModel.displayName} 并开启`
+                : '下载模型并开启'
+        }}
       </FpButton>
     </template>
   </FpModal>
+
+  <AsrSetupModal
+    v-model:visible="asrSetupOpen"
+    :context="asrSetupContext"
+    :preset-caption-id="captionTarget.id"
+    :preset-post-id="(captionModel && captionModel.postModelId) || 'auto'"
+    @done="handleAsrSetupDone"
+    @dismiss="handleAsrSetupDismiss"
+  />
 </template>
 
 <style scoped>
@@ -3319,7 +4135,7 @@ onBeforeUnmount(() => {
 .caption-model-progress .update-progress-bar {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #0a84ff, #5ac8fa);
+  background: var(--accent-grad, linear-gradient(90deg, #0a84ff, #5ac8fa));
   transition: width 0.2s ease;
 }
 .caption-model-progress .update-progress-text {
@@ -3329,11 +4145,294 @@ onBeforeUnmount(() => {
   color: var(--color-text-secondary, #666);
   word-break: break-word;
 }
-.caption-model-error {
+.caption-model-error-banner {
   margin: 10px 0 0;
-  font-size: 12px;
+}
+.caption-model-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.caption-model-choice-label {
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--color-text-secondary);
+}
+.caption-model-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.caption-model-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--glass-bg-input);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.16s ease,
+    background-color 0.16s ease,
+    box-shadow 0.16s ease;
+}
+.caption-model-option:hover:not(:disabled) {
+  border-color: var(--color-border-strong);
+  background: var(--surface-3);
+}
+.caption-model-option.active {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  box-shadow: 0 0 0 1px var(--color-accent-soft);
+}
+.caption-model-option:disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+.caption-model-radio {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  display: grid;
+  place-items: center;
+  border: 1.5px solid var(--color-border-strong);
+  border-radius: 50%;
+}
+.caption-model-option.active .caption-model-radio {
+  border-color: var(--color-accent);
+}
+.caption-model-option.active .caption-model-radio::after {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--color-accent);
+}
+.caption-model-option-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.caption-model-option-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.caption-model-option-title strong {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--color-text-primary);
+  line-height: 1.4;
+}
+.caption-model-option-desc {
+  font-size: 11px;
   line-height: 1.5;
-  color: #c0392b;
+  color: var(--color-text-tertiary);
+}
+.caption-model-choice-hint {
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--color-text-tertiary);
   word-break: break-word;
+}
+.end-post {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 12px;
+  padding: 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--glass-bg-input);
+}
+.end-post-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.end-post-head span {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--color-text-primary);
+}
+.end-post-head em {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+}
+.end-post-loading {
+  padding: 8px 0;
+  font-size: 11.5px;
+  color: var(--color-text-tertiary);
+}
+.end-post-options {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+.end-post-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--glass-bg-input);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.16s ease,
+    background-color 0.16s ease;
+}
+.end-post-option:hover:not(:disabled) {
+  border-color: var(--color-border-strong);
+  background: var(--surface-3);
+}
+.end-post-option.active {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+}
+.end-post-option:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.end-post-radio {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  margin-top: 2px;
+  display: grid;
+  place-items: center;
+  border: 1.5px solid var(--color-border-strong);
+  border-radius: 50%;
+}
+.end-post-option.active .end-post-radio {
+  border-color: var(--color-accent);
+}
+.end-post-option.active .end-post-radio::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-accent);
+}
+.end-post-option-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.end-post-option-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.end-post-option-title strong {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--color-text-primary);
+}
+.end-post-option-desc {
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--color-text-tertiary);
+}
+.end-post-tip {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--color-warning, #b25000);
+}
+.caption-model-manual-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 10px;
+  padding: 4px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--color-accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 180ms ease;
+}
+.caption-model-manual-toggle:hover {
+  opacity: 0.78;
+}
+.caption-model-manual {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--color-border);
+  background: var(--glass-bg-input);
+  max-height: 320px;
+  overflow-y: auto;
+  animation: caption-manual-in 240ms var(--motion-spring) var(--ease-snap) both;
+}
+@keyframes caption-manual-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+.caption-model-manual :deep(.fp-alert) {
+  margin: 0;
+}
+.caption-model-path {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px dashed var(--color-border-strong);
+  background: var(--surface-3);
+}
+.caption-model-path-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.caption-model-path-copy span {
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+}
+.caption-model-path-copy code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+  word-break: break-all;
+}
+.caption-model-path-actions,
+.caption-model-manual-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 </style>

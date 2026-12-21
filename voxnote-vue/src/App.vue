@@ -6,6 +6,7 @@ import WindowChrome from './components/WindowChrome.vue'
 import UpdateNotifier from './components/UpdateNotifier.vue'
 import WhatsNew from './components/WhatsNew.vue'
 import { startAsrWorker, stopAsrWorker } from './data/asrWorker'
+import { isLoggedIn, refreshUser } from './data/auth'
 
 const route = useRoute()
 const bare = computed(() => route.meta.bare === true)
@@ -29,6 +30,8 @@ function syncWorker() {
 onMounted(() => {
   syncFloatClass()
   syncWorker()
+  /* 登录后静默同步最新资料：换设备改过的头像 / 昵称也能及时生效 */
+  if (!isFloat.value && isLoggedIn()) refreshUser().catch(() => {})
 })
 watch(
   () => route.name,
