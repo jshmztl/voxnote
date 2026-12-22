@@ -82,6 +82,23 @@ function handleWindow(channel, action) {
 
 /* 最近一次 update:check 确认的安装包信息；update:install 只允许安装这里记录的地址 */
 let pendingUpdate = null
+/* 同一时间只允许一个检查更新任务、一个下载安装任务：
+ * 启动自动检查与设置页手动检查并发时共用同一份结果，避免重复请求，
+ * 两个入口同时点安装时复用同一个下载任务，避免并行下载同一文件互相覆盖 */
+let updateCheckTask = null
+let updateInstallTask = null
+
+function sendUpdateEvent(channel, payload) {
+  for (const win of BrowserWindow.getAllWindows()) {
+    try {
+      if (!win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
+        win.webContents.send(channel, payload)
+      }
+    } catch {
+      /* 窗口关闭后忽略 */
+    }
+  }
+}
 
 /* 流式计算文件 SHA-256（安装包百兆级，不整包读入内存） */
 async function sha256File(filePath) {
@@ -514,52 +531,48 @@ export function registerIpc() {
   ipcMain.handle('media:status', () => getMediaStatus())
 
   /* 检查更新：并发读取 CNB / GitHub / Cloudflare 下载代理 / 自建接口服务的 update.json，取版本最高者（同版本优先 CNB）；
-   * 结果里的 url / sha256 / 候选下载源缓存为 pendingUpdate，下面的安装只认这一份记录 */
-  ipcMain.handle('update:check', async (event, baseUrl) => {
-    const sender = event.sender
-    const result = await resolveUpdate({
-      current: app.getVersion(),
-      baseUrl,
-      repo: process.env.VOXNOTE_UPDATE_REPO || UPDATE_REPO,
-      cdnBase: process.env.VOXNOTE_UPDATE_CDN || UPDATE_CDN_BASE,
-      cnbRepo: process.env.VOXNOTE_UPDATE_CNB || UPDATE_CNB_REPO,
-      fetchImpl: updateFetch,
-      onProgress: (payload) => {
-        try {
-          if (sender && !sender.isDestroyed()) sender.send('update:check-progress', payload)
-        } catch {
-          /* 窗口关闭后忽略 */
-        }
-      }
+   * 结果里的 url / sha256 / 候选下载源缓存为 pendingUpdate，下面的安装只认这一份记录。
+   * 同一时间只跑一个检查任务：自动检查与设置页手动检查并发时共用同一次请求与结果 */
+  ipcMain.handle('update:check', (_event, baseUrl) => {
+    if (updateCheckTask) return updateCheckTask
+    updateCheckTask = (async () => {
+      const result = await resolveUpdate({
+        current: app.getVersion(),
+        baseUrl,
+        repo: process.env.VOXNOTE_UPDATE_REPO || UPDATE_REPO,
+        cdnBase: process.env.VOXNOTE_UPDATE_CDN || UPDATE_CDN_BASE,
+        cnbRepo: process.env.VOXNOTE_UPDATE_CNB || UPDATE_CNB_REPO,
+        fetchImpl: updateFetch,
+        onProgress: (payload) => sendUpdateEvent('update:check-progress', payload)
+      })
+      /* url / sha256 / 候选下载源都缓存在主进程，安装时只认这一份记录 */
+      pendingUpdate = result.available
+        ? { url: result.url, sha256: result.sha256, version: result.version, candidates: result.mirrors || [result.url] }
+        : null
+      return result
+    })().finally(() => {
+      updateCheckTask = null
     })
-    /* url / sha256 / 候选下载源都缓存在主进程，安装时只认这一份记录 */
-    pendingUpdate = result.available
-      ? { url: result.url, sha256: result.sha256, version: result.version, candidates: result.mirrors || [result.url] }
-      : null
-    return result
+    return updateCheckTask
   })
 
   /* 下载安装包：先探测所有候选源（CNB 探测成功时优先，其余按测速排序：GitHub / Cloudflare 代理），逐个尝试并在每个源下载后校验 SHA-256，
-   * 校验通过才交给系统安装；全程通过 update:progress 向设置页推送阶段、进度与速度；全部失败时删除临时文件并报错 */
-  ipcMain.handle('update:install', async (event, url) => {
-    const target = String(url || '')
-    if (!/^https?:/i.test(target)) throw new Error('安装包地址不合法')
-    const pending = pendingUpdate
-    if (!pending || pending.url !== target) throw new Error('安装地址与最近一次检查更新结果不一致，请重新检查更新')
-    if (!/^[0-9a-f]{64}$/.test(pending.sha256 || '')) throw new Error('更新信息缺少安装包校验值（sha256），已拒绝安装')
-    const candidates = Array.isArray(pending.candidates) && pending.candidates.includes(pending.url)
-      ? pending.candidates.filter((item) => /^https?:/i.test(item))
-      : [pending.url]
-    const sender = event.sender
-    const progress = (payload) => {
-      try {
-        if (sender && !sender.isDestroyed()) sender.send('update:progress', payload)
-      } catch {
-        /* 窗口关闭后忽略 */
-      }
-    }
+   * 校验通过才交给系统安装；全程广播 update:progress 阶段、进度与速度给所有窗口；全部失败时删除临时文件并报错。
+   * 同一时间只允许一个下载安装任务：另一处再次点击时复用当前任务，不再并行下载同一文件 */
+  ipcMain.handle('update:install', (event, url) => {
+    if (updateInstallTask) return updateInstallTask
+    updateInstallTask = (async () => {
+      const target = String(url || '')
+      if (!/^https?:/i.test(target)) throw new Error('安装包地址不合法')
+      const pending = pendingUpdate
+      if (!pending || pending.url !== target) throw new Error('安装地址与最近一次检查更新结果不一致，请重新检查更新')
+      if (!/^[0-9a-f]{64}$/.test(pending.sha256 || '')) throw new Error('更新信息缺少安装包校验值（sha256），已拒绝安装')
+      const candidates = Array.isArray(pending.candidates) && pending.candidates.includes(pending.url)
+        ? pending.candidates.filter((item) => /^https?:/i.test(item))
+        : [pending.url]
+      const progress = (payload) => sendUpdateEvent('update:progress', payload)
 
-    progress({ phase: 'probing', message: '正在选择最快的下载源…' })
+      progress({ phase: 'probing', message: '正在选择最快的下载源…' })
     const ordered = await rankDownloadCandidates(candidates, { fetchImpl: updateFetch })
 
     const dir = join(app.getPath('userData'), 'updates')
@@ -629,7 +642,11 @@ export function registerIpc() {
     /* 安装程序起来后退出当前版本，避免文件被占用 */
     await shell.openPath(filePath)
     setTimeout(() => app.quit(), 1200)
-    return { filePath, size: finalSize, sha256: pending.sha256 }
+      return { filePath, size: finalSize, sha256: pending.sha256 }
+    })().finally(() => {
+      updateInstallTask = null
+    })
+    return updateInstallTask
   })
 
   /* 剪贴板走主进程：窗口失焦时渲染层的 Clipboard API 会直接拒绝 */

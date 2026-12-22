@@ -59,6 +59,8 @@ async function runCheck() {
     const result = await window.voxnote.update.check(API_BASE)
     if (!result || !result.available) return
     if (result.version === skippedVersion()) return
+    /* 检查耗时期间可能已切到设置页 / 会议页等安静页面，结束后再确认一次，避免在设置页上叠加弹窗 */
+    if (!promptAllowed()) return
     if (!currentVersion.value) {
       try {
         const info = window.voxnote.getAppInfo ? await window.voxnote.getAppInfo() : null
@@ -76,6 +78,10 @@ async function runCheck() {
     checking = false
   }
 }
+
+/* 更新弹窗只允许点「稍后 / 忽略此版本」关闭：拦截点击遮罩和 Esc，
+ * 避免切出窗口再点回来时误触遮罩把弹窗关掉（下载中尤其容易以为任务丢了） */
+function keepOpen() {}
 
 function later() {
   dialogOpen.value = false
@@ -179,7 +185,12 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <FpModal v-if="desktop && updateInfo" v-model:visible="dialogOpen" title="发现新版本">
+  <FpModal
+    v-if="desktop && updateInfo"
+    v-model:visible="dialogOpen"
+    title="发现新版本"
+    :before-close="keepOpen"
+  >
     <template #header>
       <h3 class="modal-title">发现新版本 v{{ updateInfo.version }}</h3>
     </template>

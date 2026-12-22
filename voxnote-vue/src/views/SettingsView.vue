@@ -356,6 +356,21 @@ const manualScanningId = ref('')
 let offAsrProgress = null
 
 const asrModels = computed(() => asrStatus.value.models || [])
+/* 会后识别模型策略：auto = 自动（按电脑硬件安排，模型分工锁定置灰）；manual = 手动选择 */
+const asrAutoMode = computed(() => asrStatus.value.postModelId === 'auto')
+const hasInstalledAsrModel = computed(() => asrModels.value.some((model) => model.installed))
+const asrStrategy = ref('auto')
+const asrStrategyItems = computed(() => [
+  { label: '自动', value: 'auto' },
+  { label: '手动选择', value: 'manual', disabled: !hasInstalledAsrModel.value }
+])
+watch(
+  () => asrStatus.value.postModelId,
+  (value) => {
+    asrStrategy.value = value === 'auto' ? 'auto' : 'manual'
+  },
+  { immediate: true }
+)
 const captionModelName = computed(() => {
   const model = asrModels.value.find((item) => item.id === asrStatus.value.effectiveCaptionId)
   if (!model) return '未安装'
@@ -595,15 +610,40 @@ async function selectAsrModel(patch, message) {
 }
 
 function setCaptionModel(model) {
-  selectAsrModel({ captionModelId: model.id }, `实时字幕模型已切换为 ${model.displayName}`)
+  /* 自动策略下模型分工锁定，需先切换为「手动选择」 */
+  if (asrAutoMode.value) return
+  return selectAsrModel({ captionModelId: model.id }, `实时字幕模型已切换为 ${model.displayName}`)
 }
 
 function setPostModel(model) {
-  selectAsrModel({ postModelId: model.id }, `会后识别模型已设为 ${model.displayName}`)
+  if (asrAutoMode.value) return
+  return selectAsrModel({ postModelId: model.id }, `会后识别模型已设为 ${model.displayName}`)
 }
 
 function setPostAuto() {
-  selectAsrModel({ postModelId: 'auto' }, '会后识别已恢复自动选择（按电脑硬件调整）')
+  return selectAsrModel({ postModelId: 'auto' }, '已切换为自动策略（按电脑硬件调整）')
+}
+
+/* 切换策略：改自动直接写 postModelId='auto'；改手动先沿用当前生效的会后模型，再由用户点下方按钮指定分工 */
+async function changeAsrStrategy(value) {
+  if (asrModelBusy.value) return
+  if (value === 'auto') {
+    if (!asrAutoMode.value) await setPostAuto()
+    asrStrategy.value = asrAutoMode.value ? 'auto' : 'manual'
+    return
+  }
+  if (!asrAutoMode.value) return
+  const target =
+    asrModels.value.find((model) => model.id === asrStatus.value.effectivePostId && model.installed) ||
+    asrModels.value.find((model) => model.installed)
+  if (!target) {
+    showToast({ message: '请先下载至少一个识别模型，再切换为手动选择', tone: 'warning' })
+    asrStrategy.value = 'auto'
+    return
+  }
+  asrStrategy.value = 'manual'
+  await selectAsrModel({ postModelId: target.id }, `已切换为手动选择，会后识别使用 ${target.displayName}`)
+  asrStrategy.value = asrAutoMode.value ? 'auto' : 'manual'
 }
 
 onMounted(() => {
@@ -1019,8 +1059,17 @@ function openPolicy(name) {
         两个模型可同时保留，按需分工。网络不佳时可切换「手动下载」，把文件放进应用本地模型目录后扫描导入。
       </p>
       <div class="settings-row">
-        <div class="settings-label">当前分工</div>
-        <div class="settings-control asr-assignment">
+        <div class="settings-label">
+          模型分工
+          <span class="settings-hint">
+            {{
+              asrAutoMode
+                ? '自动策略下由系统按电脑硬件安排，切换「手动选择」后可在下方指定模型分工'
+                : '手动选择：可在下方为每个模型指定实时字幕或会后识别'
+            }}
+          </span>
+        </div>
+        <div class="settings-control asr-assignment" :class="{ 'is-auto': asrAutoMode }">
           <FpTag type="success" size="sm">实时字幕 · {{ captionModelName }}</FpTag>
           <FpTag type="success" size="sm">会后识别 · {{ effectivePostLabel }}</FpTag>
         </div>
@@ -1125,7 +1174,8 @@ function openPolicy(name) {
               <FpButton
                 size="sm"
                 variant="glass"
-                :disabled="model.id === asrStatus.captionModelId || asrModelBusy === 'select'"
+                :disabled="asrAutoMode || model.id === asrStatus.captionModelId || asrModelBusy === 'select'"
+                :title="asrAutoMode ? '自动策略下模型分工已锁定，请先切换为「手动选择」' : ''"
                 @click="setCaptionModel(model)"
               >
                 {{ model.id === asrStatus.captionModelId ? '当前实时字幕模型' : '用于实时字幕' }}
@@ -1133,7 +1183,8 @@ function openPolicy(name) {
               <FpButton
                 size="sm"
                 variant="glass"
-                :disabled="model.id === asrStatus.postModelId || asrModelBusy === 'select'"
+                :disabled="asrAutoMode || model.id === asrStatus.postModelId || asrModelBusy === 'select'"
+                :title="asrAutoMode ? '自动策略下模型分工已锁定，请先切换为「手动选择」' : ''"
                 @click="setPostModel(model)"
               >
                 {{ model.id === asrStatus.postModelId ? '当前会后识别模型' : '用于会后识别' }}
@@ -1194,24 +1245,27 @@ function openPolicy(name) {
         {{ asrModelError }}
       </FpAlert>
       <div class="settings-row">
-        <div class="settings-label">会后识别模型策略</div>
+        <div class="settings-label">
+          会后识别模型策略
+          <span class="settings-hint">
+            {{ postPreferenceLabel }}
+            <template v-if="!hasInstalledAsrModel">；请先下载至少一个模型后再切换「手动选择」</template>
+          </span>
+        </div>
         <div class="settings-control">
-          <span class="asr-post-mode">{{ postPreferenceLabel }}</span>
-          <FpButton
-            v-if="asrStatus.postModelId !== 'auto'"
+          <FpSegmented
+            :model-value="asrStrategy"
+            :items="asrStrategyItems"
             size="sm"
-            variant="ghost"
             :disabled="asrModelBusy === 'select'"
-            @click="setPostAuto"
-          >
-            恢复自动
-          </FpButton>
+            @update:model-value="changeAsrStrategy"
+          />
         </div>
       </div>
       <p class="obs-tip">
         实时字幕与会后识别都在主持人电脑本机运行。实时字幕需要低延迟，建议使用 0.6B；会后识别不要求实时，
         自动策略会按电脑硬件调整：检测到可用 GPU 且内存不低于 8 GB 时优先已安装的 1.7B，否则优先 0.6B。
-        切换实时字幕模型会中断正在运行的实时字幕，需要重新开启。
+        自动策略下上方模型分工由系统安排、不可点击；切换为「手动选择」后才可以指定模型分工。切换实时字幕模型会中断正在运行的实时字幕，需要重新开启。
       </p>
     </FpCard>
 
@@ -1812,6 +1866,11 @@ function openPolicy(name) {
   gap: 6px;
   justify-content: flex-end;
 }
+.asr-assignment.is-auto {
+  opacity: 0.5;
+  filter: grayscale(0.45);
+  pointer-events: none;
+}
 .asr-model-list {
   display: flex;
   flex-direction: column;
@@ -1947,9 +2006,5 @@ function openPolicy(name) {
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 10px;
-}
-.asr-post-mode {
-  font-size: 12px;
-  color: var(--color-text-secondary, #666);
 }
 </style>
