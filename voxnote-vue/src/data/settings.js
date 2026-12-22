@@ -1,4 +1,6 @@
 /* 本机偏好：设置页与会前预览共用同一份 localStorage，键值保持一致 */
+import { DEFAULT_BUBBLE_STYLE, normalizeBubbleStyle } from './bubbleStyles'
+
 const STORAGE_KEY = 'voxnote-settings'
 
 export const SETTINGS_DEFAULTS = {
@@ -12,6 +14,8 @@ export const SETTINGS_DEFAULTS = {
   enhanceDenoise: false,
   captionSize: 16,
   captionPosition: 'bottom',
+  /* 字幕气泡皮肤：glass / soft / paper / outline / tail，见 data/bubbleStyles.js */
+  captionBubble: DEFAULT_BUBBLE_STYLE,
   sounds: true,
   retention: '90',
   exportRetention: '7',
@@ -34,6 +38,8 @@ export function loadSettings() {
     if (!['off', 'standard', 'enhanced'].includes(merged.denoiseMode)) {
       merged.denoiseMode = merged.enhanceDenoise ? 'enhanced' : 'standard'
     }
+    /* 旧版本没有字幕气泡设置，或存的皮肤已被移除时回落到默认皮肤 */
+    merged.captionBubble = normalizeBubbleStyle(merged.captionBubble)
     return merged
   } catch (e) {
     return { ...SETTINGS_DEFAULTS }

@@ -17,6 +17,7 @@ import { activeMeeting, armedMeeting } from '../data/session'
 import { enterLiveRoom, leaveLiveRoom, registerLeaveHandler } from '../data/liveRoom'
 import { avatarSrc, displayName, fetchRtcCredential } from '../data/auth'
 import { loadSettings, saveSettings } from '../data/settings'
+import { normalizeBubbleStyle } from '../data/bubbleStyles'
 import { createObsBridge } from '../data/obsBridge'
 import { createEnhancedMic, normalizeDenoiseMode, DENOISE_LABELS, DENOISE_MODES } from '../data/denoise'
 import { recordDiagnostic } from '../data/diagnostics'
@@ -107,6 +108,8 @@ let lastRecState = ''
 const captionSize = ref(loadSettings().captionSize || 16)
 /* 字幕位置与提示音来自设置页 */
 const captionPos = ref(loadSettings().captionPosition === 'top' ? 'top' : 'bottom')
+/* 字幕气泡皮肤：设置页切换后立即生效，样式本体见 app.css 的 [data-bubble-style] 规则 */
+const captionBubble = ref(normalizeBubbleStyle(loadSettings().captionBubble))
 /* OBS 联动的配置指纹：端口 / 密码 / 开关任一变化都要用新配置重连 */
 function obsConfigKey(cfg) {
   return `${cfg && cfg.obsSync ? '1' : '0'}|${Number(cfg && cfg.obsPort) || 4455}|${(cfg && cfg.obsPassword) || ''}`
@@ -120,6 +123,7 @@ function onSettingsUpdated(event) {
   const next = (event && event.detail) || loadSettings()
   captionSize.value = Number(next.captionSize) || 16
   captionPos.value = next.captionPosition === 'top' ? 'top' : 'bottom'
+  captionBubble.value = normalizeBubbleStyle(next.captionBubble)
   const key = obsConfigKey(next)
   if (key !== lastObsConfigKey) {
     lastObsConfigKey = key
@@ -3571,7 +3575,7 @@ onBeforeUnmount(() => {
           ref="subListRef"
           class="subs-list"
           :class="`pos-${captionPos}`"
-          data-bubble-style="default"
+          :data-bubble-style="captionBubble"
           :style="{ fontSize: `${captionSize}px` }"
           @scroll.passive="onSubsScroll"
         >
