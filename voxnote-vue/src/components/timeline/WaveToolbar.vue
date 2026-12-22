@@ -1,0 +1,82 @@
+<script setup>
+import Icon from '../Icon.vue'
+
+const props = defineProps({
+  speakerChips: { type: Array, default: () => [] },
+  speaker: { type: String, default: 'all' },
+  query: { type: String, default: '' },
+  lowOnly: { type: Boolean, default: false },
+  multi: { type: Boolean, default: false },
+  canUndo: { type: Boolean, default: false },
+  canRedo: { type: Boolean, default: false },
+  batchBusy: { type: Boolean, default: false },
+  playing: { type: Boolean, default: false },
+  playT: { type: Number, default: 0 }
+})
+
+const emit = defineEmits([
+  'update:speaker',
+  'update:query',
+  'update:lowOnly',
+  'toggle-multi',
+  'undo',
+  'redo',
+  'open-glossary',
+  'open-help',
+  'toggle-play'
+])
+
+function fmtTime(seconds) {
+  const total = Math.max(0, Math.round(seconds))
+  const minutes = Math.floor(total / 60)
+  const rest = total % 60
+  return `${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}`
+}
+</script>
+
+<template>
+  <div class="tl-toolbar reveal">
+    <div class="chips">
+      <button
+        v-for="chip in speakerChips"
+        :key="chip.id"
+        type="button"
+        class="chip"
+        :class="{ active: speaker === chip.id }"
+        @click="emit('update:speaker', chip.id)"
+      >
+        <span class="swatch" :style="{ background: chip.color }" />{{ chip.name }}
+      </button>
+    </div>
+    <div class="spacer" />
+    <div class="search-wrap">
+      <span class="ico-slot"><Icon name="search" :size="15" /></span>
+      <FpInput
+        :model-value="query"
+        class="search-input"
+        placeholder="搜索字幕内容"
+        size="sm"
+        @update:model-value="emit('update:query', $event)"
+      />
+    </div>
+    <div class="inline-switch">
+      只看低置信度
+      <FpSwitch :model-value="lowOnly" size="sm" @update:model-value="emit('update:lowOnly', $event)" />
+    </div>
+    <FpButton size="sm" variant="glass" @click="emit('toggle-multi')">
+      <Icon name="check-square" :size="14" />{{ multi ? '退出多选' : '多选' }}
+    </FpButton>
+    <FpButton size="sm" variant="ghost" :disabled="!canUndo || batchBusy" @click="emit('undo')">
+      <Icon name="rotate-ccw" :size="14" />撤销
+    </FpButton>
+    <FpButton size="sm" variant="ghost" :disabled="!canRedo || batchBusy" @click="emit('redo')">
+      <Icon name="rotate-cw" :size="14" />重做
+    </FpButton>
+    <FpButton size="sm" variant="glass" @click="emit('open-glossary')">词表</FpButton>
+    <FpButton size="sm" variant="ghost" title="快捷键说明" @click="emit('open-help')">?</FpButton>
+    <FpButton size="sm" variant="glass" title="试听合流音频（空格）" @click="emit('toggle-play')">
+      <Icon :name="playing ? 'pause' : 'play'" :size="14" />{{ playing ? '暂停' : '试听' }}
+    </FpButton>
+    <span class="mono play-clock">{{ fmtTime(playT) }}</span>
+  </div>
+</template>

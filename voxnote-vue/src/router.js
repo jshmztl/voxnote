@@ -1,32 +1,20 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
-import MeetingListView from './views/MeetingListView.vue'
-import MeetingDetailView from './views/MeetingDetailView.vue'
-import DeviceView from './views/DeviceView.vue'
-import PreJoinView from './views/PreJoinView.vue'
-import RoomView from './views/RoomView.vue'
-import TimelineView from './views/TimelineView.vue'
-import ExportView from './views/ExportView.vue'
-import SettingsView from './views/SettingsView.vue'
-import ProfileView from './views/ProfileView.vue'
-import LoginView from './views/LoginView.vue'
-import InviteView from './views/InviteView.vue'
-import FloatView from './views/FloatView.vue'
 import { isLoggedIn } from './data/auth'
 import { liveRoom } from './data/liveRoom'
 
 const router = createRouter({
   history: createWebHashHistory(),
   routes: [
-    { path: '/login', name: 'login', component: LoginView, meta: { bare: true } },
+    { path: '/login', name: 'login', component: () => import('./views/LoginView.vue'), meta: { bare: true } },
     /* 邀请链接：#/j/<邀请码>，未登录先登录再自动入会 */
-    { path: '/j/:code', name: 'invite', component: InviteView, meta: { bare: true } },
+    { path: '/j/:code', name: 'invite', component: () => import('./views/InviteView.vue'), meta: { bare: true } },
     /* 桌面端会中置顶悬浮窗：独立轻量窗口加载，不校验登录态（只展示主窗口推送的状态） */
-    { path: '/float', name: 'float', component: FloatView, meta: { bare: true, public: true } },
-    { path: '/', name: 'meetings', component: MeetingListView },
-    { path: '/meetings/:id', name: 'meeting-detail', component: MeetingDetailView },
+    { path: '/float', name: 'float', component: () => import('./views/FloatView.vue'), meta: { bare: true, public: true } },
+    { path: '/', name: 'meetings', component: () => import('./views/MeetingListView.vue') },
+    { path: '/meetings/:id', name: 'meeting-detail', component: () => import('./views/MeetingDetailView.vue') },
     /* 后期工作台（合流混音 + 字幕校对 + 导出）与导出是单场会议内的操作，必须带会议 ID */
-    { path: '/meetings/:id/timeline', name: 'timeline', component: TimelineView },
-    { path: '/meetings/:id/export', name: 'export', component: ExportView },
+    { path: '/meetings/:id/timeline', name: 'timeline', component: () => import('./views/TimelineView.vue') },
+    { path: '/meetings/:id/export', name: 'export', component: () => import('./views/ExportView.vue') },
     /* 旧版「合流回放」已并入后期工作台：保留旧链接并带上定位 / 自动试听参数 */
     {
       path: '/meetings/:id/replay',
@@ -38,13 +26,13 @@ const router = createRouter({
         }
       })
     },
-    { path: '/prejoin/:id', name: 'prejoin', component: PreJoinView },
-    { path: '/device', name: 'device', component: DeviceView },
+    { path: '/prejoin/:id', name: 'prejoin', component: () => import('./views/PreJoinView.vue') },
+    { path: '/device', name: 'device', component: () => import('./views/DeviceView.vue') },
     /* 会议室必须带会议 ID，且要先经过会前预览，导航里不再直达 */
-    { path: '/room/:id', name: 'room', component: RoomView },
+    { path: '/room/:id', name: 'room', component: () => import('./views/RoomView.vue') },
     { path: '/room', redirect: '/' },
-    { path: '/settings', name: 'settings', component: SettingsView },
-    { path: '/profile', name: 'profile', component: ProfileView },
+    { path: '/settings', name: 'settings', component: () => import('./views/SettingsView.vue') },
+    { path: '/profile', name: 'profile', component: () => import('./views/ProfileView.vue') },
     { path: '/:pathMatch(.*)*', redirect: '/' }
   ],
   scrollBehavior: () => ({ top: 0 })

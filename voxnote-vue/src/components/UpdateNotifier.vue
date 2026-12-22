@@ -236,7 +236,7 @@ onBeforeUnmount(() => {
 }
 .unc-title {
   margin: 0 0 6px;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   font-weight: 650;
   color: var(--color-text-primary);
 }
@@ -250,9 +250,9 @@ onBeforeUnmount(() => {
   flex: none;
   padding: 0 6px;
   border-radius: 6px;
-  font-size: 10.5px;
+  font-size: var(--text-2xs);
   font-weight: 650;
-  line-height: 1.7;
+  line-height: var(--leading-loose);
 }
 .unc-label.new { color: #1b8a4b; background: rgba(52, 199, 89, 0.14); }
 .unc-label.improve { color: var(--color-accent, #0a74d8); background: var(--color-accent-soft, rgba(10, 132, 255, 0.13)); }
@@ -270,8 +270,8 @@ onBeforeUnmount(() => {
 .unc-items li {
   position: relative;
   padding-left: 10px;
-  font-size: 12px;
-  line-height: 1.6;
+  font-size: var(--text-sm);
+  line-height: var(--leading-relaxed);
   color: var(--color-text-secondary);
   word-break: break-word;
 }
@@ -288,7 +288,7 @@ onBeforeUnmount(() => {
 }
 .unc-tip {
   margin: 8px 0 0;
-  font-size: 11px;
+  font-size: var(--text-xs);
   line-height: 1.55;
   color: var(--color-text-tertiary);
 }
@@ -312,8 +312,8 @@ onBeforeUnmount(() => {
 }
 .update-progress-text {
   margin-top: 8px;
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
   color: var(--color-text-secondary, #666);
   word-break: break-word;
 }

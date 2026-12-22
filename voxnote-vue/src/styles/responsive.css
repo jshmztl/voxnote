@@ -1,0 +1,91 @@
+/* 全局响应式断点：窄屏紧凑侧栏、常规断点、宽屏与超宽屏布局 */
+/* ---------- 14. Responsive ---------- */
+@media (max-width: 1360px) {
+  .export-grid { grid-template-columns: 288px minmax(0, 1fr); }
+  .export-grid .export-side { grid-column: 1 / -1; }
+}
+@media (max-width: 1220px) {
+  .tl-wrap { grid-template-columns: 1fr; }
+  .editor { position: relative; top: 0; }
+  .room-grid { grid-template-columns: 1fr; }
+  .subs-panel { position: relative; top: 0; }
+}
+
+/* 紧凑侧栏：1366@125%（逻辑宽约 1092px）等小屏笔记本下保留完整内容区 */
+@media (max-width: 1180px) {
+  :root {
+    --nav-w: 76px;
+    --nav-gap: 10px;
+    --page-pad-x: 24px;
+    --page-pad-y: 24px;
+    --page-pad-bottom: 48px;
+  }
+  .nav { padding: 14px 10px 12px; }
+  .brand { justify-content: center; padding: 2px 0 18px; gap: 0; }
+  .brand-text, .nav-status, .nav-user-meta { display: none; }
+  .nav-item { grid-template-columns: 1fr; justify-items: center; gap: 0; padding: 11px 0; }
+  .nav-item > span:last-child { display: none; }
+  .nav-util { justify-content: center; gap: 0; padding: 10px 0; }
+  .nav-util > span:last-child { display: none; }
+  .nav-user { flex-direction: column; gap: 6px; padding: 5px; }
+  .nav-profile { justify-content: center; padding: 4px; gap: 4px; }
+  .nav-profile-arrow { display: none; }
+  .settings-view:not(.is-embedded) {
+    height: calc(100vh - var(--titlebar-h, 0px) - 24px - 48px);
+  }
+}
+
+@media (max-width: 1080px) {
+  .main { padding: 26px 24px 48px; }
+  .device-grid { grid-template-columns: 1fr; }
+  .export-grid { grid-template-columns: 1fr; }
+  .stat-strip { grid-template-columns: repeat(2, 1fr); }
+  .denoise-options { grid-template-columns: 1fr; }
+  .settings-view:not(.is-embedded) {
+    height: calc(100vh - var(--titlebar-h, 0px) - 26px - 48px);
+  }
+}
+@media (max-width: 900px) {
+  :root { --nav-w: 74px; --nav-gap: 10px; }
+  .brand { justify-content: center; padding-bottom: 18px; }
+  .brand-text, .nav-status, .nav-user-meta { display: none; }
+  .nav-item { grid-template-columns: 1fr; justify-items: center; padding: 12px 0; }
+  .nav-user { flex-direction: column; gap: 6px; padding: 5px; }
+  .nav-profile { justify-content: center; padding: 4px; gap: 4px; }
+  .nav-profile-arrow { display: none; }
+  .main { padding: 22px 18px 40px; }
+  .page-head { flex-direction: column; align-items: flex-start; }
+  .room-grid { grid-template-columns: 1fr; }
+  .ctrlbar { gap: 2px; padding: 10px; }
+  .ctrl { width: 52px; }
+  .ctrl-status { display: none; }
+  .settings-view:not(.is-embedded) {
+    height: calc(100vh - var(--titlebar-h, 0px) - 22px - 40px);
+  }
+}
+
+/* ---------- 宽屏 / 全屏 / 2K / 4K：统一放宽内容容器与侧栏比例 ---------- */
+@media (min-width: 1680px) {
+  :root {
+    --page-content-max: 1760px;
+    --page-content-wide: 1960px;
+    --room-side-w: 400px;
+    --tile-min: 198px;
+  }
+  .page-head { margin-bottom: 28px; }
+  .main-room .room-grid { gap: 20px; }
+  .tiles { gap: 14px; }
+  .tile { min-height: 164px; }
+}
+@media (min-width: 2200px) {
+  :root {
+    --page-pad-x: 48px;
+    --page-content-max: 2040px;
+    --page-content-wide: 2320px;
+    --room-side-w: 440px;
+    --tile-min: 216px;
+  }
+  .main { padding: var(--page-pad-y) var(--page-pad-x) var(--page-pad-bottom); }
+  .page-head h1 { font-size: 32px; }
+  .tiles { gap: 16px; }
+}

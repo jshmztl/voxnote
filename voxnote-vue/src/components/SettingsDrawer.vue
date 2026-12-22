@@ -1,9 +1,10 @@
 <script setup>
 /* 会中设置抽屉：会议进行中点侧边栏「设置」时在会议页上方打开，
  * 不跳路由、不卸载会议页，改设置不会打断会议；离开房间后自动收起。 */
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import Icon from './Icon.vue'
-import SettingsView from '../views/SettingsView.vue'
+/* 会中设置抽屉按需加载完整设置页，避免设置页代码进入应用首屏主包 */
+const SettingsView = defineAsyncComponent(() => import('../views/SettingsView.vue'))
 
 const props = defineProps({
   visible: { type: Boolean, default: false }
@@ -108,11 +109,11 @@ onBeforeUnmount(() => {
 .settings-overlay {
   position: fixed;
   inset: 0;
-  z-index: 890;
+  z-index: var(--z-drawer);
   display: flex;
   justify-content: flex-end;
   padding: 14px;
-  background: rgba(10, 12, 18, 0.26);
+  background: var(--scrim-soft);
   -webkit-backdrop-filter: blur(3px) saturate(120%);
   backdrop-filter: blur(3px) saturate(120%);
 }
@@ -124,12 +125,12 @@ onBeforeUnmount(() => {
   flex-direction: column;
   overflow: hidden;
   border-radius: var(--r-2xl);
-  border: 1px solid var(--glass-border);
-  background-color: var(--glass-bg-strong);
-  background-image: var(--glass-sheen);
-  box-shadow: var(--glass-shadow), var(--glass-inset);
-  -webkit-backdrop-filter: blur(var(--glass-blur-strong)) saturate(180%);
-  backdrop-filter: blur(var(--glass-blur-strong)) saturate(180%);
+  border: 1px solid var(--tier-overlay-border);
+  background-color: var(--tier-overlay-bg);
+  background-image: var(--tier-overlay-sheen);
+  box-shadow: var(--tier-overlay-shadow);
+  -webkit-backdrop-filter: blur(var(--tier-overlay-blur)) saturate(180%);
+  backdrop-filter: blur(var(--tier-overlay-blur)) saturate(180%);
   color: var(--color-text-primary);
   outline: none;
 }
@@ -153,8 +154,8 @@ onBeforeUnmount(() => {
   background: var(--color-accent-soft);
   color: var(--color-accent);
 }
-.settings-title h2 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
-.settings-title p { margin: 2px 0 0; font-size: 11.5px; color: var(--color-text-tertiary); }
+.settings-title h2 { margin: 0; font-size: var(--text-base); font-weight: 700; letter-spacing: -0.01em; }
+.settings-title p { margin: 2px 0 0; font-size: var(--text-xs); color: var(--color-text-tertiary); }
 .settings-close {
   flex: none;
   width: 28px;

@@ -242,7 +242,7 @@ const recTitle = computed(() => {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: #a9b3c6;
   font-variant-numeric: tabular-nums;
   margin-right: 2px;
@@ -321,7 +321,7 @@ const recTitle = computed(() => {
   flex: 0 0 auto;
   background: var(--c, #0a84ff);
   color: #fff;
-  font-size: 9.5px;
+  font-size: var(--text-2xs);
   font-weight: 700;
   line-height: 1;
   box-shadow: none;
@@ -334,7 +334,7 @@ const recTitle = computed(() => {
   flex: 0 1 auto;
   min-width: 0;
   max-width: 122px;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   font-weight: 600;
   color: #fff;
   white-space: nowrap;

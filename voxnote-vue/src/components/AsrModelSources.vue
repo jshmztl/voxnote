@@ -77,15 +77,15 @@ function open(url) {
   gap: 2px;
 }
 .asr-source-meta strong {
-  font-size: 12px;
+  font-size: var(--text-sm);
   font-weight: 600;
   color: var(--color-text-primary);
   line-height: 1.35;
 }
 .asr-source-url {
   font-family: var(--font-mono);
-  font-size: 10.5px;
-  line-height: 1.4;
+  font-size: var(--text-2xs);
+  line-height: var(--leading-snug);
   color: var(--color-text-tertiary);
   white-space: nowrap;
   overflow: hidden;

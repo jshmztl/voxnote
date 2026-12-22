@@ -3,13 +3,24 @@ import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
+import MixPlayer from '../components/timeline/MixPlayer.vue'
+import Waveline from '../components/timeline/Waveline.vue'
+import TranscriptEditor from '../components/timeline/TranscriptEditor.vue'
+import WaveToolbar from '../components/timeline/WaveToolbar.vue'
+import BatchBar from '../components/timeline/BatchBar.vue'
+import GlossaryDialog from '../components/timeline/GlossaryDialog.vue'
+import RevisionDialog from '../components/timeline/RevisionDialog.vue'
+import ShortcutHelpDialog from '../components/timeline/ShortcutHelpDialog.vue'
 import { API } from '../data/api'
 import { auth } from '../data/auth'
 import { activeMeeting } from '../data/session'
 import { fmtDuration } from '../utils/meeting'
 import { asrStageLabel, effectivePostModel, formatEta } from '../utils/asr'
 import { openMeetingEventStream } from '../data/asrSse'
-import { createMixPlayer } from '../data/mixPlayer'
+import { useMixPlayer } from '../composables/useMixPlayer'
+import { useTranscriptHistory } from '../composables/useTranscriptHistory'
+import { useGlossary } from '../composables/useGlossary'
+import { useRevisions } from '../composables/useRevisions'
 
 const route = useRoute()
 const router = useRouter()
@@ -21,8 +32,6 @@ const meeting = ref(null)
 const participants = ref([])
 const segments = ref([])
 const durationSec = ref(0)
-/* 合流混音的总时长：与会议时长取较大值，保证时间轴和播放进度尺始终对得上 */
-const mixDuration = ref(0)
 const loading = ref(true)
 const error = ref('')
 /* 识别中的任务快照与当前设备会后模型（processing 时用 SSE 推送进度，不支持时退回轮询） */
@@ -37,85 +46,66 @@ const source = ref('post')
 const speaker = ref('all')
 const lowOnly = ref(false)
 const query = ref('')
-const playT = ref(0)
-const playing = ref(false)
 const saving = ref(false)
 const rerunning = ref(false)
-
-/* ---------- 合流混音台（原「合流回放」并入后期工作台） ----------
- * 每个录音分片对应一个 <audio>，按服务端 offsetMs 对齐到同一条时间轴；
- * 试听、时间轴上的光标、片段点击定位共用同一份播放进度 playT。 */
-const mixHost = ref(null)
-const mixTracks = ref([])
-const mixLoading = ref(false)
-const mixError = ref('')
-const mixLoaded = ref(0)
-const mixTotal = ref(0)
-const mixFormat = ref('mp4')
-const exportingMix = ref(false)
-const mixFormatItems = [
-  { label: 'MP4', value: 'mp4' },
-  { label: 'MKV', value: 'mkv' }
-]
-try {
-  const savedMixFormat = localStorage.getItem('voxnote-mix-format')
-  if (savedMixFormat === 'mp4' || savedMixFormat === 'mkv') mixFormat.value = savedMixFormat
-} catch (e) {
-  /* 隐私模式下用默认 MP4 */
-}
-watch(mixFormat, (value) => {
-  try {
-    localStorage.setItem('voxnote-mix-format', value)
-  } catch (e) {
-    /* 忽略 */
-  }
-})
-let player = createMixPlayer()
-let mixRaf = 0
-let mixToken = 0
-let autoPlayTried = false
-const hasAudio = computed(() => mixTracks.value.some((track) => track.segments.length))
-const mixSummary = computed(() => {
-  if (!hasAudio.value) return ''
-  return `${mixTracks.value.length} 路音轨 · ${fmtDuration(mixDuration.value || duration.value)} · 按录制偏移对齐，可逐人静音或调音量`
-})
-const mixEmptyText = computed(() => {
-  const m = meeting.value
-  if (!m) return '没有可回放的录音'
-  if (m.status === 'expired') return '这场会议的录音已按保留策略清理，仍可继续校对字幕与导出文稿'
-  if (m.status === 'scheduled') return '会议还没开始，暂无录音'
-  if (mixTracks.value.length && !hasAudio.value) return '录音文件暂时读不出来，可能是上传未完成，请稍后重试'
-  if (m.status === 'live') return '会议进行中，录音上传后即可在这里合流试听'
-  return '这场会议没有可回放的录音（主持人未开启录音或分片尚未上传），仍可继续校对字幕与导出文稿'
-})
-
-/* ---------- 校对增强（P1-6）：多选、撤销重做、说话人、词表、修订历史 ---------- */
-const GLOSSARY_KEY = 'voxnote-glossary'
-const multi = ref(false)
-const checked = ref([])
-const historyStack = ref([])
-const redoStack = ref([])
-const batchBusy = ref(false)
-const speakerPid = ref('')
-const glossaryOpen = ref(false)
-const glossary = ref(loadGlossary())
-const glossaryDraft = ref({ from: '', to: '' })
-const revisionOpen = ref(false)
-const revisionLoading = ref(false)
-const revisions = ref([])
 const helpOpen = ref(false)
 
 const finalText = ref('')
 const correctedText = ref('')
 const timeStart = ref('00:00')
 const timeEnd = ref('00:00')
+const speakerPid = ref('')
 
-const sourceItems = [
-  { label: '会后识别', value: 'post' },
-  { label: '实时识别', value: 'realtime' }
-]
+/* 权限矩阵：主持人可改任意片段、可解锁、可纠正说话人；参会者只能改自己的片段。
+ * 当前账号的 pid 与录音资产 / 片段 pid 同口径：memberIds 与 participants 按成员顺序一一对应 */
+const isHostRole = computed(() => Boolean(meeting.value && meeting.value.role === 'host'))
+const myPid = computed(() => {
+  const m = meeting.value
+  const uid = auth.user && auth.user.id
+  if (!m || !uid || !Array.isArray(m.memberIds)) return ''
+  const index = m.memberIds.indexOf(uid)
+  if (index < 0) return ''
+  const person = participants.value[index]
+  return person && person.id ? person.id : ''
+})
+function canEditSeg(seg) {
+  if (!seg) return false
+  if (isHostRole.value) return true
+  return Boolean(myPid.value) && seg.pid === myPid.value
+}
 
-const duration = computed(() => Math.max(durationSec.value, mixDuration.value) || 1)
+/* ---------- 合流混音台（原「合流回放」并入后期工作台） ---------- */
+const {
+  mixHost,
+  mixTracks,
+  mixLoading,
+  mixError,
+  mixLoaded,
+  mixTotal,
+  mixFormat,
+  exportingMix,
+  mixFormatItems,
+  playT,
+  playing,
+  mixDuration,
+  duration,
+  hasAudio,
+  mixSummary,
+  mixEmptyText,
+  resetMix,
+  reloadMix,
+  loadMix,
+  maybeAutoPlay,
+  seekMix,
+  scrubMixRatio,
+  seekRulerRatio,
+  togglePlay,
+  skipBy,
+  toggleTrackMute,
+  changeTrackVolume,
+  exportMix
+} = useMixPlayer({ route, meetingId, meeting, durationSec, loading, isHostRole })
+
 const scale = computed(() => CANVAS_W / duration.value)
 
 const processingPercent = computed(() => {
@@ -164,23 +154,6 @@ const confPct = computed(() =>
 const confText = computed(() => (confPct.value === null ? '未知' : `${confPct.value}%`))
 /* 定稿后的片段在服务端是 locked 状态，界面必须同步只读，避免白改一趟 */
 const lockedSeg = computed(() => Boolean(selected.value && selected.value.locked))
-/* 权限矩阵：主持人可改任意片段、可解锁、可纠正说话人；参会者只能改自己的片段。
- * 当前账号的 pid 与录音资产 / 片段 pid 同口径：memberIds 与 participants 按成员顺序一一对应 */
-const isHostRole = computed(() => Boolean(meeting.value && meeting.value.role === 'host'))
-const myPid = computed(() => {
-  const m = meeting.value
-  const uid = auth.user && auth.user.id
-  if (!m || !uid || !Array.isArray(m.memberIds)) return ''
-  const index = m.memberIds.indexOf(uid)
-  if (index < 0) return ''
-  const person = participants.value[index]
-  return person && person.id ? person.id : ''
-})
-function canEditSeg(seg) {
-  if (!seg) return false
-  if (isHostRole.value) return true
-  return Boolean(myPid.value) && seg.pid === myPid.value
-}
 const canEditSelected = computed(() => canEditSeg(selected.value))
 const readonlySeg = computed(() => lockedSeg.value || !canEditSelected.value)
 const denyReason = computed(() => {
@@ -214,24 +187,12 @@ const speakerChips = computed(() => [
 const speakerOptions = computed(() =>
   participants.value.map((item) => ({ label: `${item.name} · ${item.role}`, value: item.id }))
 )
-const visibleSegments = computed(() => segments.value.filter((seg) => visible(seg)))
-const checkedSegments = computed(() => segments.value.filter((seg) => checked.value.includes(seg.id)))
-const checkedCount = computed(() => checked.value.length)
-const canUndo = computed(() => historyStack.value.length > 0)
-const canRedo = computed(() => redoStack.value.length > 0)
 
 function fmtTime(seconds) {
   const total = Math.max(0, Math.round(seconds))
   const minutes = Math.floor(total / 60)
   const rest = total % 60
   return `${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}`
-}
-
-function pById(id) {
-  return (
-    participants.value.find((item) => item.id === id) ||
-    participants.value[0] || { id: '', name: '未知', role: '', c: '#8E8E93', avatar: '' }
-  )
 }
 
 function visible(seg) {
@@ -242,17 +203,51 @@ function visible(seg) {
   return true
 }
 
-function segsOf(pid) {
-  return segments.value.filter((seg) => seg.pid === pid && visible(seg))
-}
+const visibleSegments = computed(() => segments.value.filter((seg) => visible(seg)))
 
-function segStyle(seg) {
-  return {
-    '--c': pById(seg.pid).c,
-    left: `${seg.start * scale.value}px`,
-    width: `${Math.max(22, (seg.end - seg.start) * scale.value)}px`
-  }
-}
+/* ---------- 校对增强：撤销重做、多选与批量操作 ---------- */
+const {
+  multi,
+  checked,
+  batchBusy,
+  checkedCount,
+  canUndo,
+  canRedo,
+  stateOf,
+  commitChanges,
+  undo,
+  redo,
+  toggleMulti,
+  toggleChecked,
+  checkAllVisible,
+  batchFinalize,
+  batchUnlock
+} = useTranscriptHistory({
+  segments,
+  visibleSegments,
+  canEditSeg,
+  isHostRole,
+  onReload: () => load()
+})
+
+/* ---------- 专有词表 ---------- */
+const {
+  glossaryOpen,
+  glossary,
+  glossaryDraft,
+  addGlossaryRule,
+  removeGlossaryRule,
+  applyGlossary
+} = useGlossary({ visibleSegments, canEditSeg, stateOf, commitChanges })
+
+/* ---------- 修订历史 ---------- */
+const {
+  revisionOpen,
+  revisionLoading,
+  revisions,
+  openRevisions,
+  restoreRevision
+} = useRevisions({ selected, canEditSelected, isHostRole, segments, stateOf, commitChanges })
 
 function selectSeg(id) {
   selectedId.value = id
@@ -304,17 +299,6 @@ async function persistTime(start, end) {
     seekMix(start)
     showToast({ message: '时间已更新', tone: 'success' })
   }
-}
-
-/* 把服务端回传的字段写回本地片段，保持 revision / locked / pid 一致 */
-function applySaved(seg, data) {
-  if (!seg || !data) return
-  if (typeof data.final === 'string') seg.final = data.final
-  if (typeof data.revision === 'number') seg.revision = data.revision
-  if (typeof data.start === 'number') seg.start = data.start
-  if (typeof data.end === 'number') seg.end = data.end
-  if (typeof data.locked === 'boolean') seg.locked = data.locked
-  if (typeof data.pid === 'string') seg.pid = data.pid
 }
 
 async function saveSegment() {
@@ -371,224 +355,6 @@ async function unlockSegment() {
   }
 }
 
-/* ---------- 校对增强：批量提交、撤销重做 ---------- */
-
-/* 片段里参与撤销/修订的字段快照 */
-function stateOf(seg, fields) {
-  const state = {}
-  fields.forEach((key) => {
-    if (key === 'final') {
-      state.final = seg.final || ''
-      state.post = seg.post || ''
-    } else if (key === 'locked') state.locked = Boolean(seg.locked)
-    else if (key === 'pid') state.pid = seg.pid || ''
-    else if (key === 'start') state.start = seg.start
-    else if (key === 'end') state.end = seg.end
-  })
-  return state
-}
-
-/* 快照 → 接口条目；撤销定稿时没有旧正文就退回识别原文，避免提交空文本 */
-function itemFromState(id, fields, state, revision) {
-  const item = { id }
-  if (typeof revision === 'number') item.revision = revision
-  if (fields.includes('final')) {
-    const text = (state.final || state.post || '').trim()
-    if (text) item.finalText = text
-  }
-  if (fields.includes('locked')) {
-    if (state.locked === false) item.locked = false
-    else if (!item.finalText) item.locked = true
-  }
-  if (fields.includes('pid') && state.pid) item.pid = state.pid
-  if (fields.includes('start') && typeof state.start === 'number') {
-    item.start = state.start
-    item.end = state.end
-  }
-  return item
-}
-
-/* 统一提交：一次批量请求 + 一条撤销记录；失败条目只提示不中断 */
-async function commitChanges(label, changes) {
-  if (!changes.length) {
-    showToast({ message: '没有需要更新的片段', tone: 'info' })
-    return null
-  }
-  const items = changes.map((row) => itemFromState(row.id, row.fields, row.after, row.revision))
-  const entries = changes.map((row) => ({
-    id: row.id,
-    fields: row.fields,
-    before: row.before,
-    after: row.after
-  }))
-  batchBusy.value = true
-  try {
-    const data = await API.saveSegmentsBatch(items)
-    const updated = data.updated || []
-    updated.forEach((row) => {
-      const seg = segments.value.find((item) => item.id === row.id)
-      if (seg) applySaved(seg, row)
-    })
-    if (updated.length) {
-      historyStack.value.push({ label, entries })
-      redoStack.value = []
-    }
-    const skipped = data.skipped || []
-    if (skipped.length) {
-      showToast({
-        message: `${label}：成功 ${updated.length} 段，失败 ${skipped.length} 段（${skipped[0].message}）`,
-        tone: 'warning'
-      })
-      /* 冲突或已锁定：拉一次服务端最新数据，避免界面继续基于旧版本改 */
-      if (skipped.some((item) => item.code === 40901 || item.code === 40902)) load()
-    } else {
-      showToast({ message: `${label}：共 ${updated.length} 段`, tone: 'success' })
-    }
-    return { updated, skipped }
-  } catch (e) {
-    showToast({ message: e.message, tone: 'error' })
-    return null
-  } finally {
-    batchBusy.value = false
-  }
-}
-
-/* 撤销：把记录里的「改前」快照回写；redo 反向再做一遍 */
-async function undo() {
-  const entry = historyStack.value.pop()
-  if (!entry) {
-    showToast({ message: '没有可撤销的操作', tone: 'info' })
-    return
-  }
-  const items = entry.entries.map((row) => {
-    const seg = segments.value.find((item) => item.id === row.id)
-    return itemFromState(row.id, row.fields, row.before, seg ? seg.revision : undefined)
-  })
-  batchBusy.value = true
-  try {
-    const data = await API.saveSegmentsBatch(items)
-    const updated = data.updated || []
-    updated.forEach((row) => {
-      const seg = segments.value.find((item) => item.id === row.id)
-      if (seg) applySaved(seg, row)
-    })
-    if (updated.length) redoStack.value.push(entry)
-    const skipped = data.skipped || []
-    if (skipped.length) {
-      showToast({ message: `撤销失败 ${skipped.length} 段：${skipped[0].message}`, tone: 'warning' })
-      load()
-    } else {
-      showToast({ message: `已撤销：${entry.label}`, tone: 'success' })
-    }
-  } catch (e) {
-    historyStack.value.push(entry)
-    showToast({ message: e.message, tone: 'error' })
-  } finally {
-    batchBusy.value = false
-  }
-}
-
-async function redo() {
-  const entry = redoStack.value.pop()
-  if (!entry) {
-    showToast({ message: '没有可重做的操作', tone: 'info' })
-    return
-  }
-  const items = entry.entries.map((row) => {
-    const seg = segments.value.find((item) => item.id === row.id)
-    return itemFromState(row.id, row.fields, row.after, seg ? seg.revision : undefined)
-  })
-  batchBusy.value = true
-  try {
-    const data = await API.saveSegmentsBatch(items)
-    const updated = data.updated || []
-    updated.forEach((row) => {
-      const seg = segments.value.find((item) => item.id === row.id)
-      if (seg) applySaved(seg, row)
-    })
-    if (updated.length) historyStack.value.push(entry)
-    const skipped = data.skipped || []
-    if (skipped.length) {
-      showToast({ message: `重做失败 ${skipped.length} 段：${skipped[0].message}`, tone: 'warning' })
-      load()
-    } else {
-      showToast({ message: `已重做：${entry.label}`, tone: 'success' })
-    }
-  } catch (e) {
-    redoStack.value.push(entry)
-    showToast({ message: e.message, tone: 'error' })
-  } finally {
-    batchBusy.value = false
-  }
-}
-
-/* ---------- 多选与批量操作 ---------- */
-
-function toggleMulti() {
-  multi.value = !multi.value
-  if (!multi.value) checked.value = []
-}
-
-function toggleChecked(id) {
-  if (checked.value.includes(id)) checked.value = checked.value.filter((item) => item !== id)
-  else checked.value = [...checked.value, id]
-}
-
-/* 全选当前筛选范围（说话人 / 低置信度 / 搜索词都算） */
-function checkAllVisible() {
-  const ids = visibleSegments.value.map((seg) => seg.id)
-  const all = ids.every((id) => checked.value.includes(id))
-  checked.value = all ? checked.value.filter((id) => !ids.includes(id)) : Array.from(new Set([...checked.value, ...ids]))
-}
-
-async function batchFinalize() {
-  const changes = checkedSegments.value
-    .filter((seg) => !seg.locked && canEditSeg(seg))
-    .map((seg) => {
-      const text = (seg.final || seg.post || '').trim()
-      if (!text) return null
-      return {
-        id: seg.id,
-        revision: seg.revision,
-        fields: ['final', 'locked'],
-        before: stateOf(seg, ['final', 'locked']),
-        after: { final: text, locked: true }
-      }
-    })
-    .filter(Boolean)
-  if (!changes.length) {
-    showToast({ message: '选中的片段都已定稿，或没有可定稿的正文', tone: 'info' })
-    return
-  }
-  const result = await commitChanges(`批量定稿 ${changes.length} 段`, changes)
-  if (result && result.updated.length) {
-    checked.value = []
-    multi.value = false
-  }
-}
-
-async function batchUnlock() {
-  if (!isHostRole.value) {
-    showToast({ message: '只有主持人可以解锁已定稿片段', tone: 'warning' })
-    return
-  }
-  const changes = checkedSegments.value
-    .filter((seg) => seg.locked)
-    .map((seg) => ({
-      id: seg.id,
-      revision: seg.revision,
-      fields: ['locked'],
-      before: stateOf(seg, ['locked']),
-      after: { locked: false }
-    }))
-  if (!changes.length) {
-    showToast({ message: '选中的片段都不是锁定状态', tone: 'info' })
-    return
-  }
-  const result = await commitChanges(`批量解锁 ${changes.length} 段`, changes)
-  if (result && result.updated.length) checked.value = []
-}
-
 /* ---------- 说话人纠错：改 pid，等于把整段挪到另一个人的音轨 ---------- */
 
 async function changeSpeaker(pid) {
@@ -614,177 +380,6 @@ async function changeSpeaker(pid) {
       after: { pid: next }
     }
   ])
-}
-
-/* ---------- 专有词表：本地保存规则，批量替换当前筛选范围 ---------- */
-
-function loadGlossary() {
-  try {
-    const raw = localStorage.getItem(GLOSSARY_KEY)
-    const list = raw ? JSON.parse(raw) : []
-    return Array.isArray(list)
-      ? list.filter((item) => item && typeof item.from === 'string' && item.from)
-      : []
-  } catch (e) {
-    return []
-  }
-}
-
-function persistGlossary() {
-  try {
-    localStorage.setItem(GLOSSARY_KEY, JSON.stringify(glossary.value))
-  } catch (e) {
-    /* 隐私模式下写不进去，词表只在本次会话生效 */
-  }
-}
-
-function addGlossaryRule() {
-  const from = glossaryDraft.value.from.trim()
-  const to = glossaryDraft.value.to.trim()
-  if (!from || !to) {
-    showToast({ message: '错误词和正确词都要填', tone: 'warning' })
-    return
-  }
-  if (glossary.value.some((item) => item.from === from)) {
-    showToast({ message: '这条规则已存在', tone: 'warning' })
-    return
-  }
-  glossary.value = [...glossary.value, { from, to }]
-  glossaryDraft.value = { from: '', to: '' }
-  persistGlossary()
-}
-
-function removeGlossaryRule(index) {
-  glossary.value = glossary.value.filter((_, item) => item !== index)
-  persistGlossary()
-}
-
-function replaceByGlossary(text) {
-  let out = String(text || '')
-  glossary.value.forEach((rule) => {
-    out = out.split(rule.from).join(rule.to)
-  })
-  return out
-}
-
-async function applyGlossary() {
-  if (!glossary.value.length) {
-    showToast({ message: '词表还是空的，先加一条规则', tone: 'warning' })
-    return
-  }
-  const changes = []
-  let lockedCount = 0
-  visibleSegments.value.forEach((seg) => {
-    /* 参会者只替换自己的片段，其余交给主持人处理 */
-    if (!canEditSeg(seg)) return
-    if (seg.locked) {
-      lockedCount += 1
-      return
-    }
-    const base = seg.final || seg.post || ''
-    const next = replaceByGlossary(base)
-    if (next && next !== base) {
-      changes.push({
-        id: seg.id,
-        revision: seg.revision,
-        fields: ['final', 'locked'],
-        before: stateOf(seg, ['final', 'locked']),
-        after: { final: next, locked: false }
-      })
-    }
-  })
-  if (!changes.length) {
-    showToast({
-      message: lockedCount
-        ? `当前范围没有可替换的未锁定片段（${lockedCount} 段已锁定）`
-        : '当前范围没有命中词表的片段',
-      tone: 'info'
-    })
-    return
-  }
-  const result = await commitChanges(`应用词表 ${changes.length} 段`, changes)
-  if (result) {
-    glossaryOpen.value = false
-    if (lockedCount) {
-      showToast({ message: `${lockedCount} 段已锁定，未自动替换`, tone: 'info' })
-    }
-  }
-}
-
-/* ---------- 修订历史 ---------- */
-
-async function openRevisions() {
-  if (!selected.value) return
-  revisionOpen.value = true
-  revisionLoading.value = true
-  revisions.value = []
-  try {
-    const list = await API.fetchSegmentRevisions(selected.value.id)
-    revisions.value = Array.isArray(list) ? list : []
-  } catch (e) {
-    showToast({ message: e.message, tone: 'error' })
-  } finally {
-    revisionLoading.value = false
-  }
-}
-
-function fmtWhen(ts) {
-  const date = new Date(Number(ts) || 0)
-  if (!Number.isFinite(date.getTime())) return ''
-  return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')} ${String(
-    date.getHours()
-  ).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
-}
-
-function revLabel(key) {
-  return { final: '定稿正文', start: '开始时间', end: '结束时间', locked: '锁定', pid: '说话人' }[key] || key
-}
-
-function revValue(rev, key) {
-  const value = rev.after ? rev.after[key] : null
-  if (key === 'locked') return value ? '已锁定' : '未锁定'
-  if (key === 'pid') return value ? pById(String(value)).name : '—'
-  if (key === 'start' || key === 'end') return fmtTime(Number(value) || 0)
-  if (key === 'final') return String(value || '') || '—'
-  return String(value === null || value === undefined ? '' : value) || '—'
-}
-
-function revFields(rev) {
-  return Object.keys(rev.after || {})
-}
-
-/* 恢复某次修订：先把锁定解开，再整体回写该版本的字段，同样进撤销栈 */
-async function restoreRevision(rev) {
-  const seg = selected.value
-  if (!seg || !rev) return
-  if (!canEditSelected.value) {
-    showToast({ message: '只能编辑自己的片段', tone: 'warning' })
-    return
-  }
-  if (seg.locked && !isHostRole.value) {
-    showToast({ message: '只有主持人可以解锁已定稿片段', tone: 'warning' })
-    return
-  }
-  const target = rev.after || {}
-  if (seg.locked && typeof target.final === 'string' && target.final !== (seg.final || '')) {
-    await commitChanges('解锁以恢复修订', [
-      {
-        id: seg.id,
-        revision: seg.revision,
-        fields: ['locked'],
-        before: stateOf(seg, ['locked']),
-        after: { locked: false }
-      }
-    ])
-  }
-  const current = segments.value.find((item) => item.id === seg.id) || seg
-  const fields = ['final', 'locked', 'pid', 'start', 'end']
-  const before = stateOf(current, fields)
-  const after = { ...before, ...target }
-  const result = await commitChanges(`恢复 r${rev.revision}`, [
-    { id: current.id, revision: current.revision, fields, before, after }
-  ])
-  if (result && result.updated.length) revisionOpen.value = false
 }
 
 /* ---------- 快捷键 ---------- */
@@ -851,7 +446,6 @@ function onKeydown(e) {
   }
 }
 
-
 /* 切到下一段 / 上一段：键盘 J、K 与方向键也走这两个函数 */
 function goNext() {
   const index = segments.value.findIndex((item) => item.id === selectedId.value)
@@ -873,224 +467,6 @@ function goPrev() {
   const prev = segments.value[index - 1]
   if (prev) selectSeg(prev.id)
   else showToast({ message: '已经是第一段', tone: 'info' })
-}
-
-/* ---------- 合流混音播放控制 ---------- */
-function waitMixReady(element) {
-  return new Promise((resolve) => {
-    let settled = false
-    const finish = (ok) => {
-      if (settled) return
-      settled = true
-      element.onloadedmetadata = null
-      element.onerror = null
-      resolve(ok)
-    }
-    element.onloadedmetadata = () => finish(true)
-    element.onerror = () => finish(false)
-    window.setTimeout(() => finish(element.readyState >= 1), 8000)
-  })
-}
-
-function resetMix() {
-  mixToken += 1
-  window.cancelAnimationFrame(mixRaf)
-  mixRaf = 0
-  playing.value = false
-  player.destroy()
-  player = createMixPlayer()
-  mixTracks.value = []
-  mixDuration.value = 0
-  mixLoaded.value = 0
-  mixTotal.value = 0
-  mixError.value = ''
-  autoPlayTried = false
-  if (mixHost.value) mixHost.value.innerHTML = ''
-}
-
-function reloadMix() {
-  const id = meetingId.value
-  resetMix()
-  loadMix(id)
-}
-
-async function loadMix(id) {
-  const token = mixToken
-  mixLoading.value = true
-  mixError.value = ''
-  try {
-    const detail = await API.fetchMeetingDetail(id)
-    if (token !== mixToken) return
-    const list = (detail.assets || []).filter((item) => item && item.id)
-    mixTotal.value = list.length
-    if (!list.length) return
-
-    /* 同一个人可能有多段，按 participantId 合成一路音轨 */
-    const groups = new Map()
-    list.forEach((asset) => {
-      const key = asset.participantId || asset.id
-      if (!groups.has(key)) {
-        groups.set(key, {
-          id: key,
-          name: asset.name || '参会者',
-          avatar: asset.avatar || '',
-          color: asset.color || '#0A84FF'
-        })
-      }
-    })
-    mixTracks.value = [...groups.values()].map((group) => ({
-      ...group,
-      muted: false,
-      volume: 1,
-      failed: 0,
-      segments: []
-    }))
-    const byId = new Map(mixTracks.value.map((track) => [track.id, track]))
-
-    const clips = []
-    for (const asset of list) {
-      if (token !== mixToken) return
-      const track = byId.get(asset.participantId || asset.id)
-      if (!track) continue
-      const element = new Audio()
-      element.preload = 'metadata'
-      element.src = API.assetStreamUrl(id, asset.id)
-      if (mixHost.value) mixHost.value.appendChild(element)
-      const ready = await waitMixReady(element)
-      if (token !== mixToken) return
-      mixLoaded.value += 1
-      if (!ready) {
-        track.failed += 1
-        continue
-      }
-      const start = Math.max(0, Number(asset.offsetMs) || 0) / 1000
-      const declared = Math.max(0, Number(asset.durationMs) || 0) / 1000
-      const actual = Number.isFinite(element.duration) ? element.duration : 0
-      const length = declared || actual
-      clips.push({ pid: track.id, start, length, element, active: false })
-      track.segments.push({ id: asset.id, start, sec: length || actual || 0 })
-    }
-    if (token !== mixToken) return
-    mixDuration.value = player.setClips(clips)
-    seekMix(playT.value)
-  } catch (e) {
-    if (token === mixToken) mixError.value = (e && e.message) || '音轨加载失败'
-  } finally {
-    if (token === mixToken) {
-      mixLoading.value = false
-      maybeAutoPlay()
-    }
-  }
-}
-
-function maybeAutoPlay() {
-  if (autoPlayTried) return
-  if (loading.value || mixLoading.value || !hasAudio.value) return
-  if (route.query.play !== '1') {
-    autoPlayTried = true
-    return
-  }
-  autoPlayTried = true
-  window.setTimeout(() => {
-    if (!playing.value && hasAudio.value) togglePlay()
-  }, 100)
-}
-
-function pctMix(seconds) {
-  const total = mixDuration.value || duration.value || 1
-  return `${Math.max(0, Math.min(100, ((Number(seconds) || 0) / total) * 100))}%`
-}
-
-function seekMix(seconds) {
-  const limit = hasAudio.value && mixDuration.value ? mixDuration.value : duration.value
-  const value = Math.max(0, Math.min(Number(seconds) || 0, limit || 0))
-  if (hasAudio.value && mixDuration.value) player.seek(value)
-  playT.value = value
-}
-
-function scrubMix(event) {
-  const rect = event.currentTarget.getBoundingClientRect()
-  if (!rect.width) return
-  seekMix(((event.clientX - rect.left) / rect.width) * (mixDuration.value || duration.value))
-}
-
-/* 点击时间尺空白处直接定位，不用先选片段 */
-function seekFromRuler(event) {
-  const rect = event.currentTarget.getBoundingClientRect()
-  if (!rect.width) return
-  seekMix(((event.clientX - rect.left) / rect.width) * duration.value)
-}
-
-function mixLoop() {
-  mixRaf = 0
-  if (!playing.value) return
-  const pos = player.position()
-  playT.value = pos
-  const end = mixDuration.value || duration.value
-  if (pos >= end - 0.03) {
-    player.pause()
-    playing.value = false
-    playT.value = end
-    return
-  }
-  mixRaf = window.requestAnimationFrame(mixLoop)
-}
-
-function togglePlay() {
-  if (!hasAudio.value || !mixDuration.value) {
-    showToast({ message: '这场会议没有可回放的音频，无法试听', tone: 'info' })
-    return
-  }
-  if (playing.value) {
-    player.pause()
-    playing.value = false
-    window.cancelAnimationFrame(mixRaf)
-    mixRaf = 0
-    playT.value = Math.min(player.position(), mixDuration.value)
-    return
-  }
-  const end = mixDuration.value
-  const from = playT.value >= end - 0.05 ? 0 : playT.value
-  player.play(from)
-  playing.value = true
-  playT.value = from
-  mixRaf = window.requestAnimationFrame(mixLoop)
-}
-
-function skipBy(seconds) {
-  seekMix(playT.value + seconds)
-}
-
-function toggleTrackMute(track) {
-  track.muted = !track.muted
-  player.setTrackVolume(track.id, track.muted ? 0 : track.volume)
-}
-
-function changeTrackVolume(track) {
-  if (track.muted && track.volume > 0) track.muted = false
-  player.setTrackVolume(track.id, track.muted ? 0 : track.volume)
-}
-
-/* 工作台快捷导出：把全部参会者音轨合并成一个多音轨 MP4 / MKV（主持人） */
-async function exportMix() {
-  if (!isHostRole.value || exportingMix.value) return
-  if (!hasAudio.value) {
-    showToast({ message: '这场会议没有可合并的音轨', tone: 'warning' })
-    return
-  }
-  exportingMix.value = true
-  try {
-    const ext = mixFormat.value
-    const raw = String((meeting.value && meeting.value.title) || '会议').split('·')[0].trim()
-    const base = raw.replace(/[\\/:*?"<>|]/g, '') || '会议'
-    const fileName = `${base}_多音轨.${ext}`
-    await API.downloadAudioMix(meetingId.value, fileName, null, ext)
-    showToast({ message: `已开始下载多音轨 ${ext.toUpperCase()} 文件`, tone: 'success' })
-  } catch (e) {
-    showToast({ message: (e && e.message) || '导出失败', tone: 'error' })
-  } finally {
-    exportingMix.value = false
-  }
 }
 
 async function rerun() {
@@ -1277,6 +653,77 @@ async function load() {
   }
 }
 
+/* ---------- 子组件回写 ---------- */
+
+function onMixFormat(value) {
+  mixFormat.value = value
+}
+
+function onSpeaker(value) {
+  speaker.value = value
+}
+
+function onQuery(value) {
+  query.value = value
+}
+
+function onLowOnly(value) {
+  lowOnly.value = value
+}
+
+function onSource(value) {
+  source.value = value
+}
+
+function onCorrectedText(value) {
+  correctedText.value = value
+}
+
+function onFinalText(value) {
+  finalText.value = value
+}
+
+function onTimeStart(value) {
+  timeStart.value = value
+}
+
+function onTimeEnd(value) {
+  timeEnd.value = value
+}
+
+function onGlossaryVisible(value) {
+  glossaryOpen.value = value
+}
+
+function onGlossaryDraft(value) {
+  glossaryDraft.value = value
+}
+
+function onRevisionVisible(value) {
+  revisionOpen.value = value
+}
+
+function onHelpVisible(value) {
+  helpOpen.value = value
+}
+
+function openGlossary() {
+  glossaryOpen.value = true
+}
+
+function openHelp() {
+  helpOpen.value = true
+}
+
+function clearChecked() {
+  checked.value = []
+}
+
+function onTrackVolume(track, value) {
+  track.volume = value
+  changeTrackVolume(track)
+}
+
 watch(
   selectedId,
   () => {
@@ -1301,10 +748,6 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  playing.value = false
-  mixToken += 1
-  window.cancelAnimationFrame(mixRaf)
-  player.destroy()
   closeProcessingStream()
   window.removeEventListener('keydown', onKeydown)
 })
@@ -1364,7 +807,7 @@ onBeforeUnmount(() => {
       <div v-if="isHostRole && postModel === null" class="detail-model-warn">
         <Icon name="alert-triangle" :size="14" />
         <span>当前设备未安装会后识别模型，任务保持等待；到设置里下载模型后会自动继续。</span>
-        <FpButton size="sm" variant="glass" @click="router.push('/settings')">去设置导入模型</FpButton>
+        <FpButton size="sm" variant="glass" @click="router.push('/settings')">去设置下载模型</FpButton>
       </div>
     </div>
 
@@ -1378,543 +821,148 @@ onBeforeUnmount(() => {
       <div class="stat hot"><span>待确认</span><strong>{{ pending }}<em>段</em></strong></div>
     </div>
 
-    <FpCard class="glass-card work-mix reveal" :bordered="false" shadow="never">
-      <div class="card-head">
-        <div>
-          <h2>合流混音</h2>
-          <p v-if="hasAudio">{{ mixSummary }}</p>
-          <p v-else>把所有参会者音轨按录制偏移对齐，边听边校对字幕</p>
-        </div>
-        <div class="wm-head-actions">
-          <FpSegmented v-model="mixFormat" :items="mixFormatItems" size="sm" />
-          <FpButton
-            v-if="isHostRole"
-            size="sm"
-            variant="primary"
-            :loading="exportingMix"
-            :disabled="!hasAudio || exportingMix || meeting.status === 'expired'"
-            title="合并全部参会者音轨并下载 MP4 / MKV（多音轨、严格等长）"
-            @click="exportMix"
-          >
-            <Icon name="download" :size="13" />{{ exportingMix ? '正在合并…' : '导出多音轨' }}
-          </FpButton>
-          <span v-else class="wm-export-hint">仅主持人可导出合并音轨</span>
-        </div>
-      </div>
+    <MixPlayer
+      :has-audio="hasAudio"
+      :mix-summary="mixSummary"
+      :mix-empty-text="mixEmptyText"
+      :mix-format="mixFormat"
+      :mix-format-items="mixFormatItems"
+      :exporting-mix="exportingMix"
+      :is-host-role="isHostRole"
+      :meeting-status="meeting.status"
+      :mix-loading="mixLoading"
+      :mix-loaded="mixLoaded"
+      :mix-total="mixTotal"
+      :mix-error="mixError"
+      :mix-tracks="mixTracks"
+      :playing="playing"
+      :play-t="playT"
+      :mix-duration="mixDuration"
+      :duration="duration"
+      @update:mix-format="onMixFormat"
+      @toggle-play="togglePlay"
+      @skip="skipBy"
+      @scrub="scrubMixRatio"
+      @reload="reloadMix"
+      @export="exportMix"
+      @toggle-mute="toggleTrackMute"
+      @track-volume="onTrackVolume"
+    />
 
-      <div v-if="mixLoading" class="wm-state">
-        <span class="spinner" />
-        <span>正在载入音轨 {{ mixLoaded }}/{{ mixTotal || '…' }}…</span>
-      </div>
-      <div v-else-if="mixError" class="wm-state error">
-        <Icon name="alert-triangle" :size="16" />
-        <span>音轨加载失败：{{ mixError }}</span>
-        <FpButton size="sm" variant="glass" @click="reloadMix">重试</FpButton>
-      </div>
-      <div v-else-if="!hasAudio" class="wm-state">
-        <Icon name="headphones" :size="16" />
-        <span>{{ mixEmptyText }}</span>
-      </div>
-      <template v-else>
-        <div class="mix-transport">
-          <button class="play-btn" type="button" :aria-label="playing ? '暂停' : '播放试听'" @click="togglePlay">
-            <Icon :name="playing ? 'pause' : 'play'" :size="20" />
-          </button>
-          <div class="mix-time">
-            <strong class="mono">{{ fmtTime(playT) }}</strong>
-            <span class="mono">/ {{ fmtDuration(mixDuration) }}</span>
-          </div>
-          <div class="spacer" />
-          <span class="wm-tip">点击片段或时间尺可定位</span>
-          <FpButton size="sm" variant="glass" @click="skipBy(-5)">
-            <Icon name="skip-back" :size="13" />5 秒
-          </FpButton>
-          <FpButton size="sm" variant="glass" @click="skipBy(5)">
-            5 秒<Icon name="skip-forward" :size="13" />
-          </FpButton>
-        </div>
+    <WaveToolbar
+      :speaker-chips="speakerChips"
+      :speaker="speaker"
+      :query="query"
+      :low-only="lowOnly"
+      :multi="multi"
+      :can-undo="canUndo"
+      :can-redo="canRedo"
+      :batch-busy="batchBusy"
+      :playing="playing"
+      :play-t="playT"
+      @update:speaker="onSpeaker"
+      @update:query="onQuery"
+      @update:low-only="onLowOnly"
+      @toggle-multi="toggleMulti"
+      @undo="undo"
+      @redo="redo"
+      @open-glossary="openGlossary"
+      @open-help="openHelp"
+      @toggle-play="togglePlay"
+    />
 
-        <div
-          class="mix-scrub"
-          role="slider"
-          tabindex="0"
-          aria-label="播放进度"
-          :aria-valuemin="0"
-          :aria-valuemax="Math.round(mixDuration)"
-          :aria-valuenow="Math.round(playT)"
-          @click="scrubMix"
-          @keydown.left.prevent="skipBy(-2)"
-          @keydown.right.prevent="skipBy(2)"
-        >
-          <span class="mix-fill" :style="{ width: pctMix(playT) }" />
-          <span class="mix-knob" :style="{ left: pctMix(playT) }" />
-        </div>
-
-        <div class="wm-tracks">
-          <div v-for="track in mixTracks" :key="track.id" class="wm-track">
-            <div class="wm-track-head">
-              <UserAvatar size="sm" :name="track.name" :src="track.avatar" :color="track.color" />
-              <strong class="wm-name">{{ track.name }}</strong>
-              <span class="wm-meta">
-                {{ track.segments.length }} 段
-                <template v-if="track.failed"> · {{ track.failed }} 段读取失败</template>
-              </span>
-              <span class="spacer" />
-              <input
-                class="wm-vol"
-                type="range"
-                min="0"
-                max="100"
-                step="1"
-                :value="Math.round(track.volume * 100)"
-                :aria-label="`${track.name} 音量`"
-                @input="track.volume = Number($event.target.value) / 100; changeTrackVolume(track)"
-              />
-              <button
-                type="button"
-                class="wm-mute"
-                :class="{ on: track.muted }"
-                :title="track.muted ? '取消静音' : '静音'"
-                :aria-label="`${track.name} ${track.muted ? '取消静音' : '静音'}`"
-                @click="toggleTrackMute(track)"
-              >
-                <Icon :name="track.muted ? 'mic-off' : 'headphones'" :size="13" />{{ track.muted ? '已静音' : '静音' }}
-              </button>
-            </div>
-            <div class="wm-line">
-              <span
-                v-for="seg in track.segments"
-                :key="seg.id"
-                class="wm-seg"
-                :style="{ left: pctMix(seg.start), width: pctMix(seg.sec), background: track.color }"
-              />
-              <span class="wm-head" :style="{ left: pctMix(playT) }" />
-            </div>
-          </div>
-        </div>
-      </template>
-    </FpCard>
-
-    <div class="tl-toolbar reveal">
-      <div class="chips">
-        <button
-          v-for="chip in speakerChips"
-          :key="chip.id"
-          type="button"
-          class="chip"
-          :class="{ active: speaker === chip.id }"
-          @click="speaker = chip.id"
-        >
-          <span class="swatch" :style="{ background: chip.color }" />{{ chip.name }}
-        </button>
-      </div>
-      <div class="spacer" />
-      <div class="search-wrap">
-        <span class="ico-slot"><Icon name="search" :size="15" /></span>
-        <FpInput v-model="query" class="search-input" placeholder="搜索字幕内容" size="sm" />
-      </div>
-      <div class="inline-switch">
-        只看低置信度
-        <FpSwitch v-model="lowOnly" size="sm" />
-      </div>
-      <FpButton size="sm" variant="glass" @click="toggleMulti">
-        <Icon name="check-square" :size="14" />{{ multi ? '退出多选' : '多选' }}
-      </FpButton>
-      <FpButton size="sm" variant="ghost" :disabled="!canUndo || batchBusy" @click="undo">
-        <Icon name="rotate-ccw" :size="14" />撤销
-      </FpButton>
-      <FpButton size="sm" variant="ghost" :disabled="!canRedo || batchBusy" @click="redo">
-        <Icon name="rotate-cw" :size="14" />重做
-      </FpButton>
-      <FpButton size="sm" variant="glass" @click="glossaryOpen = true">词表</FpButton>
-      <FpButton size="sm" variant="ghost" title="快捷键说明" @click="helpOpen = true">?</FpButton>
-      <FpButton size="sm" variant="glass" title="试听合流音频（空格）" @click="togglePlay">
-        <Icon :name="playing ? 'pause' : 'play'" :size="14" />{{ playing ? '暂停' : '试听' }}
-      </FpButton>
-      <span class="mono play-clock">{{ fmtTime(playT) }}</span>
-    </div>
-
-    <div v-if="multi" class="batch-bar reveal">
-      <span class="batch-count">已选 {{ checkedCount }} 段</span>
-      <FpButton size="sm" variant="ghost" @click="checkAllVisible">全选 / 反选当前筛选</FpButton>
-      <FpButton size="sm" variant="ghost" :disabled="!checkedCount" @click="checked = []">清空选择</FpButton>
-      <div class="spacer" />
-      <FpButton
-        size="sm"
-        variant="primary"
-        :loading="batchBusy"
-        :disabled="!checkedCount"
-        @click="batchFinalize"
-      >
-        批量定稿
-      </FpButton>
-      <FpButton
-        v-if="isHostRole"
-        size="sm"
-        variant="glass"
-        :loading="batchBusy"
-        :disabled="!checkedCount"
-        @click="batchUnlock"
-      >
-        批量解锁
-      </FpButton>
-    </div>
+    <BatchBar
+      v-if="multi"
+      :checked-count="checkedCount"
+      :batch-busy="batchBusy"
+      :is-host-role="isHostRole"
+      @check-all="checkAllVisible"
+      @clear="clearChecked"
+      @finalize="batchFinalize"
+      @unlock="batchUnlock"
+    />
 
     <div class="tl-wrap">
-      <section class="tl reveal" aria-label="会议时间轴">
-        <div class="tl-labels">
-          <div class="tl-corner">参会者 / 时间</div>
-          <div
-            v-for="p in participants"
-            :key="p.id"
-            class="lane-label"
-            :class="{ dim: speaker !== 'all' && speaker !== p.id }"
-          >
-            <UserAvatar :name="p.name" :src="p.avatar" :color="p.c" />
-            <div class="lane-name">
-              <strong>{{ p.name }}</strong>
-              <span>{{ p.role }}</span>
-            </div>
-          </div>
-        </div>
+      <Waveline
+        :participants="participants"
+        :visible-segments="visibleSegments"
+        :speaker="speaker"
+        :selected-id="selectedId"
+        :checked="checked"
+        :multi="multi"
+        :ticks="ticks"
+        :duration="duration"
+        :canvas-width="CANVAS_W"
+        :scale="scale"
+        :play-t="playT"
+        @select="selectSeg"
+        @toggle-check="toggleChecked"
+        @seek-ruler="seekRulerRatio"
+      />
 
-        <div class="tl-scroll">
-          <div class="tl-canvas" :style="{ width: `${CANVAS_W}px` }">
-            <div class="ruler" title="点击时间尺定位试听" @click="seekFromRuler">
-              <div
-                v-for="tick in ticks"
-                :key="tick.t"
-                class="tick"
-                :style="{ left: `${tick.left}px` }"
-              >
-                <span v-if="tick.t < duration">{{ fmtTime(tick.t) }}</span>
-              </div>
-            </div>
-
-            <div
-              v-for="p in participants"
-              :key="p.id"
-              class="lane"
-              :class="{ dim: speaker !== 'all' && speaker !== p.id }"
-            >
-              <button
-                v-for="seg in segsOf(p.id)"
-                :key="seg.id"
-                type="button"
-                class="seg"
-                :class="{
-                  low: isLow(seg),
-                  done: !!seg.final,
-                  sel: seg.id === selectedId,
-                  chk: checked.includes(seg.id)
-                }"
-                :style="segStyle(seg)"
-                :title="`${fmtTime(seg.start)} · ${seg.post}`"
-                @click="multi ? toggleChecked(seg.id) : selectSeg(seg.id)"
-              >
-                {{ seg.post }}
-              </button>
-            </div>
-
-            <div class="playhead" :style="{ left: `${playT * scale}px` }" />
-          </div>
-        </div>
-      </section>
-
-      <FpCard class="glass-card is-flush editor reveal" :bordered="false" shadow="never">
-        <div class="editor-head">
-          <div v-if="selected" class="editor-who">
-            <UserAvatar
-              size="sm"
-              :name="pById(selected.pid).name"
-              :src="pById(selected.pid).avatar"
-              :color="pById(selected.pid).c"
-            />
-            <div>
-              <strong>
-                {{ pById(selected.pid).name }} · {{ fmtTime(selected.start) }} – {{ fmtTime(selected.end) }}
-              </strong>
-              <span>
-                {{ selected.locked ? '已定稿 · 已锁定' : selected.final ? '已定稿 · 修订中' : '待确认' }} ·
-                置信度 {{ confText }}
-              </span>
-            </div>
-          </div>
-          <div v-else class="editor-who">
-            <div class="avatar sm" style="--c: var(--color-accent)">未</div>
-            <div><strong>未选择片段</strong><span>从左侧时间轴点选一段</span></div>
-          </div>
-          <FpTag v-if="selected && selected.locked" type="info" size="sm">已锁定</FpTag>
-          <FpTag v-else-if="selected" :type="isLow(selected) ? 'warning' : 'success'" size="sm">
-            {{ isLow(selected) ? '低置信度' : '高置信度' }}
-          </FpTag>
-          <FpButton v-if="selected" size="sm" variant="ghost" @click="openRevisions">修订历史</FpButton>
-        </div>
-
-        <div v-if="selected" class="editor-body">
-          <div>
-            <div class="field-row">
-              <span class="label">说话人</span>
-              <span class="tiny">{{ lockedSeg ? '已锁定' : (isHostRole ? '识别错了直接改，整段会换到对应音轨' : '仅主持人可纠正说话人') }}</span>
-            </div>
-            <FpSelect
-              :model-value="speakerPid"
-              :options="speakerOptions"
-              size="sm"
-              :disabled="readonlySeg || !isHostRole"
-              placeholder="选择说话人"
-              @change="changeSpeaker"
-            />
-          </div>
-
-          <div>
-            <div class="field-row">
-              <span class="label">识别原文</span>
-              <FpSegmented v-model="source" :items="sourceItems" size="sm" />
-            </div>
-            <FpTextarea :model-value="rawText" readonly :rows="3" />
-          </div>
-
-          <div>
-            <div class="field-row">
-              <span class="label">自动校正</span>
-              <span class="tiny">{{ lockedSeg ? '片段已锁定' : (!canEditSelected ? '只能编辑自己的片段' : '专有词表 v3 · 未被人工覆盖') }}</span>
-            </div>
-            <FpTextarea v-model="correctedText" :rows="3" :disabled="readonlySeg" />
-          </div>
-
-          <div>
-            <div class="field-row">
-              <span class="label">人工定稿</span>
-              <span class="tiny">{{ !canEditSelected ? '只能编辑自己的片段' : (lockedSeg ? '已锁定，需主持人解锁' : '定稿后自动锁定，需解锁才能再改') }}</span>
-            </div>
-            <FpTextarea
-              v-model="finalText"
-              :rows="3"
-              :disabled="readonlySeg"
-              placeholder="确认无误可直接定稿，或在此改写"
-            />
-          </div>
-
-          <div class="conf">
-            <span>置信度</span>
-            <div class="conf-bar">
-              <i :class="{ warn: isLow(selected) }" :style="{ width: `${confPct || 0}%` }" />
-            </div>
-            <span class="mono">{{ confText }}</span>
-          </div>
-
-          <div class="time-tune">
-            <span class="label">时间</span>
-            <FpInput v-model="timeStart" size="sm" :disabled="readonlySeg" />
-            <span class="text-dim">—</span>
-            <FpInput v-model="timeEnd" size="sm" :disabled="readonlySeg" />
-            <FpButton size="sm" variant="glass" :disabled="readonlySeg" @click="applyTime">应用</FpButton>
-          </div>
-        </div>
-
-        <div v-else class="editor-empty">
-          点击时间轴上的任意片段开始校对<br />
-          绿色圆点表示已经人工定稿
-        </div>
-
-        <div v-if="selected" class="editor-foot">
-          <FpButton size="sm" variant="ghost" @click="goPrev">
-            <Icon name="skip-back" :size="14" />上一段
-          </FpButton>
-          <FpButton v-if="lockedSeg && isHostRole" size="sm" variant="glass" :loading="saving" @click="unlockSegment">
-            <Icon name="unlock" :size="14" />解锁
-          </FpButton>
-          <FpButton
-            v-else-if="!lockedSeg"
-            size="sm"
-            variant="primary"
-            :loading="saving"
-            :disabled="!canEditSelected"
-            @click="saveSegment"
-          >
-            <Icon name="check" :size="14" />定稿
-          </FpButton>
-          <span v-if="selected && denyReason" class="tiny">{{ denyReason }}</span>
-          <FpButton size="sm" variant="ghost" @click="goNext">
-            下一段<Icon name="skip-forward" :size="14" />
-          </FpButton>
-        </div>
-      </FpCard>
+      <TranscriptEditor
+        :selected="selected"
+        :participants="participants"
+        :is-host-role="isHostRole"
+        :can-edit-selected="canEditSelected"
+        :readonly-seg="readonlySeg"
+        :locked-seg="lockedSeg"
+        :deny-reason="denyReason"
+        :conf-pct="confPct"
+        :conf-text="confText"
+        :speaker-pid="speakerPid"
+        :speaker-options="speakerOptions"
+        :source="source"
+        :raw-text="rawText"
+        :corrected-text="correctedText"
+        :final-text="finalText"
+        :time-start="timeStart"
+        :time-end="timeEnd"
+        :saving="saving"
+        @update:source="onSource"
+        @update:corrected-text="onCorrectedText"
+        @update:final-text="onFinalText"
+        @update:time-start="onTimeStart"
+        @update:time-end="onTimeEnd"
+        @change-speaker="changeSpeaker"
+        @apply-time="applyTime"
+        @save="saveSegment"
+        @unlock="unlockSegment"
+        @prev="goPrev"
+        @next="goNext"
+        @open-revisions="openRevisions"
+      />
     </div>
   </template>
 
-  <FpModal v-model:visible="glossaryOpen" title="专有词表">
-    <template #header>
-      <h3 class="modal-title">专有词表</h3>
-    </template>
-    <p class="modal-note">把常错的词换成正确写法；应用时只替换当前筛选范围内的未锁定片段。</p>
-    <div class="glossary-add">
-      <FpInput v-model="glossaryDraft.from" size="sm" placeholder="错误词" />
-      <span class="text-dim">→</span>
-      <FpInput v-model="glossaryDraft.to" size="sm" placeholder="正确词" />
-      <FpButton size="sm" variant="glass" @click="addGlossaryRule">
-        <Icon name="plus" :size="14" />添加
-      </FpButton>
-    </div>
-    <div class="glossary-list">
-      <div v-for="(rule, index) in glossary" :key="rule.from" class="glossary-row">
-        <span class="glossary-from">{{ rule.from }}</span>
-        <span class="text-dim">→</span>
-        <span class="glossary-to">{{ rule.to }}</span>
-        <FpButton size="sm" variant="ghost" @click="removeGlossaryRule(index)">
-          <Icon name="trash" :size="14" />
-        </FpButton>
-      </div>
-      <p v-if="!glossary.length" class="text-dim glossary-empty">还没有规则，先加一条试试。</p>
-    </div>
-    <template #footer>
-      <FpButton variant="ghost" @click="glossaryOpen = false">关闭</FpButton>
-      <FpButton
-        variant="primary"
-        :loading="batchBusy"
-        :disabled="!glossary.length"
-        @click="applyGlossary"
-      >
-        应用到当前筛选
-      </FpButton>
-    </template>
-  </FpModal>
+  <GlossaryDialog
+    :visible="glossaryOpen"
+    :glossary="glossary"
+    :draft="glossaryDraft"
+    :batch-busy="batchBusy"
+    @update:visible="onGlossaryVisible"
+    @update:draft="onGlossaryDraft"
+    @add="addGlossaryRule"
+    @remove="removeGlossaryRule"
+    @apply="applyGlossary"
+  />
 
-  <FpModal v-model:visible="revisionOpen" title="修订历史">
-    <template #header>
-      <h3 class="modal-title">修订历史</h3>
-    </template>
-    <p class="modal-note">最近 20 次改动，可一键恢复到任意一版。</p>
-    <div v-if="revisionLoading" class="state-panel">
-      <span class="spinner" />
-      <span>正在加载修订记录…</span>
-    </div>
-    <p v-else-if="!revisions.length" class="text-dim glossary-empty">这段还没有修订记录。</p>
-    <div v-else class="rev-list">
-      <div v-for="rev in revisions" :key="rev.seq" class="rev-row">
-        <div class="rev-head">
-          <strong>r{{ rev.revision }}</strong>
-          <span>{{ rev.editorName || '未知编辑者' }} · {{ fmtWhen(rev.createdAt) }}</span>
-          <FpButton
-            size="sm"
-            variant="ghost"
-            :loading="batchBusy"
-            :disabled="!canEditSelected || (lockedSeg && !isHostRole)"
-            @click="restoreRevision(rev)"
-          >
-            恢复
-          </FpButton>
-        </div>
-        <div class="rev-body">
-          <span v-for="key in revFields(rev)" :key="key" class="rev-field">
-            <em>{{ revLabel(key) }}</em>{{ revValue(rev, key) }}
-          </span>
-        </div>
-      </div>
-    </div>
-    <template #footer>
-      <FpButton variant="ghost" @click="revisionOpen = false">关闭</FpButton>
-    </template>
-  </FpModal>
+  <RevisionDialog
+    :visible="revisionOpen"
+    :revision-loading="revisionLoading"
+    :revisions="revisions"
+    :batch-busy="batchBusy"
+    :can-edit-selected="canEditSelected"
+    :locked-seg="lockedSeg"
+    :is-host-role="isHostRole"
+    :participants="participants"
+    @update:visible="onRevisionVisible"
+    @restore="restoreRevision"
+  />
 
-  <FpModal v-model:visible="helpOpen" title="校对快捷键">
-    <template #header>
-      <h3 class="modal-title">校对快捷键</h3>
-    </template>
-    <div class="shortcut-list">
-      <div><kbd>空格</kbd><span>播放 / 暂停试听</span></div>
-      <div><kbd>J</kbd><span>下一段（也可用 ↓）</span></div>
-      <div><kbd>K</kbd><span>上一段（也可用 ↑）</span></div>
-      <div><kbd>Enter</kbd><span>定稿当前片段</span></div>
-      <div><kbd>Ctrl</kbd><kbd>S</kbd><span>定稿当前片段</span></div>
-      <div><kbd>Ctrl</kbd><kbd>Z</kbd><span>撤销上一次改动</span></div>
-      <div><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Z</kbd><span>重做</span></div>
-      <div><kbd>Esc</kbd><span>退出多选 / 清空选择</span></div>
-      <div><kbd>?</kbd><span>打开这个帮助</span></div>
-    </div>
-    <template #footer>
-      <FpButton variant="ghost" @click="helpOpen = false">知道了</FpButton>
-    </template>
-  </FpModal>
+  <ShortcutHelpDialog :visible="helpOpen" @update:visible="onHelpVisible" />
 </template>
 
 <style scoped>
 .mix-audio-host { position: absolute; width: 0; height: 0; overflow: hidden; opacity: 0; pointer-events: none; }
-.ruler { cursor: pointer; }
-
-.work-mix { margin-bottom: 16px; }
-.wm-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
-.wm-export-hint { font-size: 11px; color: var(--color-text-tertiary); }
-.wm-state {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  padding: 10px 0 4px;
-  color: var(--color-text-tertiary); font-size: 12px;
-}
-.wm-state.error { color: var(--color-danger); }
-
-.mix-transport { display: flex; align-items: center; gap: 14px; margin-top: 4px; flex-wrap: wrap; }
-.mix-transport .spacer { flex: 1; }
-.play-btn {
-  width: 52px; height: 52px; border: 0; border-radius: 50%;
-  display: flex; align-items: center; justify-content: center;
-  background: var(--color-accent); color: #fff; cursor: pointer;
-  box-shadow: 0 8px 20px var(--accent-glow, rgba(0, 122, 255, 0.28));
-  transition: transform var(--motion-standard) ease;
-}
-.play-btn:hover { transform: scale(1.04); }
-.play-btn:active { transform: scale(0.97); }
-.mix-time { display: flex; align-items: baseline; gap: 6px; }
-.mix-time strong { font-size: 17px; color: var(--color-text-primary); }
-.mix-time span { font-size: 12px; color: var(--color-text-tertiary); }
-.wm-tip { font-size: 11px; color: var(--color-text-tertiary); }
-
-.mix-scrub {
-  position: relative; height: 8px; margin: 18px 0 20px;
-  border-radius: 999px; background: var(--surface-3); cursor: pointer;
-}
-.mix-scrub:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 4px; }
-.mix-fill {
-  position: absolute; top: 0; bottom: 0; left: 0;
-  border-radius: 999px; background: var(--color-accent);
-}
-.mix-knob {
-  position: absolute; top: 50%; width: 13px; height: 13px;
-  border-radius: 50%; background: #fff; transform: translate(-50%, -50%);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.24);
-}
-
-.wm-tracks {
-  display: flex; flex-direction: column; gap: 10px;
-  max-height: 340px; overflow-y: auto; scrollbar-width: thin;
-}
-.wm-track { display: flex; flex-direction: column; gap: 6px; }
-.wm-track-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.wm-track-head .spacer { flex: 1; }
-.wm-name {
-  font-size: 12.5px; font-weight: 600; color: var(--color-text-primary);
-  max-width: 170px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.wm-meta { font-size: 10.5px; color: var(--color-text-tertiary); white-space: nowrap; }
-.wm-vol { width: 116px; accent-color: var(--color-accent); cursor: pointer; }
-.wm-mute {
-  display: inline-flex; align-items: center; gap: 4px;
-  height: 26px; padding: 0 10px; border-radius: var(--r-pill);
-  border: 1px solid var(--color-border); background: transparent;
-  color: var(--color-text-secondary); font: inherit; font-size: 11px; cursor: pointer;
-  transition: background-color var(--motion-standard) ease, color var(--motion-standard) ease,
-    border-color var(--motion-standard) ease;
-}
-.wm-mute:hover { background: var(--surface-3); color: var(--color-text-primary); }
-.wm-mute.on {
-  color: var(--color-danger);
-  border-color: color-mix(in srgb, var(--color-danger) 45%, transparent);
-  background: color-mix(in srgb, var(--color-danger) 10%, transparent);
-}
-.wm-line {
-  position: relative; height: 22px;
-  border-radius: 6px; background: rgba(120, 120, 128, 0.12); overflow: hidden;
-}
-.wm-seg { position: absolute; top: 5px; bottom: 5px; border-radius: 4px; opacity: 0.78; }
-.wm-head { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--color-text-primary); }
 </style>

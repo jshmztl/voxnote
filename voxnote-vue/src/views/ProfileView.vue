@@ -564,7 +564,9 @@ function goBack() {
   grid-template-columns: 300px minmax(0, 1fr);
   gap: 18px;
   align-items: start;
+  width: 100%;
   max-width: 1040px;
+  margin: 0 auto;
 }
 
 .profile-aside {
@@ -638,7 +640,7 @@ function goBack() {
 .profile-avatar.fp-avatar {
   width: 88px;
   height: 88px;
-  font-size: 30px;
+  font-size: var(--text-4xl);
   font-weight: 700;
   border: 3px solid var(--panel-solid, #fff);
   background: var(--accent-grad, linear-gradient(150deg, #4da6ff, #007aff 62%, #0062cc)) !important;
@@ -692,7 +694,7 @@ function goBack() {
 
 .profile-name {
   margin: 12px 0 2px;
-  font-size: 18px;
+  font-size: var(--text-xl);
   font-weight: 700;
   letter-spacing: -0.01em;
   color: var(--color-text-primary);
@@ -700,14 +702,14 @@ function goBack() {
 }
 .profile-handle {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--color-text-tertiary);
   font-family: var(--font-mono);
 }
 .profile-bio {
   margin: 12px 0 0;
-  font-size: 12.5px;
-  line-height: 1.7;
+  font-size: var(--text-sm);
+  line-height: var(--leading-loose);
   color: var(--color-text-secondary);
   overflow-wrap: anywhere;
 }
@@ -734,7 +736,7 @@ function goBack() {
   justify-content: center;
   gap: 6px;
   margin-top: 12px;
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--color-text-tertiary);
 }
 .profile-id {
@@ -745,7 +747,7 @@ function goBack() {
   margin-top: 16px;
   padding-top: 13px;
   border-top: 1px solid var(--color-border);
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   color: var(--color-text-tertiary);
 }
 .profile-id-copy {
@@ -764,7 +766,7 @@ function goBack() {
 }
 .profile-id-copy code {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
 }
 .profile-id-copy:hover {
   color: var(--color-accent);
@@ -810,13 +812,13 @@ function goBack() {
 }
 .profile-section-title h2 {
   margin: 0;
-  font-size: 14px;
+  font-size: var(--text-base);
   font-weight: 650;
   letter-spacing: -0.01em;
 }
 .profile-section-title p {
   margin: 3px 0 0;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   color: var(--color-text-tertiary);
 }
 
@@ -842,12 +844,12 @@ function goBack() {
   margin-bottom: 7px;
 }
 .field-label {
-  font-size: 12px;
+  font-size: var(--text-sm);
   font-weight: 600;
   color: var(--color-text-secondary);
 }
 .field-count {
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--color-text-tertiary);
   font-family: var(--font-mono);
 }
@@ -863,7 +865,7 @@ function goBack() {
   align-items: center;
   gap: 10px;
   margin-top: -4px;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   color: var(--color-text-tertiary);
 }
 .strength-bars {
@@ -898,7 +900,7 @@ function goBack() {
   align-items: center;
   gap: 5px;
   margin-left: auto;
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--color-text-tertiary);
 }
 

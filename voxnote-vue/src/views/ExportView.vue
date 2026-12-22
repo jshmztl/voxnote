@@ -909,9 +909,9 @@ onMounted(load)
 }
 .export-dir-ico { color: var(--color-accent); display: inline-flex; flex: none; }
 .export-dir-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.export-dir-label { font-size: 11px; color: var(--color-text-tertiary); }
+.export-dir-label { font-size: var(--text-xs); color: var(--color-text-tertiary); }
 .export-dir-value {
-  font-size: 12px; color: var(--color-text-primary);
+  font-size: var(--text-sm); color: var(--color-text-primary);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .fmt-chips {
@@ -922,7 +922,7 @@ onMounted(load)
 .fmt-chip {
   appearance: none; border: 0; background: transparent; cursor: pointer;
   padding: 4px 10px; border-radius: var(--r-sm, 6px);
-  font-size: 12px; font-weight: 600; letter-spacing: 0.02em;
+  font-size: var(--text-sm); font-weight: 600; letter-spacing: 0.02em;
   color: var(--color-text-secondary);
   transition: background 0.15s ease, color 0.15s ease;
 }
@@ -950,11 +950,11 @@ onMounted(load)
   flex-shrink: 0;
 }
 .audio-meta { min-width: 0; flex: 1; }
-.audio-meta strong { display: block; font-size: 12px; font-weight: 600; }
+.audio-meta strong { display: block; font-size: var(--text-sm); font-weight: 600; }
 .audio-meta span {
   display: block;
   margin-top: 2px;
-  font-size: 10.5px;
+  font-size: var(--text-2xs);
   color: var(--color-text-tertiary);
   font-family: var(--font-mono);
 }

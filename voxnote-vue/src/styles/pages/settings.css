@@ -1,0 +1,47 @@
+/* 设置页 */
+/* ---------- 19. 设置 ---------- */
+/* 单列排布：所有分组同宽，标签在左、控件统一收在同一条右对齐列上 */
+.settings-page { display: flex; flex-direction: column; gap: 14px; width: 100%; max-width: 980px; margin: 0 auto; }
+.settings-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  align-items: center;
+  gap: 24px;
+  padding: 12px 0;
+  border-top: 1px solid var(--color-border);
+}
+.settings-row:first-of-type { border-top: 0; padding-top: 0; }
+.settings-row:last-of-type { padding-bottom: 0; }
+.settings-label { font-size: var(--text-md); font-weight: 500; }
+.settings-hint { display: block; margin-top: 3px; font-size: var(--text-xs); font-weight: 400; color: var(--color-text-tertiary); }
+.settings-control { display: flex; align-items: center; justify-content: flex-end; gap: 12px; min-width: 0; }
+.settings-control .fp-select,
+.settings-control .fp-slider-wrap { width: 100%; max-width: none; }
+.settings-control .fp-segmented { width: auto; }
+/* OBS 联动说明：一行小字，跟在开关后面 */
+.obs-tip {
+  margin: 4px 0 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-loose);
+  color: var(--color-text-tertiary);
+}
+.about-links { gap: 12px; }
+.link-btn {
+  border: 0; background: transparent; padding: 0;
+  color: var(--color-accent);
+  font: inherit; font-size: var(--text-sm);
+  cursor: pointer;
+}
+.link-btn:hover { text-decoration: underline; }
+
+@media (max-width: 760px) {
+  .meeting-row { grid-template-columns: 48px minmax(0, 1fr); }
+  .meeting-actions { grid-column: 1 / -1; justify-content: flex-start; }
+  .meeting-date { width: 44px; height: 52px; }
+  .settings-row { grid-template-columns: 1fr; gap: 10px; }
+  .settings-control { justify-content: flex-start; }
+}
+@media (max-width: 900px) {
+  .nav-util { justify-content: center; padding: 10px 0; }
+  .nav-util span:last-child { display: none; }
+}

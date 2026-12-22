@@ -1,0 +1,23 @@
+/* ============================================================
+   声笺 VOXNOTE · 样式入口
+   层级顺序：vendor（FluidPill）→ tokens（令牌）→ base（基础）
+   → shell（外壳）→ components（通用组件）→ pages（各页面）
+   → responsive（响应式）→ overrides（可读性兜底）
+   组件 scoped 样式不进入层级，按需覆盖页面样式。
+   ============================================================ */
+@layer vendor, tokens, base, shell, components, pages, responsive, overrides;
+
+@import 'fluidpill/style.css' layer(vendor);
+@import './tokens.css' layer(tokens);
+@import './base.css' layer(base);
+@import './shell.css' layer(shell);
+@import './components.css' layer(components);
+@import './pages/device.css' layer(pages);
+@import './pages/room.css' layer(pages);
+@import './pages/timeline.css' layer(pages);
+@import './pages/export.css' layer(pages);
+@import './pages/meetings.css' layer(pages);
+@import './pages/settings.css' layer(pages);
+@import './pages/detail.css' layer(pages);
+@import './responsive.css' layer(responsive);
+@import './overrides.css' layer(overrides);

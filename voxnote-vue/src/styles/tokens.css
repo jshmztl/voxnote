@@ -1,0 +1,235 @@
+/* ============================================================
+   声笺 VOXNOTE · 应用层设计令牌
+   基础颜色 / 间距 --s* / 圆角 --r* / 动效曲线来自 fluidpill；
+   本文件统一收口液态玻璃材质、视觉层级、文字阶梯、布局节奏与状态强调。
+   新增样式优先引用这里的语义令牌，避免再写散落的 rgba / 半像素字号。
+   ============================================================ */
+
+:root {
+  /* ---- 材质基底：液态玻璃 ---- */
+  --glass-bg: rgba(255, 255, 255, 0.52);
+  --glass-bg-strong: rgba(255, 255, 255, 0.70);
+  --glass-bg-input: rgba(255, 255, 255, 0.56);
+  --glass-border: rgba(255, 255, 255, 0.78);
+  --glass-sheen: linear-gradient(145deg, rgba(255, 255, 255, 0.62), rgba(255, 255, 255, 0) 46%);
+  --glass-shadow: 0 10px 30px rgba(31, 41, 55, 0.10), 0 2px 8px rgba(31, 41, 55, 0.05);
+  --glass-inset: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --glass-blur: 26px;
+  --glass-blur-strong: 40px;
+
+  /* ---- 视觉层级（Tier）：0 画布 → 1 内容面 → 2 浮起面 → 3 浮层 ----
+   * Tier 1 内容面：页面主体卡片、统计、列表、轨道等长时间阅读区域（弱阴影 + 轻模糊，降低玻璃噪点）
+   * Tier 2 浮起面：侧栏、底部操作栏、吸顶标题栏、跳转按钮等需要脱离内容区的结构
+   * Tier 3 浮层：弹窗、抽屉、toast 等临时悬浮内容（强模糊 + 深投影）
+   * 选中 / 强调态统一走 state-selected-* 与 color-accent */
+  /* 内容面改为高不透明度实底，不再叠 backdrop-filter，降低整页 GPU 合成压力 */
+  --tier-content-bg: rgba(255, 255, 255, 0.84);
+  --tier-content-border: var(--glass-border);
+  --tier-content-sheen: var(--glass-sheen);
+  --tier-content-shadow: 0 6px 18px rgba(31, 41, 55, 0.07), 0 1px 3px rgba(31, 41, 55, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --tier-content-blur: 18px;
+
+  --tier-raised-bg: var(--glass-bg-strong);
+  --tier-raised-border: var(--glass-border);
+  --tier-raised-sheen: var(--glass-sheen);
+  --tier-raised-shadow: 0 12px 32px rgba(31, 41, 55, 0.12), 0 2px 8px rgba(31, 41, 55, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --tier-raised-blur: var(--glass-blur);
+
+  --tier-overlay-bg: var(--glass-bg-strong);
+  --tier-overlay-border: var(--glass-border);
+  --tier-overlay-sheen: var(--glass-sheen);
+  --tier-overlay-shadow: 0 24px 64px rgba(20, 30, 50, 0.24), 0 4px 14px rgba(20, 30, 50, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --tier-overlay-blur: var(--glass-blur-strong);
+
+  /* 不透明阅读面板：抽屉 / 帮助等长文阅读区域，避免背景透上来干扰 */
+  --panel-solid: #ffffff;
+  --panel-solid-border: rgba(31, 41, 55, 0.14);
+  --panel-solid-shadow: 0 20px 56px rgba(20, 30, 50, 0.24), 0 2px 8px rgba(20, 30, 50, 0.08);
+
+  /* 遮罩与描边 */
+  --scrim: rgba(10, 12, 18, 0.42);
+  --scrim-soft: rgba(10, 12, 18, 0.26);
+  --state-hover-bg: rgba(127, 127, 127, 0.12);
+  --state-selected-bg: var(--color-accent-soft);
+  --state-selected-ring: 0 0 0 1px var(--color-accent);
+  --state-selected-shadow: 0 0 0 1px var(--color-accent), 0 12px 32px var(--color-accent-soft), var(--glass-inset);
+
+  /* ---- 液态背景光斑 ---- */
+  --blob-a: rgba(0, 122, 255, 0.22);
+  --blob-b: rgba(255, 55, 95, 0.14);
+  --blob-c: rgba(52, 199, 89, 0.15);
+  --blob-d: rgba(255, 149, 0, 0.13);
+  --grid-line: rgba(0, 0, 0, 0.045);
+
+  /* ---- 布局节拍 ---- */
+  --nav-w: 232px;
+  --nav-gap: 14px;
+  --page-pad-x: 36px;
+  --page-pad-y: 30px;
+  --page-pad-bottom: 60px;
+  --page-content-max: 1620px;
+  --page-content-wide: 1760px;
+  --room-side-w: 360px;
+  --tile-min: 178px;
+  --space-2xs: var(--s1);
+  --space-xs: var(--s2);
+  --space-sm: var(--s3);
+  --space-md: var(--s4);
+  --space-lg: var(--s5);
+  --space-xl: var(--s6);
+  --space-2xl: var(--s8);
+  --space-3xl: var(--s10);
+  --space-4xl: var(--s12);
+  --card-pad: var(--s5);
+  --stack-gap: 14px;
+
+  /* ---- 圆角语义别名（数值阶梯仍来自 fluidpill --r*） ---- */
+  --radius-control: var(--r-pill);
+  --radius-input: var(--r-md);
+  --radius-card: var(--r-xl);
+  --radius-panel: var(--r-2xl);
+
+  /* ---- 文字阶梯：10 / 11 / 12 / 13 / 14 / 16 / 18 / 20 / 24 / 30 ---- */
+  --text-2xs: 10px;
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 13px;
+  --text-base: 14px;
+  --text-lg: 16px;
+  --text-xl: 18px;
+  --text-2xl: 20px;
+  --text-3xl: 24px;
+  --text-4xl: 30px;
+  --leading-tight: 1.25;
+  --leading-snug: 1.4;
+  --leading-normal: 1.5;
+  --leading-relaxed: 1.65;
+  --leading-loose: 1.75;
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+  --tracking-tight: -0.02em;
+  --tracking-wide: 0.06em;
+  --tracking-wider: 0.14em;
+
+  /* ---- 动效（曲线沿用 fluidpill） ---- */
+  --motion-fast: 0.16s;
+  --motion-base: var(--motion-standard);
+  --motion-slow: 0.28s;
+  --motion-page: 0.4s;
+
+  /* ---- 层级栈，避免各组件各写各的 z-index ---- */
+  --z-below: -1;
+  --z-base: 1;
+  --z-sticky: 10;
+  --z-nav: 20;
+  --z-modal-mask: 60;
+  --z-toast: 80;
+  --z-titlebar: 90;
+  --z-drawer: 890;
+  --z-help: 900;
+
+  /* ---- 兼容别名（页面仍在使用的中性色名） ---- */
+  --surface: var(--glass-bg);
+  --surface-2: var(--glass-bg-strong);
+  --surface-3: var(--state-hover-bg);
+  --text: var(--color-text-primary);
+  --text-2: var(--color-text-secondary);
+  --text-3: var(--color-text-tertiary);
+  --line: var(--color-border);
+  --line-soft: var(--color-border);
+  --lime: var(--color-accent);
+  --amber: var(--color-warning);
+  --teal: #30B0C7;
+  --danger: var(--color-danger);
+
+  /* ---- 实时字幕对话气泡令牌 ----
+   * 后续扩展气泡皮肤时，覆盖这些变量或按 [data-bubble-style="..."] 增加规则即可 */
+  --bubble-own-bg: var(--accent-grad, linear-gradient(150deg, #4da6ff, #007aff 62%, #0062cc));
+  --bubble-own-color: var(--color-on-accent, #fff);
+  --bubble-own-border: transparent;
+  --bubble-own-shadow: 0 10px 24px var(--accent-glow, rgba(0, 122, 255, 0.26)), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  --bubble-other-bg: rgba(255, 255, 255, 0.86);
+  --bubble-other-color: var(--color-text-primary);
+  --bubble-other-border: rgba(255, 255, 255, 0.86);
+  --bubble-other-shadow: 0 6px 18px rgba(31, 41, 55, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+  --bubble-radius: 18px;
+  --bubble-tail-radius: 6px;
+  --bubble-draft-opacity: 0.82;
+  --bubble-gap: 14px;
+  --bubble-font: inherit;
+
+  /* ---- 局部语义别名 ---- */
+  --color-switch-on: var(--color-accent);
+  --code-bg: rgba(15, 23, 42, 0.045);
+  --code-text: var(--color-text-primary);
+}
+
+/* 深色材质：与 :root[data-theme="dark"] 保持同一份数值（纯 CSS 无法复用跨媒体查询的声明块） */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --glass-bg: rgba(28, 30, 36, 0.50);
+    --glass-bg-strong: rgba(38, 41, 50, 0.62);
+    --glass-bg-input: rgba(48, 52, 62, 0.60);
+    --glass-border: rgba(255, 255, 255, 0.13);
+    --glass-sheen: linear-gradient(145deg, rgba(255, 255, 255, 0.15), rgba(255, 255, 255, 0) 46%);
+    --glass-shadow: 0 18px 44px rgba(0, 0, 0, 0.46), 0 2px 8px rgba(0, 0, 0, 0.30);
+    --glass-inset: inset 0 1px 0 rgba(255, 255, 255, 0.11);
+    --blob-a: rgba(10, 132, 255, 0.30);
+    --blob-b: rgba(191, 90, 242, 0.20);
+    --blob-c: rgba(48, 176, 199, 0.18);
+    --blob-d: rgba(255, 159, 10, 0.13);
+    --grid-line: rgba(255, 255, 255, 0.05);
+    --state-hover-bg: rgba(255, 255, 255, 0.08);
+    --tier-content-bg: rgba(30, 33, 40, 0.84);
+    --tier-content-shadow: 0 8px 24px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    --tier-raised-shadow: 0 16px 40px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.11);
+    --tier-overlay-shadow: 0 28px 72px rgba(0, 0, 0, 0.56), 0 4px 16px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    --surface-3: var(--state-hover-bg);
+    --panel-solid: #1c1f26;
+    --panel-solid-border: rgba(255, 255, 255, 0.12);
+    --panel-solid-shadow: 0 24px 64px rgba(0, 0, 0, 0.5), 0 4px 14px rgba(0, 0, 0, 0.32);
+    --scrim: rgba(0, 0, 0, 0.55);
+    --scrim-soft: rgba(0, 0, 0, 0.38);
+    --bubble-other-bg: rgba(48, 52, 62, 0.86);
+    --bubble-other-border: rgba(255, 255, 255, 0.10);
+    --bubble-other-shadow: 0 8px 22px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    --code-bg: rgba(255, 255, 255, 0.06);
+  }
+}
+
+:root[data-theme="dark"] {
+  --glass-bg: rgba(28, 30, 36, 0.50);
+  --glass-bg-strong: rgba(38, 41, 50, 0.62);
+  --glass-bg-input: rgba(48, 52, 62, 0.60);
+  --glass-border: rgba(255, 255, 255, 0.13);
+  --glass-sheen: linear-gradient(145deg, rgba(255, 255, 255, 0.15), rgba(255, 255, 255, 0) 46%);
+  --glass-shadow: 0 18px 44px rgba(0, 0, 0, 0.46), 0 2px 8px rgba(0, 0, 0, 0.30);
+  --glass-inset: inset 0 1px 0 rgba(255, 255, 255, 0.11);
+  --blob-a: rgba(10, 132, 255, 0.30);
+  --blob-b: rgba(191, 90, 242, 0.20);
+  --blob-c: rgba(48, 176, 199, 0.18);
+  --blob-d: rgba(255, 159, 10, 0.13);
+  --grid-line: rgba(255, 255, 255, 0.05);
+  --state-hover-bg: rgba(255, 255, 255, 0.08);
+  --tier-content-shadow: 0 8px 24px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --tier-raised-shadow: 0 16px 40px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.11);
+  --tier-overlay-shadow: 0 28px 72px rgba(0, 0, 0, 0.56), 0 4px 16px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  --surface-3: var(--state-hover-bg);
+  --panel-solid: #1c1f26;
+  --panel-solid-border: rgba(255, 255, 255, 0.12);
+  --panel-solid-shadow: 0 24px 64px rgba(0, 0, 0, 0.5), 0 4px 14px rgba(0, 0, 0, 0.32);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --scrim-soft: rgba(0, 0, 0, 0.38);
+  --bubble-other-bg: rgba(48, 52, 62, 0.86);
+  --bubble-other-border: rgba(255, 255, 255, 0.10);
+  --bubble-other-shadow: 0 8px 22px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  --code-bg: rgba(255, 255, 255, 0.06);
+}
+
+/* 不支持 backdrop-filter 时退回接近不透明的底，保证可读性 */
+@supports not ((backdrop-filter: blur(2px)) or (-webkit-backdrop-filter: blur(2px))) {
+  :root { --glass-bg: rgba(255, 255, 255, 0.94); --glass-bg-strong: rgba(255, 255, 255, 0.98); }
+  :root[data-theme="dark"] { --glass-bg: rgba(24, 26, 31, 0.94); --glass-bg-strong: rgba(32, 34, 40, 0.98); }
+}

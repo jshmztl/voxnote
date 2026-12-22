@@ -451,7 +451,7 @@ onBeforeUnmount(() => {
   gap: 10px;
   padding: 9px 0;
   border-bottom: 1px solid var(--color-border);
-  font-size: 13px;
+  font-size: var(--text-md);
 }
 .agenda-preview-item:last-child { border-bottom: 0; }
 .agenda-preview-no {
@@ -464,24 +464,24 @@ onBeforeUnmount(() => {
   border-radius: 50%;
   background: var(--color-accent-soft, rgba(10, 132, 255, 0.12));
   color: var(--color-accent, #0a84ff);
-  font-size: 11px;
+  font-size: var(--text-xs);
 }
 .agenda-preview-item strong { flex: 1; min-width: 0; font-weight: 600; }
-.agenda-preview-min { flex-shrink: 0; font-size: 11.5px; color: var(--color-text-tertiary); }
+.agenda-preview-min { flex-shrink: 0; font-size: var(--text-xs); color: var(--color-text-tertiary); }
 .consent-row { margin-top: 14px; }
 .consent-label {
   display: flex;
   gap: 8px;
   align-items: flex-start;
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: var(--text-md);
+  line-height: var(--leading-normal);
   color: var(--color-text-secondary);
   cursor: pointer;
 }
 .consent-label input { margin-top: 3px; }
 .consent-hint {
   margin: 6px 0 0 22px;
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--color-warning);
 }
 </style>

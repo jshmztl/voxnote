@@ -1,0 +1,92 @@
+/* 基础重置、氛围背景、材质层级与全局基础样式 */
+/* ---------- 4. Base / atmosphere ---------- */
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  font-family: var(--font-sans);
+  background: var(--color-bg-base);
+  color: var(--color-text-primary);
+  font-size: var(--text-base);
+  line-height: var(--leading-normal);
+  min-height: 100vh;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  transition: background-color 400ms var(--ease-out-quint), color 300ms var(--ease-out-quint);
+}
+
+/* 液态背景：缓慢漂移的色团，让玻璃有可折射的内容 */
+body::before {
+  content: "";
+  position: fixed;
+  inset: -25%;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(42% 38% at 18% 18%, var(--blob-a), transparent 62%),
+    radial-gradient(36% 34% at 84% 12%, var(--blob-b), transparent 64%),
+    radial-gradient(46% 42% at 72% 88%, var(--blob-c), transparent 66%),
+    radial-gradient(32% 30% at 22% 92%, var(--blob-d), transparent 64%);
+  filter: blur(56px) saturate(140%);
+  animation: blob-drift 26s ease-in-out infinite alternate;
+}
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0.34;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)' opacity='.05'/%3E%3C/svg%3E");
+}
+@keyframes blob-drift {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(2.5%, -2%, 0) scale(1.06); }
+  100% { transform: translate3d(-2%, 2.5%, 0) scale(1.02); }
+}
+/* 窗口隐藏 / 最小化到托盘时暂停背景色团动画，避免后台持续占用 GPU */
+html.is-window-hidden body::before { animation-play-state: paused; }
+@media (prefers-reduced-motion: reduce) {
+  body::before { animation: none; }
+}
+
+::selection { background: var(--color-accent-soft); color: var(--color-text-primary); }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: var(--color-border-strong); border-radius: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+/* 整页（根滚动）不显示滚动条：主窗口是自绘标题栏，原生滚动条会沿窗口最右缘一直顶到窗口关闭按钮旁。
+ * 页面仍可正常滚轮 / 键盘滚动，滚动条只在面板内部出现。 */
+html { scrollbar-width: none; -ms-overflow-style: none; }
+html::-webkit-scrollbar { width: 0; height: 0; display: none; }
+
+:focus { outline: none; }
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* 视觉层级 1：内容面（卡片 / 列表 / 轨道），半实底 + 弱投影，不再为每张卡片叠 backdrop-filter */
+.card, .tile, .tl, .stat, .format-card, .denoise-opt {
+  background-color: var(--tier-content-bg);
+  background-image: var(--tier-content-sheen);
+  border: 1px solid var(--tier-content-border);
+  box-shadow: var(--tier-content-shadow);
+}
+/* 视觉层级 2：浮起面（固定侧栏 / 底部操作栏），更实的底 + 更深的投影 */
+.nav, .ctrlbar {
+  background-color: var(--tier-raised-bg);
+  background-image: var(--tier-raised-sheen);
+  border: 1px solid var(--tier-raised-border);
+  box-shadow: var(--tier-raised-shadow);
+  -webkit-backdrop-filter: blur(var(--tier-raised-blur)) saturate(180%);
+  backdrop-filter: blur(var(--tier-raised-blur)) saturate(180%);
+}
+/* 视觉层级 3：浮层（弹窗 / toast），强模糊 + 深投影，与内容面明确分层 */
+.modal, .toast {
+  background-color: var(--tier-overlay-bg);
+  background-image: var(--tier-overlay-sheen);
+  border: 1px solid var(--tier-overlay-border);
+  box-shadow: var(--tier-overlay-shadow);
+  -webkit-backdrop-filter: blur(var(--tier-overlay-blur)) saturate(180%);
+  backdrop-filter: blur(var(--tier-overlay-blur)) saturate(180%);
+}

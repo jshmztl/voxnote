@@ -6,7 +6,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { showToast } from 'fluidpill'
 import { loadSettings, saveSettings } from '../data/settings'
-import logoUrl from '../assets/logo.png'
+import logoUrl from '../assets/logo-64.webp'
 
 const route = useRoute()
 const desktop =

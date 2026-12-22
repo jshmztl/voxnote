@@ -305,11 +305,11 @@ onBeforeUnmount(() => {
 .help-overlay {
   position: fixed;
   inset: 0;
-  z-index: 900;
+  z-index: var(--z-help);
   display: flex;
   justify-content: flex-end;
   padding: 14px;
-  background: rgba(8, 10, 16, 0.4);
+  background: var(--scrim);
   -webkit-backdrop-filter: blur(4px) saturate(120%);
   backdrop-filter: blur(4px) saturate(120%);
 }
@@ -348,8 +348,8 @@ onBeforeUnmount(() => {
   background: var(--color-accent-soft);
   color: var(--color-accent);
 }
-.help-title h2 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
-.help-title p { margin: 2px 0 0; font-size: 11.5px; color: var(--color-text-tertiary); }
+.help-title h2 { margin: 0; font-size: var(--text-base); font-weight: 700; letter-spacing: -0.01em; }
+.help-title p { margin: 2px 0 0; font-size: var(--text-xs); color: var(--color-text-tertiary); }
 .help-close {
   flex: none;
   width: 28px;
@@ -379,7 +379,7 @@ onBeforeUnmount(() => {
   height: 36px;
   padding-left: 32px;
   border-radius: var(--r-pill);
-  font-size: 12.5px;
+  font-size: var(--text-sm);
 }
 
 .help-scroll {
@@ -400,7 +400,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   margin: 14px 0 9px;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   font-weight: 650;
   letter-spacing: 0.02em;
   color: var(--color-text-secondary);
@@ -413,7 +413,7 @@ onBeforeUnmount(() => {
 }
 .help-hit {
   order: 3;
-  font-size: 10.5px;
+  font-size: var(--text-2xs);
   font-weight: 600;
   color: var(--color-accent);
   padding: 1px 7px;
@@ -440,9 +440,9 @@ onBeforeUnmount(() => {
   background: var(--surface-3);
   border: 1px solid var(--color-border);
 }
-.help-step-no { font-size: 10px; font-weight: 600; color: var(--color-accent); letter-spacing: 0.06em; }
-.help-step strong { font-size: 12px; font-weight: 650; }
-.help-step span:last-child { font-size: 11px; line-height: 1.55; color: var(--color-text-tertiary); }
+.help-step-no { font-size: var(--text-2xs); font-weight: 600; color: var(--color-accent); letter-spacing: 0.06em; }
+.help-step strong { font-size: var(--text-sm); font-weight: 650; }
+.help-step span:last-child { font-size: var(--text-xs); line-height: 1.55; color: var(--color-text-tertiary); }
 
 /* 特性导览 */
 .help-cat + .help-cat { margin-top: 10px; }
@@ -451,7 +451,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 7px;
   margin: 0 0 4px;
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: 600;
   color: var(--color-text-tertiary);
 }
@@ -489,10 +489,10 @@ onBeforeUnmount(() => {
 }
 .help-feature-main { min-width: 0; flex: 1; }
 .help-feature-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.help-feature-head strong { font-size: 12.5px; font-weight: 650; }
+.help-feature-head strong { font-size: var(--text-sm); font-weight: 650; }
 .help-where {
-  font-size: 10.5px;
-  line-height: 1.6;
+  font-size: var(--text-2xs);
+  line-height: var(--leading-relaxed);
   color: var(--color-text-tertiary);
   padding: 1px 7px;
   border-radius: var(--r-pill);
@@ -500,13 +500,13 @@ onBeforeUnmount(() => {
   border: 1px solid var(--color-border);
   white-space: nowrap;
 }
-.help-feature p { margin: 3px 0 0; font-size: 12px; line-height: 1.65; color: var(--color-text-secondary); }
+.help-feature p { margin: 3px 0 0; font-size: var(--text-sm); line-height: var(--leading-relaxed); color: var(--color-text-secondary); }
 
 /* 快捷键 */
 .help-shortcut-group + .help-shortcut-group { margin-top: 12px; }
 .help-shortcut-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
-.help-shortcut-head strong { font-size: 12px; font-weight: 650; }
-.help-shortcut-head span { font-size: 11px; color: var(--color-text-tertiary); }
+.help-shortcut-head strong { font-size: var(--text-sm); font-weight: 650; }
+.help-shortcut-head span { font-size: var(--text-xs); color: var(--color-text-tertiary); }
 .help-shortcut-list {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -522,12 +522,12 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   min-height: 26px;
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--color-text-secondary);
 }
 .help-keys { display: inline-flex; align-items: center; gap: 3px; flex: none; }
 .help-keys kbd { min-width: 22px; text-align: center; }
-.help-keys em { font-style: normal; font-size: 10.5px; color: var(--color-text-tertiary); margin: 0 2px; }
+.help-keys em { font-style: normal; font-size: var(--text-2xs); color: var(--color-text-tertiary); margin: 0 2px; }
 
 /* 常见问题 */
 .help-faq-list { display: flex; flex-direction: column; gap: 6px; }
@@ -543,7 +543,7 @@ onBeforeUnmount(() => {
   background: transparent;
   color: var(--color-text-primary);
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   font-weight: 550;
   text-align: left;
   cursor: pointer;
@@ -552,7 +552,7 @@ onBeforeUnmount(() => {
 .help-faq-q:hover { color: var(--color-accent); }
 .help-faq-q .ico { flex: none; color: var(--color-text-tertiary); transition: transform 0.2s ease; }
 .help-faq.open .help-faq-q .ico { transform: rotate(180deg); }
-.help-faq-a { margin: 0; padding: 0 12px 11px; font-size: 12px; line-height: 1.7; color: var(--color-text-secondary); }
+.help-faq-a { margin: 0; padding: 0 12px 11px; font-size: var(--text-sm); line-height: var(--leading-loose); color: var(--color-text-secondary); }
 
 .help-empty {
   display: flex;
@@ -563,8 +563,8 @@ onBeforeUnmount(() => {
   text-align: center;
   color: var(--color-text-tertiary);
 }
-.help-empty strong { font-size: 13px; font-weight: 600; color: var(--color-text-secondary); }
-.help-empty span { font-size: 12px; }
+.help-empty strong { font-size: var(--text-md); font-weight: 600; color: var(--color-text-secondary); }
+.help-empty span { font-size: var(--text-sm); }
 .help-empty .fp-btn { margin-top: 4px; }
 
 .help-foot {
@@ -574,7 +574,7 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   padding: 9px 20px;
   border-top: 1px solid var(--color-border);
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--color-text-tertiary);
 }
 .help-foot-right {
@@ -586,7 +586,7 @@ onBeforeUnmount(() => {
   padding: 0;
   border: 0;
   background: transparent;
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--color-accent);
   cursor: pointer;
   transition: opacity 0.18s ease;

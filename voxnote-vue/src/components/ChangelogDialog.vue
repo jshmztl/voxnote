@@ -73,8 +73,8 @@ function close() {
 }
 .changelog-note {
   margin: 0;
-  font-size: 12px;
-  line-height: 1.6;
+  font-size: var(--text-sm);
+  line-height: var(--leading-relaxed);
   color: var(--color-text-tertiary);
 }
 .changelog-entry {
@@ -100,16 +100,16 @@ function close() {
   flex-wrap: wrap;
 }
 .changelog-version strong {
-  font-size: 14px;
+  font-size: var(--text-base);
   font-weight: 700;
   color: var(--color-text-primary);
 }
 .changelog-badge {
-  font-size: 10px;
+  font-size: var(--text-2xs);
   font-weight: 650;
   padding: 1px 7px;
   border-radius: var(--r-pill, 999px);
-  line-height: 1.6;
+  line-height: var(--leading-relaxed);
 }
 .changelog-badge.current {
   color: #fff;
@@ -122,14 +122,14 @@ function close() {
 }
 .changelog-date {
   flex: none;
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--color-text-tertiary);
 }
 .changelog-title {
   margin: 5px 0 8px;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   font-weight: 600;
-  line-height: 1.5;
+  line-height: var(--leading-normal);
   color: var(--color-text-primary);
 }
 .changelog-group {
@@ -143,9 +143,9 @@ function close() {
   margin-top: 1px;
   padding: 0 6px;
   border-radius: 6px;
-  font-size: 10.5px;
+  font-size: var(--text-2xs);
   font-weight: 650;
-  line-height: 1.7;
+  line-height: var(--leading-loose);
 }
 .changelog-label.new {
   color: #1b8a4b;
@@ -172,8 +172,8 @@ function close() {
 .changelog-items li {
   position: relative;
   padding-left: 11px;
-  font-size: 12px;
-  line-height: 1.6;
+  font-size: var(--text-sm);
+  line-height: var(--leading-relaxed);
   color: var(--color-text-secondary);
   word-break: break-word;
 }

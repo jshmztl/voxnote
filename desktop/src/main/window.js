@@ -2,7 +2,7 @@
  * 只做桌面壳该做的事：单主窗口、加载渲染层、拦截外链与新窗口。
  * 后续 RTC / 录音 / 数据库等能力统一在 src/main/ipc.js 扩展，不在此文件扩散。
  */
-import { app, BrowserWindow, Notification, shell } from 'electron'
+import { app, BrowserWindow, Notification, screen, shell } from 'electron'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { APP_ORIGIN } from './protocol.js'
@@ -89,11 +89,17 @@ export function createMainWindow() {
   const existing = getMainWindow()
   if (existing) return existing
 
+  /* 初始尺寸按主屏工作区收敛，兼容 1366×768@125%（逻辑宽约 1092px）等小屏；
+   * 最小宽度放宽到 1040，此时渲染层自动切为紧凑侧栏 */
+  const workArea = screen.getPrimaryDisplay().workAreaSize
+  const initialWidth = Math.max(1040, Math.min(1440, workArea.width - 48))
+  const initialHeight = Math.max(600, Math.min(900, workArea.height - 48))
+
   mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 900,
-    minWidth: 1180,
-    minHeight: 720,
+    width: initialWidth,
+    height: initialHeight,
+    minWidth: 1040,
+    minHeight: 600,
     show: false,
     /* 去掉原生标题栏：由渲染层自绘与整体 UI 一致的标题栏（最小化/最大化/关闭在右上角）；
      * POC 诊断页保留原生窗口框便于开发调试 */

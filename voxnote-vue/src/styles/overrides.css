@@ -1,0 +1,21 @@
+/* 可读性覆盖：放在 overrides 层，仅覆盖令牌与少量全局兜底，不改库文件 */
+/* ---------- 17. 令牌可读性覆盖（不改库文件，仅应用层） ---------- */
+/* 对比度实测（WCAG AA 正文 4.5:1）：
+ * 浅色次要文字 #6E6E73 / 白底 5.07:1，浅色辅助文字 #696970 / 白底 5.45:1、玻璃色团底 4.85:1
+ * 深色辅助文字 #9898A0 / 深色内容面 5.1:1、深色浮起面约 4.6:1 */
+:root {
+  --color-text-secondary: #6E6E73;
+  --color-text-tertiary: #696970;
+  --color-success: #248A3D;
+  --color-warning: #B35C00;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --color-text-tertiary: #9898A0;
+  }
+}
+:root[data-theme="dark"] {
+  --color-text-tertiary: #9898A0;
+}
+
+.fp-textarea.fp-textarea { width: 100%; }

@@ -526,8 +526,8 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .search-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
-.search-head h2 { font-size: 14px; font-weight: 600; }
-.search-empty, .search-error { padding: 10px 0 4px; font-size: 12.5px; color: var(--color-text-tertiary); }
+.search-head h2 { font-size: var(--text-base); font-weight: 600; }
+.search-empty, .search-error { padding: 10px 0 4px; font-size: var(--text-sm); color: var(--color-text-tertiary); }
 .search-error { color: var(--color-danger, #ff375f); }
 .search-list { display: flex; flex-direction: column; }
 .search-hit {
@@ -552,13 +552,13 @@ onBeforeUnmount(() => {
   border-radius: var(--r-pill);
   background: var(--color-accent-soft, rgba(10, 132, 255, 0.12));
   color: var(--color-accent, #0a84ff);
-  font-size: 11px;
+  font-size: var(--text-xs);
   margin-top: 1px;
 }
 .hit-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
-.hit-main strong { font-size: 12.5px; font-weight: 600; }
+.hit-main strong { font-size: var(--text-sm); font-weight: 600; }
 .hit-text {
-  font-size: 12px;
+  font-size: var(--text-sm);
   line-height: 1.55;
   color: var(--color-text-secondary);
   word-break: break-word;
@@ -577,7 +577,7 @@ onBeforeUnmount(() => {
   border: 0;
   background: transparent;
   color: var(--color-accent, #0a84ff);
-  font-size: 12px;
+  font-size: var(--text-sm);
   cursor: pointer;
   padding: 2px 4px;
 }
@@ -594,7 +594,7 @@ onBeforeUnmount(() => {
   border-radius: 50%;
   background: var(--color-accent-soft, rgba(10, 132, 255, 0.12));
   color: var(--color-accent, #0a84ff);
-  font-size: 11px;
+  font-size: var(--text-xs);
 }
 .agenda-row > .input, .agenda-row > .fp-input { flex: 1; min-width: 0; }
 .agenda-min { display: inline-flex; align-items: center; gap: 4px; width: 96px; flex-shrink: 0; }

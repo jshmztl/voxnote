@@ -5,7 +5,7 @@ import { showToast } from 'fluidpill'
 import { API } from '../data/api'
 import { login, register } from '../data/auth'
 import { API_BASE } from '../data/http'
-import logoUrl from '../assets/logo.png'
+import logoUrl from '../assets/logo-128.webp'
 
 const router = useRouter()
 
@@ -161,12 +161,12 @@ async function submit() {
 
 .auth-brand strong {
   display: block;
-  font-size: 15px;
+  font-size: var(--text-base);
 }
 
 .auth-title {
   margin: 0 0 16px;
-  font-size: 22px;
+  font-size: var(--text-2xl);
   letter-spacing: -0.01em;
 }
 
@@ -179,7 +179,7 @@ async function submit() {
 
 .auth-error {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--color-danger);
 }
 
@@ -190,7 +190,7 @@ async function submit() {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--color-text-tertiary);
 }
 

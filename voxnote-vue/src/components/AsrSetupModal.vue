@@ -681,13 +681,13 @@ function dismissError() {
 }
 .asr-setup-note {
   margin: 0;
-  font-size: 12px;
-  line-height: 1.65;
+  font-size: var(--text-sm);
+  line-height: var(--leading-relaxed);
 }
 .asr-setup-loading {
   padding: 18px 0;
   text-align: center;
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--color-text-tertiary);
 }
 .asr-setup-scroll {
@@ -710,17 +710,17 @@ function dismissError() {
   align-items: baseline;
   flex-wrap: wrap;
   gap: 6px;
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--color-text-secondary);
 }
 .asr-setup-head strong {
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   font-weight: 650;
   color: var(--color-text-primary);
 }
 .asr-setup-head em {
   font-style: normal;
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--color-text-tertiary);
 }
 .asr-setup-step {
@@ -729,9 +729,9 @@ function dismissError() {
   border-radius: 999px;
   background: var(--color-accent-soft);
   color: var(--color-accent);
-  font-size: 10.5px;
+  font-size: var(--text-2xs);
   font-weight: 650;
-  line-height: 1.6;
+  line-height: var(--leading-relaxed);
 }
 .asr-setup-step.post {
   background: rgba(52, 199, 89, 0.14);
@@ -808,14 +808,14 @@ function dismissError() {
   gap: 5px;
 }
 .asr-setup-option-title strong {
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   font-weight: 650;
   color: var(--color-text-primary);
-  line-height: 1.4;
+  line-height: var(--leading-snug);
 }
 .asr-setup-option-desc {
-  font-size: 11px;
-  line-height: 1.5;
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
   color: var(--color-text-tertiary);
 }
 .asr-setup-plan {
@@ -826,8 +826,8 @@ function dismissError() {
   border-radius: 10px;
   background: var(--surface-3);
   color: var(--color-text-secondary);
-  font-size: 11.5px;
-  line-height: 1.5;
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
 }
 .asr-setup-plan :deep(.ico) {
   flex: none;
@@ -859,8 +859,8 @@ function dismissError() {
 }
 .asr-setup-progress .update-progress-text {
   margin-top: 6px;
-  font-size: 11.5px;
-  line-height: 1.5;
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
   color: var(--color-text-secondary);
   word-break: break-word;
 }
@@ -875,7 +875,7 @@ function dismissError() {
 }
 .asr-setup-manual :deep(.fp-alert) {
   margin: 0;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
 }
 .asr-setup-path {
   display: flex;
@@ -896,12 +896,12 @@ function dismissError() {
   gap: 2px;
 }
 .asr-setup-path-copy span {
-  font-size: 10.5px;
+  font-size: var(--text-2xs);
   color: var(--color-text-tertiary);
 }
 .asr-setup-path-copy code {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   line-height: 1.45;
   color: var(--color-text-secondary);
   word-break: break-all;
@@ -923,7 +923,7 @@ function dismissError() {
   background: transparent;
   color: var(--color-accent);
   font: inherit;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   font-weight: 600;
   cursor: pointer;
   transition: opacity 0.16s ease;

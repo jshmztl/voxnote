@@ -8,7 +8,7 @@ import { hasInstalledAsrModel, hasSeenStartupAsrPrompt, markStartupAsrPrompt } f
 import HelpCenter from './HelpCenter.vue'
 import SettingsDrawer from './SettingsDrawer.vue'
 import AsrSetupModal from './AsrSetupModal.vue'
-import logoUrl from '../assets/logo.png'
+import logoUrl from '../assets/logo-128.webp'
 
 const route = useRoute()
 const router = useRouter()
@@ -223,7 +223,9 @@ function isActive(item) {
   </aside>
 
   <main class="main" :class="{ 'main-room': route.name === 'room' }">
-    <RouterView />
+    <div class="main-inner">
+      <RouterView />
+    </div>
   </main>
 
   <HelpCenter v-model:visible="helpOpen" />
