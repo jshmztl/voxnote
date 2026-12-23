@@ -50,7 +50,7 @@ const {
 
 <template>
   <PageHeader
-    eyebrow="STEP 02 · 会议中"
+    eyebrow="会议进行中"
     :title="meeting ? meeting.title : '会议室'"
     :meta="meta"
   >

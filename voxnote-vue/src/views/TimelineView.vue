@@ -759,12 +759,17 @@ onBeforeUnmount(() => {
   </RouterLink>
 
   <PageHeader
-    eyebrow="MEETING · 后期"
+    eyebrow="会后校对"
     title="后期工作台"
     :sub="meeting ? `${meeting.title} · 合流试听 · 字幕校对 · 导出` : ''"
   >
     <template #actions>
-      <FpButton variant="glass" :loading="rerunning" :disabled="!meetingId" @click="rerun">
+      <FpButton
+        variant="glass"
+        :loading="rerunning"
+        :disabled="!meetingId || !hasAudio || meeting?.status === 'processing'"
+        @click="rerun"
+      >
         <Icon name="refresh-cw" :size="16" />重新生成字幕
       </FpButton>
       <FpButton
@@ -850,6 +855,7 @@ onBeforeUnmount(() => {
     />
 
     <WaveToolbar
+      v-if="segments.length"
       :speaker-chips="speakerChips"
       :speaker="speaker"
       :query="query"
@@ -872,7 +878,7 @@ onBeforeUnmount(() => {
     />
 
     <BatchBar
-      v-if="multi"
+      v-if="multi && segments.length"
       :checked-count="checkedCount"
       :batch-busy="batchBusy"
       :is-host-role="isHostRole"
@@ -882,7 +888,7 @@ onBeforeUnmount(() => {
       @unlock="batchUnlock"
     />
 
-    <div class="tl-wrap">
+    <div v-if="segments.length" class="tl-wrap">
       <Waveline
         :participants="participants"
         :visible-segments="visibleSegments"
@@ -933,6 +939,22 @@ onBeforeUnmount(() => {
         @open-revisions="openRevisions"
       />
     </div>
+
+    <section v-else class="tl-empty-state" role="status">
+      <span class="tl-empty-icon"><Icon name="captions" :size="21" /></span>
+      <div class="tl-empty-copy">
+        <h2>{{ meeting.status === 'processing' ? '字幕正在生成' : '暂无字幕片段' }}</h2>
+        <p v-if="meeting.status === 'processing'">
+          识别完成后，参会者音轨和字幕段会显示在这里；你可以先离开此页，完成后页面会自动刷新。
+        </p>
+        <p v-else-if="hasAudio">
+          当前已有录音，可以使用右上角的“重新生成字幕”填充时间轴，再校对发言人和文本。
+        </p>
+        <p v-else>
+          当前会议没有可回放的录音，暂时无法生成校对时间轴。你仍可查看会议详情和导出会议信息。
+        </p>
+      </div>
+    </section>
   </template>
 
   <GlossaryDialog

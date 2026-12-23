@@ -268,7 +268,7 @@ html[data-theme="dark"] .switch { background: rgba(120, 120, 128, 0.32); }
 /* ---------- 15. FluidPill 组件适配 ---------- */
 #app { position: relative; z-index: 1; }
 
-/* FpCard 套上液态玻璃材质（双类名提高优先级，压过组件 scoped 样式） */
+/* FpCard 使用统一的内容面材质（双类名提高优先级，压过组件 scoped 样式） */
 .glass-card.fp-card.fp-card {
   background-color: var(--tier-content-bg);
   background-image: var(--tier-content-sheen);

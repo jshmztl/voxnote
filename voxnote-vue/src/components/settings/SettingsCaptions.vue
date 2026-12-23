@@ -45,12 +45,13 @@ const { settings, denoiseItems, positionItems, sizeTooltip, bubbleGroups, active
           字幕气泡
           <span class="settings-hint">会中实时字幕的气泡样式，选中后立即生效，可随时切换</span>
         </div>
-        <span class="bubble-current">{{ activeBubbleLabel }}</span>
+        <span class="bubble-current"><Icon name="check" :size="13" />正在使用：{{ activeBubbleLabel }}</span>
       </div>
       <div v-for="group in bubbleGroups" :key="group.id" class="bubble-group">
         <div class="bubble-group-head">
           <span class="bubble-group-title">{{ group.label }}</span>
           <span class="bubble-group-hint">{{ group.hint }}</span>
+          <span class="bubble-group-count">{{ group.items.length }} 款</span>
         </div>
         <div class="bubble-grid" role="radiogroup" :aria-label="`字幕气泡样式 · ${group.label}`">
           <button
@@ -65,24 +66,34 @@ const { settings, denoiseItems, positionItems, sizeTooltip, bubbleGroups, active
             @click="settings.captionBubble = item.id"
           >
             <span class="bubble-preview" :data-bubble-style="item.id" aria-hidden="true">
+              <span class="bubble-preview-top">
+                <span class="bubble-preview-live"><i />实时字幕</span>
+                <span class="bubble-preview-wave"><i /><i /><i /><i /><i /></span>
+                <time class="mono">00:12</time>
+              </span>
               <span class="sub-row">
+                <span class="bubble-preview-avatar peer">林</span>
                 <span class="sub-body">
-                  <span class="sub-meta"><strong>林岸</strong></span>
+                  <span class="sub-meta"><strong>林岸</strong><time>09:41</time></span>
                   <span class="sub-bubble"><span class="sub-bubble-text">先同步一下这周的进度</span></span>
                 </span>
               </span>
               <span class="sub-row self">
                 <span class="sub-body">
+                  <span class="sub-meta"><strong>我</strong><time>09:42</time></span>
                   <span class="sub-bubble"><span class="sub-bubble-text">好的，我来整理</span></span>
                 </span>
+                <span class="bubble-preview-avatar mine">我</span>
               </span>
             </span>
             <span class="bubble-copy">
-              <strong>{{ item.label }}</strong>
+              <span class="bubble-title-line">
+                <strong>{{ item.label }}</strong>
+                <span v-if="settings.captionBubble === item.id" class="bubble-check">
+                  <Icon name="check" :size="11" />当前
+                </span>
+              </span>
               <small>{{ item.desc }}</small>
-            </span>
-            <span v-if="settings.captionBubble === item.id" class="bubble-check">
-              <Icon name="check" :size="12" />
             </span>
           </button>
         </div>
@@ -103,9 +114,11 @@ const { settings, denoiseItems, positionItems, sizeTooltip, bubbleGroups, active
  * 预览直接复用会中的 .sub-row / .sub-bubble 结构，套上 [data-bubble-style] 即可
  * 显示真实皮肤效果，不需要为每套皮肤单独写预览样式 */
 .bubble-section {
-  margin-top: 14px;
-  padding-top: 16px;
-  border-top: 1px solid var(--color-border);
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--color-border);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--color-bg-surface) 68%, transparent);
 }
 .bubble-head {
   display: flex;
@@ -116,7 +129,10 @@ const { settings, denoiseItems, positionItems, sizeTooltip, bubbleGroups, active
 }
 .bubble-current {
   flex: none;
-  padding: 3px 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
   border-radius: var(--r-pill);
   font-size: var(--text-xs);
   font-weight: 600;
@@ -124,37 +140,48 @@ const { settings, denoiseItems, positionItems, sizeTooltip, bubbleGroups, active
   background: var(--color-accent-soft);
   transition: color 260ms ease, background-color 260ms ease;
 }
-.bubble-group { margin-top: 14px; }
-.bubble-group:first-of-type { margin-top: 0; }
+.bubble-group { margin-top: 16px; }
+.bubble-head + .bubble-group { margin-top: 0; }
+.bubble-group + .bubble-group {
+  padding-top: 14px;
+  border-top: 1px solid var(--color-border);
+}
 .bubble-group-head {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  margin-bottom: 9px;
+  margin-bottom: 10px;
 }
 .bubble-group-title {
-  font-size: var(--text-xs);
-  font-weight: 600;
-  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 650;
+  color: var(--color-text-primary);
 }
 .bubble-group-hint {
-  font-size: var(--text-2xs);
+  font-size: var(--text-xs);
   color: var(--color-text-tertiary);
+}
+.bubble-group-count {
+  margin-left: auto;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
 }
 .bubble-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 9px;
+  gap: 10px;
 }
 .bubble-option {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 9px 10px 10px;
-  border-radius: 14px;
+  gap: 10px;
+  min-width: 0;
+  padding: 10px;
+  border-radius: 15px;
   border: 1px solid var(--color-border);
-  background: var(--glass-bg-input);
+  background: var(--tier-content-bg);
   color: var(--color-text-primary);
   font: inherit;
   text-align: left;
@@ -164,7 +191,7 @@ const { settings, denoiseItems, positionItems, sizeTooltip, bubbleGroups, active
 }
 .bubble-option:hover {
   border-color: var(--color-border-strong);
-  background: var(--surface-3);
+  background: var(--color-bg-elevated);
   transform: translateY(-1px);
 }
 .bubble-option:active {
@@ -172,8 +199,9 @@ const { settings, denoiseItems, positionItems, sizeTooltip, bubbleGroups, active
 }
 .bubble-option.active {
   border-color: var(--color-accent);
-  background: var(--color-accent-soft);
-  box-shadow: 0 4px 14px var(--accent-glow, rgba(0, 122, 255, 0.24));
+  background: color-mix(in srgb, var(--color-accent-soft) 42%, var(--tier-content-bg));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-accent) 10%, transparent),
+    0 8px 20px color-mix(in srgb, var(--color-accent) 11%, transparent);
 }
 .bubble-option:focus-visible {
   outline: 2px solid var(--color-accent);
@@ -183,38 +211,104 @@ const { settings, denoiseItems, positionItems, sizeTooltip, bubbleGroups, active
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 6px;
-  min-height: 82px;
-  padding: 9px 12px;
-  border-radius: 11px;
-  background: var(--surface-3);
-  font-size: var(--text-xs);
+  gap: 7px;
+  min-height: 132px;
+  padding: 9px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: linear-gradient(145deg, var(--color-bg-surface), var(--color-bg-elevated));
+  font-size: var(--text-sm);
   overflow: hidden;
 }
+.bubble-preview-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 18px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--color-border);
+}
+.bubble-preview-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--color-text-secondary);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.bubble-preview-live i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-danger);
+  box-shadow: 0 0 0 3px var(--color-danger-soft);
+}
+.bubble-preview-wave { display: inline-flex; align-items: center; gap: 2px; height: 13px; margin-left: auto; }
+.bubble-preview-wave i { width: 2px; height: 5px; border-radius: 2px; background: var(--color-accent); opacity: 0.72; }
+.bubble-preview-wave i:nth-child(2), .bubble-preview-wave i:nth-child(4) { height: 9px; }
+.bubble-preview-wave i:nth-child(3) { height: 12px; }
+.bubble-preview-top time { color: var(--color-text-tertiary); font-size: var(--text-2xs); }
 /* 预览是静态示意：不做入场动画，也不让草稿虚线等会中状态混进来 */
 .bubble-preview .sub-row {
   animation: none;
+  align-items: flex-end;
   gap: 6px;
+  min-width: 0;
 }
 .bubble-preview .sub-meta {
-  margin-bottom: 3px;
+  align-items: center;
+  margin-bottom: 2px;
   padding: 0;
 }
 .bubble-preview .sub-meta strong {
-  font-size: var(--text-2xs);
+  font-size: var(--text-xs);
   font-weight: 600;
   color: var(--color-text-tertiary);
 }
+.bubble-preview .sub-meta time { font-size: var(--text-2xs); }
+.bubble-preview .sub-row.self .sub-meta strong { color: var(--color-accent); }
 .bubble-preview .sub-bubble {
   padding: 6px 9px;
+  font-size: var(--text-xs);
+  line-height: 1.35;
+}
+/* terminal 皮肤左侧有信号条，预览里保留与真实气泡一致的左侧留白 */
+.bubble-preview[data-bubble-style='terminal'] .sub-bubble {
+  padding-left: 14px;
+}
+.bubble-preview-avatar {
+  display: grid;
+  place-items: center;
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  margin-bottom: 2px;
+  border-radius: 8px;
+  font-size: var(--text-2xs);
+  font-weight: 700;
+}
+.bubble-preview-avatar.peer { color: var(--color-text-secondary); background: var(--surface-3); }
+.bubble-preview-avatar.mine { color: var(--color-accent); background: var(--color-accent-soft); }
+.bubble-preview .sub-row.self .sub-body { align-items: flex-end; }
+.bubble-preview .sub-row.self .sub-meta { justify-content: flex-end; }
+.bubble-preview .sub-bubble-text {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  white-space: normal;
 }
 .bubble-copy {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 3px;
   min-width: 0;
 }
+.bubble-title-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .bubble-copy strong {
+  min-width: 0;
+  flex: 1;
   font-size: var(--text-sm);
   font-weight: 600;
   line-height: 1.3;
@@ -232,17 +326,17 @@ const { settings, denoiseItems, positionItems, sizeTooltip, bubbleGroups, active
   -webkit-box-orient: vertical;
 }
 .bubble-check {
-  position: absolute;
-  top: 7px;
-  right: 7px;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  min-height: 20px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
   color: var(--color-on-accent, #fff);
   background: var(--color-accent);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+  font-size: var(--text-2xs);
+  font-weight: 600;
   animation: accent-check-pop 240ms var(--motion-spring) var(--ease-snap) both;
 }
 @keyframes accent-check-pop {
@@ -260,6 +354,11 @@ const { settings, denoiseItems, positionItems, sizeTooltip, bubbleGroups, active
   .bubble-copy small {
     display: none;
   }
+  .bubble-section { padding: 12px; }
+  .bubble-preview { min-height: 118px; padding: 8px; }
+  .bubble-preview-avatar { display: none; }
+  .bubble-preview .sub-row { gap: 0; }
+  .bubble-preview .sub-body { max-width: 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {

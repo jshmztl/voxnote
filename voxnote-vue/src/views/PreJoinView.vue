@@ -1,12 +1,13 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
 import { activeMeeting, armedMeeting } from '../data/session'
 import { displayName } from '../data/auth'
 import { loadSettings, saveSettings } from '../data/settings'
+import { createEnhancedMic, normalizeDenoiseMode, engineLabel } from '../data/denoise'
 import { listAudioInputs, stopStream, describeMicError, deviceLabel } from '../utils/audio'
 import { fmtMeetingNo, inviteUrl } from '../utils/meeting'
 import { copyText } from '../utils/clipboard'
@@ -24,6 +25,10 @@ const deviceError = ref('')
 
 const prefs = loadSettings()
 const mic = ref(prefs.mic || 'default')
+/* 降噪与设置页「麦克风调试」保持一致：关闭 / 标准 / 增强（本地 DeepFilterNet3） */
+const denoise = ref(normalizeDenoiseMode(prefs))
+const monitorOn = ref(false)
+const enhancedEngine = ref('')
 const muteOnJoin = ref(Boolean(prefs.autoMute))
 const recordOnJoin = ref(true)
 const captionOnJoin = ref(true)
@@ -45,10 +50,30 @@ const checks = ref([
 const level = ref(0)
 const rmsDb = ref(-100)
 let audioStream = null
+let enhancedMic = null
 let audioCtx = null
 let analyser = null
+let sourceNode = null
+let monitorNode = null
 let rafId = null
 let sampleBuf = null
+
+const denoiseOptions = [
+  { value: 'off', label: '关闭', desc: '关闭软件降噪，仅保留回声消除与自动增益，适合安静房间或自带降噪的麦克风。' },
+  { value: 'standard', label: '标准', desc: '浏览器轻量稳态降噪，主要压低风扇、空调等持续底噪；对键盘鼠标等突发噪声作用有限。' },
+  { value: 'enhanced', label: '增强', desc: '本地 DeepFilterNet3（48 kHz 全带宽），保留高频并抑制键盘鼠标等突发噪声；初始化失败或算力不足时自动回退标准降噪。' }
+]
+const denoiseItems = denoiseOptions.map((item) => ({ label: item.label, value: item.value }))
+const denoiseHint = computed(() => {
+  const item = denoiseOptions.find((entry) => entry.value === denoise.value)
+  return item ? item.desc : ''
+})
+const isHost = computed(() => Boolean(meeting.value && meeting.value.role === 'host'))
+const primaryLabel = computed(() => {
+  if (!meeting.value) return '加入会议'
+  if (meeting.value.status === 'live') return '回到会议'
+  return isHost.value ? '开始会议' : '加入会议'
+})
 
 const meterCount = 26
 const activeBars = computed(() => Math.round(level.value * meterCount))
@@ -76,6 +101,9 @@ function setCheck(key, patch) {
 }
 
 function micIdOf(stream) {
+  if (enhancedMic && enhancedMic.settings && enhancedMic.settings.deviceId) {
+    return enhancedMic.settings.deviceId
+  }
   if (!stream) return ''
   const track = stream.getAudioTracks()[0]
   const settings = track && track.getSettings ? track.getSettings() : {}
@@ -126,7 +154,93 @@ function loop() {
   }
 }
 
+function connectMonitor() {
+  if (!audioCtx || !sourceNode) return
+  if (audioCtx.state === 'suspended') audioCtx.resume()
+  if (!monitorNode) {
+    monitorNode = audioCtx.createGain()
+    monitorNode.gain.value = 0.6
+    monitorNode.connect(audioCtx.destination)
+  }
+  try {
+    sourceNode.disconnect(monitorNode)
+  } catch (e) {
+    /* 尚未连接 */
+  }
+  try {
+    sourceNode.connect(monitorNode)
+  } catch (e) {
+    /* 连接失败时保持静默，不影响电平检测 */
+  }
+}
+
+function disconnectMonitor() {
+  if (sourceNode && monitorNode) {
+    try {
+      sourceNode.disconnect(monitorNode)
+    } catch (e) {
+      /* 已断开 */
+    }
+  }
+  if (monitorNode) {
+    try {
+      monitorNode.disconnect()
+    } catch (e) {
+      /* 已断开 */
+    }
+    monitorNode = null
+  }
+}
+
+function toggleMonitor(value) {
+  monitorOn.value = value
+  if (value) {
+    connectMonitor()
+    showToast({ message: '已开启实时监听，建议佩戴耳机，外放可能产生啸叫', tone: 'info' })
+  } else {
+    disconnectMonitor()
+  }
+}
+
+function startAnalyser() {
+  if (!audioStream) return
+  if (!audioCtx) {
+    const Ctx = window.AudioContext || window.webkitAudioContext
+    audioCtx = new Ctx()
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume()
+  if (sourceNode) {
+    try {
+      sourceNode.disconnect()
+    } catch (e) {
+      /* 旧连接已断开 */
+    }
+    sourceNode = null
+  }
+  analyser = audioCtx.createAnalyser()
+  analyser.fftSize = 1024
+  sampleBuf = new Float32Array(analyser.fftSize)
+  sourceNode = audioCtx.createMediaStreamSource(audioStream)
+  sourceNode.connect(analyser)
+  if (monitorOn.value) connectMonitor()
+  if (!rafId) rafId = requestAnimationFrame(loop)
+}
+
 function closeMic() {
+  if (enhancedMic) {
+    enhancedMic.destroy().catch(() => {})
+    enhancedMic = null
+    enhancedEngine.value = ''
+  }
+  disconnectMonitor()
+  if (sourceNode) {
+    try {
+      sourceNode.disconnect()
+    } catch (e) {
+      /* 已断开 */
+    }
+    sourceNode = null
+  }
   stopStream(audioStream)
   audioStream = null
   analyser = null
@@ -139,13 +253,29 @@ async function openMic(deviceId) {
   }
   closeMic()
   try {
-    const exact = deviceId && deviceId !== 'default' ? { exact: deviceId } : undefined
-    audioStream = await navigator.mediaDevices.getUserMedia({
-      audio: { deviceId: exact, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-    })
+    let settings = {}
+    if (denoise.value === 'enhanced') {
+      enhancedMic = await createEnhancedMic({
+        deviceId: deviceId && deviceId !== 'default' ? deviceId : ''
+      })
+      audioStream = enhancedMic.stream
+      settings = enhancedMic.settings || {}
+      enhancedEngine.value = enhancedMic.engine
+    } else {
+      const exact = deviceId && deviceId !== 'default' ? { exact: deviceId } : undefined
+      audioStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          deviceId: exact,
+          echoCancellation: true,
+          noiseSuppression: denoise.value === 'standard',
+          autoGainControl: true
+        }
+      })
+      const track = audioStream.getAudioTracks()[0]
+      settings = track && track.getSettings ? track.getSettings() : {}
+      enhancedEngine.value = ''
+    }
     deviceError.value = ''
-    const track = audioStream.getAudioTracks()[0]
-    const settings = track && track.getSettings ? track.getSettings() : {}
     setCheck('permission', { value: '已授权', ok: true })
     setCheck('device', {
       value: `${Math.round((settings.sampleRate || 48000) / 1000)} kHz · ${settings.channelCount || 1} 声道`,
@@ -155,23 +285,36 @@ async function openMic(deviceId) {
       value: settings.echoCancellation === false ? '未启用' : '已启用',
       ok: settings.echoCancellation !== false
     })
-
-    if (!audioCtx) {
-      const Ctx = window.AudioContext || window.webkitAudioContext
-      audioCtx = new Ctx()
-    }
-    if (audioCtx.state === 'suspended') audioCtx.resume()
-    analyser = audioCtx.createAnalyser()
-    analyser.fftSize = 1024
-    sampleBuf = new Float32Array(analyser.fftSize)
-    audioCtx.createMediaStreamSource(audioStream).connect(analyser)
-    if (!rafId) rafId = requestAnimationFrame(loop)
+    startAnalyser()
     await refreshDevices()
   } catch (err) {
+    /* 增强降噪初始化失败：回退标准降噪，而不是判定麦克风不可用 */
+    if (denoise.value === 'enhanced') {
+      denoise.value = 'standard'
+      enhancedEngine.value = ''
+      saveSettings({ denoiseMode: 'standard', enhanceDenoise: false })
+      showToast({ message: '增强降噪不可用，已回退标准降噪', tone: 'warning' })
+      await openMic(deviceId)
+      return
+    }
     const info = describeMicError(err)
     deviceError.value = info.message
     setCheck('permission', { value: info.label, ok: false })
   }
+}
+
+async function onMicChange(value) {
+  saveSettings({ mic: value })
+  await openMic(value)
+}
+
+async function changeDenoise(value) {
+  if (value === denoise.value) return
+  denoise.value = value
+  saveSettings({ denoiseMode: value, enhanceDenoise: value === 'enhanced' })
+  envReported = false
+  quietFrames = []
+  await openMic(mic.value)
 }
 
 async function probeNetwork() {
@@ -237,7 +380,12 @@ async function join() {
     if (meeting.value.status === 'scheduled' && meeting.value.role === 'host') {
       await API.startMeeting(meeting.value.id)
     }
-    saveSettings({ mic: mic.value, autoMute: muteOnJoin.value })
+    saveSettings({
+      mic: mic.value,
+      autoMute: muteOnJoin.value,
+      denoiseMode: denoise.value,
+      enhanceDenoise: denoise.value === 'enhanced'
+    })
     closeMic()
     armedMeeting.arm(meeting.value.id, {
       recording: recordOnJoin.value && meeting.value.recording !== false,
@@ -245,16 +393,59 @@ async function join() {
     })
     router.push(`/room/${meeting.value.id}`)
   } catch (e) {
-    showToast({ message: `加入失败：${e.message}`, tone: 'error' })
+    showToast({ message: `${isHost.value ? '开始会议' : '加入'}失败：${e.message}`, tone: 'error' })
   } finally {
     joining.value = false
   }
 }
 
-function cancel() {
-  closeMic()
-  router.push('/')
+/* 取消/离开会前预览：当前没有预约会议功能，主持人取消新建的待开始会议时直接删除草稿，
+ * 不再让它留在最近会议里；正在尝试删除时失败则留在当前页提示重试 */
+const canceling = ref(false)
+let draftDiscardPromise = null
+let draftDiscarded = false
+
+function discardDraft() {
+  if (draftDiscarded) return Promise.resolve(true)
+  const current = meeting.value
+  if (!current || current.role !== 'host' || current.status !== 'scheduled') return Promise.resolve(true)
+  if (!draftDiscardPromise) {
+    draftDiscardPromise = API.deleteMeeting(current.id)
+      .then(() => {
+        draftDiscarded = true
+        if (activeMeeting.get() === current.id) activeMeeting.set('')
+        return true
+      })
+      .catch((e) => {
+        draftDiscardPromise = null
+        showToast({ message: `取消会议失败：${e.message}`, tone: 'error' })
+        return false
+      })
+  }
+  return draftDiscardPromise
 }
+
+async function cancel() {
+  if (canceling.value || joining.value) return
+  canceling.value = true
+  const current = meeting.value
+  const wasDraft = Boolean(current && current.role === 'host' && current.status === 'scheduled')
+  try {
+    const ok = await discardDraft()
+    if (!ok) return
+    if (wasDraft) showToast({ message: '已取消会议，记录已移除', tone: 'info' })
+    closeMic()
+    router.push('/')
+  } finally {
+    canceling.value = false
+  }
+}
+
+onBeforeRouteLeave(async () => {
+  if (joining.value || draftDiscarded) return true
+  /* 未通过「取消」按钮离开（返回、点侧栏等）时也清理主持人尚未开始的会议草稿 */
+  return discardDraft()
+})
 
 async function copyInvite() {
   if (!meeting.value) return
@@ -287,7 +478,7 @@ onBeforeUnmount(() => {
     :meta="meta"
   >
     <template #actions>
-      <FpButton variant="ghost" @click="cancel">取消</FpButton>
+      <FpButton variant="ghost" :loading="canceling" :disabled="joining" @click="cancel">取消</FpButton>
       <FpButton variant="glass" :disabled="!meeting" @click="recheck">
         <Icon name="refresh-cw" :size="16" />重新检测
       </FpButton>
@@ -321,7 +512,21 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="label">输入设备</div>
-      <FpSelect v-model="mic" :options="deviceOptions" @change="openMic" />
+      <FpSelect v-model="mic" :options="deviceOptions" @change="onMicChange" />
+
+      <div class="prejoin-denoise">
+        <div class="label">降噪模式</div>
+        <FpSegmented
+          :model-value="denoise"
+          :items="denoiseItems"
+          size="sm"
+          @update:model-value="changeDenoise"
+        />
+        <p class="t-hint">
+          {{ denoiseHint }}
+          <template v-if="denoise === 'enhanced' && enhancedEngine"> 当前引擎：{{ engineLabel(enhancedEngine) }}。</template>
+        </p>
+      </div>
 
       <div class="meter-row">
         <div class="meter">
@@ -342,6 +547,18 @@ onBeforeUnmount(() => {
         <span>{{ deviceError }}</span>
       </div>
 
+      <div class="toggle-row">
+        <div>
+          <div class="t-label">实时监听（返听）</div>
+          <div class="t-hint">打开后可实时试听当前降噪效果，建议佩戴耳机，外放可能产生啸叫</div>
+        </div>
+        <FpSwitch
+          :model-value="monitorOn"
+          size="sm"
+          label="实时监听（返听）"
+          @update:model-value="toggleMonitor"
+        />
+      </div>
       <div class="toggle-row">
         <div>
           <div class="t-label">入会时静音</div>
@@ -366,7 +583,7 @@ onBeforeUnmount(() => {
           <input v-model="consent" type="checkbox" />
           <span>本次会议会录音。录音文件只保存在主持人这一侧，用于生成会后文字稿，参会者设备不会留录音。</span>
         </label>
-        <p v-if="!consent" class="consent-hint">勾选后才能加入</p>
+        <p v-if="!consent" class="consent-hint">勾选后才能{{ isHost ? '开始会议' : '加入会议' }}</p>
       </div>
 
       <div class="prejoin-join">
@@ -378,7 +595,7 @@ onBeforeUnmount(() => {
           :disabled="!canJoin"
           @click="join"
         >
-          {{ meeting.status === 'live' ? '回到会议' : '加入会议' }}
+          {{ primaryLabel }}
         </FpButton>
       </div>
     </FpCard>
@@ -414,7 +631,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="info-row">
           <span>身份</span>
-          <strong>{{ meeting.role === 'host' ? '主持人' : '参会者' }}</strong>
+          <strong>{{ isHost ? '主持人' : '参会者' }}</strong>
         </div>
         <div class="info-row">
           <span>邀请</span>
@@ -478,9 +695,52 @@ onBeforeUnmount(() => {
   color: var(--color-text-secondary);
   cursor: pointer;
 }
-.consent-label input { margin-top: 3px; }
+.prejoin-denoise { margin-top: 14px; }
+.prejoin-denoise .fp-segmented { width: 100%; }
+.prejoin-denoise .label { margin-bottom: 8px; }
+.t-hint {
+  margin: 6px 0 0;
+  font-size: var(--text-xs);
+  line-height: var(--leading-snug);
+  color: var(--color-text-tertiary);
+}
+.toggle-row .t-hint { margin-top: 3px; }
+.consent-label input {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  margin: 2px 0 0;
+  display: inline-grid;
+  place-content: center;
+  border: 1.5px solid var(--color-border-strong);
+  border-radius: 5px;
+  background: var(--glass-bg-input);
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+.consent-label input::before {
+  content: '';
+  width: 9px;
+  height: 5px;
+  margin-top: -2px;
+  border-left: 2px solid #fff;
+  border-bottom: 2px solid #fff;
+  transform: rotate(-45deg) scale(0);
+  transition: transform 0.12s ease;
+}
+.consent-label input:checked {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+}
+.consent-label input:checked::before { transform: rotate(-45deg) scale(1); }
+.consent-label input:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
 .consent-hint {
-  margin: 6px 0 0 22px;
+  margin: 6px 0 0 24px;
   font-size: var(--text-sm);
   color: var(--color-warning);
 }

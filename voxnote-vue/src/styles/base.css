@@ -58,12 +58,9 @@ html.is-window-hidden body::before { animation-play-state: paused; }
 html { scrollbar-width: none; -ms-overflow-style: none; }
 html::-webkit-scrollbar { width: 0; height: 0; display: none; }
 
-:focus { outline: none; }
-:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
-  border-radius: 6px;
-}
+/* 焦点样式统一交给 FluidPill 自身规则：它已提供全局 :focus-visible 兜底，
+ * 输入框 / 选择器等组件内部有自身的容器焦点环，这里不要再覆盖，
+ * 否则会与组件焦点环叠加成「外框 + 内框」双重高亮。 */
 
 /* 视觉层级 1：内容面（卡片 / 列表 / 轨道），半实底 + 弱投影，不再为每张卡片叠 backdrop-filter */
 .card, .tile, .tl, .stat, .format-card, .denoise-opt {

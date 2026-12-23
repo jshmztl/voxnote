@@ -1,44 +1,46 @@
 /* ============================================================
    声笺 VOXNOTE · 应用层设计令牌
    基础颜色 / 间距 --s* / 圆角 --r* / 动效曲线来自 fluidpill；
-   本文件统一收口液态玻璃材质、视觉层级、文字阶梯、布局节奏与状态强调。
+   本文件统一收口界面材质、视觉层级、文字阶梯、布局节奏与状态强调。
    新增样式优先引用这里的语义令牌，避免再写散落的 rgba / 半像素字号。
    ============================================================ */
 
 :root {
-  /* ---- 材质基底：液态玻璃 ---- */
-  --glass-bg: rgba(255, 255, 255, 0.52);
-  --glass-bg-strong: rgba(255, 255, 255, 0.70);
-  --glass-bg-input: rgba(255, 255, 255, 0.56);
-  --glass-border: rgba(255, 255, 255, 0.78);
-  --glass-sheen: linear-gradient(145deg, rgba(255, 255, 255, 0.62), rgba(255, 255, 255, 0) 46%);
-  --glass-shadow: 0 10px 30px rgba(31, 41, 55, 0.10), 0 2px 8px rgba(31, 41, 55, 0.05);
-  --glass-inset: inset 0 1px 0 rgba(255, 255, 255, 0.92);
-  --glass-blur: 26px;
-  --glass-blur-strong: 40px;
+  /* 原生表单控件与滚动条跟随应用主题，避免浅色主题下复选框仍按系统深色渲染 */
+  color-scheme: light;
+  /* ---- 材质基底：低反光的桌面工作台 ---- */
+  --glass-bg: rgba(255, 255, 255, 0.88);
+  --glass-bg-strong: rgba(255, 255, 255, 0.96);
+  --glass-bg-input: rgba(255, 255, 255, 0.92);
+  --glass-border: rgba(31, 41, 55, 0.10);
+  --glass-sheen: none;
+  --glass-shadow: 0 8px 24px rgba(31, 41, 55, 0.08), 0 1px 3px rgba(31, 41, 55, 0.04);
+  --glass-inset: inset 0 1px 0 rgba(255, 255, 255, 0.58);
+  --glass-blur: 16px;
+  --glass-blur-strong: 22px;
 
   /* ---- 视觉层级（Tier）：0 画布 → 1 内容面 → 2 浮起面 → 3 浮层 ----
-   * Tier 1 内容面：页面主体卡片、统计、列表、轨道等长时间阅读区域（弱阴影 + 轻模糊，降低玻璃噪点）
+   * Tier 1 内容面：页面主体卡片、统计、列表、轨道等长时间阅读区域（实色表面 + 轻阴影）
    * Tier 2 浮起面：侧栏、底部操作栏、吸顶标题栏、跳转按钮等需要脱离内容区的结构
    * Tier 3 浮层：弹窗、抽屉、toast 等临时悬浮内容（强模糊 + 深投影）
    * 选中 / 强调态统一走 state-selected-* 与 color-accent */
   /* 内容面改为高不透明度实底，不再叠 backdrop-filter，降低整页 GPU 合成压力 */
-  --tier-content-bg: rgba(255, 255, 255, 0.84);
-  --tier-content-border: var(--glass-border);
-  --tier-content-sheen: var(--glass-sheen);
-  --tier-content-shadow: 0 6px 18px rgba(31, 41, 55, 0.07), 0 1px 3px rgba(31, 41, 55, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.85);
-  --tier-content-blur: 18px;
+  --tier-content-bg: rgba(255, 255, 255, 0.94);
+  --tier-content-border: rgba(31, 41, 55, 0.08);
+  --tier-content-sheen: none;
+  --tier-content-shadow: 0 3px 12px rgba(31, 41, 55, 0.045), 0 1px 2px rgba(31, 41, 55, 0.025);
+  --tier-content-blur: 0px;
 
   --tier-raised-bg: var(--glass-bg-strong);
-  --tier-raised-border: var(--glass-border);
-  --tier-raised-sheen: var(--glass-sheen);
-  --tier-raised-shadow: 0 12px 32px rgba(31, 41, 55, 0.12), 0 2px 8px rgba(31, 41, 55, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --tier-raised-border: rgba(31, 41, 55, 0.09);
+  --tier-raised-sheen: none;
+  --tier-raised-shadow: 0 10px 28px rgba(31, 41, 55, 0.09), 0 2px 5px rgba(31, 41, 55, 0.035);
   --tier-raised-blur: var(--glass-blur);
 
-  --tier-overlay-bg: var(--glass-bg-strong);
-  --tier-overlay-border: var(--glass-border);
-  --tier-overlay-sheen: var(--glass-sheen);
-  --tier-overlay-shadow: 0 24px 64px rgba(20, 30, 50, 0.24), 0 4px 14px rgba(20, 30, 50, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --tier-overlay-bg: rgba(255, 255, 255, 0.98);
+  --tier-overlay-border: rgba(31, 41, 55, 0.10);
+  --tier-overlay-sheen: none;
+  --tier-overlay-shadow: 0 22px 56px rgba(20, 30, 50, 0.18), 0 3px 12px rgba(20, 30, 50, 0.07);
   --tier-overlay-blur: var(--glass-blur-strong);
 
   /* 不透明阅读面板：抽屉 / 帮助等长文阅读区域，避免背景透上来干扰 */
@@ -55,10 +57,10 @@
   --state-selected-shadow: 0 0 0 1px var(--color-accent), 0 12px 32px var(--color-accent-soft), var(--glass-inset);
 
   /* ---- 液态背景光斑 ---- */
-  --blob-a: rgba(0, 122, 255, 0.22);
-  --blob-b: rgba(255, 55, 95, 0.14);
-  --blob-c: rgba(52, 199, 89, 0.15);
-  --blob-d: rgba(255, 149, 0, 0.13);
+  --blob-a: rgba(0, 122, 255, 0.09);
+  --blob-b: rgba(255, 55, 95, 0.025);
+  --blob-c: rgba(52, 199, 89, 0.035);
+  --blob-d: rgba(255, 149, 0, 0.025);
   --grid-line: rgba(0, 0, 0, 0.045);
 
   /* ---- 布局节拍 ---- */
@@ -89,12 +91,12 @@
   --radius-card: var(--r-xl);
   --radius-panel: var(--r-2xl);
 
-  /* ---- 文字阶梯：10 / 11 / 12 / 13 / 14 / 16 / 18 / 20 / 24 / 30 ---- */
-  --text-2xs: 10px;
-  --text-xs: 11px;
-  --text-sm: 12px;
-  --text-md: 13px;
-  --text-base: 14px;
+  /* ---- 文字阶梯：11 / 12 / 13 / 14 / 15 / 16 / 18 / 20 / 24 / 30 ---- */
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-base: 15px;
   --text-lg: 16px;
   --text-xl: 18px;
   --text-2xl: 20px;
@@ -169,29 +171,39 @@
 /* 深色材质：与 :root[data-theme="dark"] 保持同一份数值（纯 CSS 无法复用跨媒体查询的声明块） */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --glass-bg: rgba(28, 30, 36, 0.50);
-    --glass-bg-strong: rgba(38, 41, 50, 0.62);
-    --glass-bg-input: rgba(48, 52, 62, 0.60);
-    --glass-border: rgba(255, 255, 255, 0.13);
-    --glass-sheen: linear-gradient(145deg, rgba(255, 255, 255, 0.15), rgba(255, 255, 255, 0) 46%);
-    --glass-shadow: 0 18px 44px rgba(0, 0, 0, 0.46), 0 2px 8px rgba(0, 0, 0, 0.30);
-    --glass-inset: inset 0 1px 0 rgba(255, 255, 255, 0.11);
-    --blob-a: rgba(10, 132, 255, 0.30);
-    --blob-b: rgba(191, 90, 242, 0.20);
-    --blob-c: rgba(48, 176, 199, 0.18);
-    --blob-d: rgba(255, 159, 10, 0.13);
+    color-scheme: dark;
+    --glass-bg: rgba(30, 32, 38, 0.92);
+    --glass-bg-strong: rgba(35, 37, 43, 0.97);
+    --glass-bg-input: rgba(43, 45, 52, 0.96);
+    --glass-border: rgba(255, 255, 255, 0.09);
+    --glass-sheen: none;
+    --glass-shadow: 0 10px 28px rgba(0, 0, 0, 0.30), 0 2px 5px rgba(0, 0, 0, 0.18);
+    --glass-inset: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    --blob-a: rgba(10, 132, 255, 0.12);
+    --blob-b: rgba(191, 90, 242, 0.045);
+    --blob-c: rgba(48, 176, 199, 0.05);
+    --blob-d: rgba(255, 159, 10, 0.035);
     --grid-line: rgba(255, 255, 255, 0.05);
     --state-hover-bg: rgba(255, 255, 255, 0.08);
-    --tier-content-bg: rgba(30, 33, 40, 0.84);
-    --tier-content-shadow: 0 8px 24px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-    --tier-raised-shadow: 0 16px 40px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.11);
-    --tier-overlay-shadow: 0 28px 72px rgba(0, 0, 0, 0.56), 0 4px 16px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    --tier-content-bg: rgba(29, 31, 37, 0.97);
+    --tier-content-border: rgba(255, 255, 255, 0.08);
+    --tier-content-sheen: none;
+    --tier-content-shadow: 0 3px 12px rgba(0, 0, 0, 0.20), 0 1px 2px rgba(0, 0, 0, 0.12);
+    --tier-content-blur: 0px;
+    --tier-raised-bg: var(--glass-bg-strong);
+    --tier-raised-border: var(--glass-border);
+    --tier-raised-sheen: none;
+    --tier-raised-shadow: 0 10px 28px rgba(0, 0, 0, 0.30), 0 2px 5px rgba(0, 0, 0, 0.18);
+    --tier-overlay-bg: rgba(35, 37, 43, 0.98);
+    --tier-overlay-border: var(--glass-border);
+    --tier-overlay-sheen: none;
+    --tier-overlay-shadow: 0 22px 56px rgba(0, 0, 0, 0.42), 0 3px 12px rgba(0, 0, 0, 0.24);
     --surface-3: var(--state-hover-bg);
     --panel-solid: #1c1f26;
     --panel-solid-border: rgba(255, 255, 255, 0.12);
     --panel-solid-shadow: 0 24px 64px rgba(0, 0, 0, 0.5), 0 4px 14px rgba(0, 0, 0, 0.32);
-    --scrim: rgba(0, 0, 0, 0.55);
-    --scrim-soft: rgba(0, 0, 0, 0.38);
+    --scrim: rgba(0, 0, 0, 0.46);
+    --scrim-soft: rgba(0, 0, 0, 0.30);
     --bubble-other-bg: rgba(48, 52, 62, 0.86);
     --bubble-other-border: rgba(255, 255, 255, 0.10);
     --bubble-other-shadow: 0 8px 22px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.10);
@@ -200,28 +212,39 @@
 }
 
 :root[data-theme="dark"] {
-  --glass-bg: rgba(28, 30, 36, 0.50);
-  --glass-bg-strong: rgba(38, 41, 50, 0.62);
-  --glass-bg-input: rgba(48, 52, 62, 0.60);
-  --glass-border: rgba(255, 255, 255, 0.13);
-  --glass-sheen: linear-gradient(145deg, rgba(255, 255, 255, 0.15), rgba(255, 255, 255, 0) 46%);
-  --glass-shadow: 0 18px 44px rgba(0, 0, 0, 0.46), 0 2px 8px rgba(0, 0, 0, 0.30);
-  --glass-inset: inset 0 1px 0 rgba(255, 255, 255, 0.11);
-  --blob-a: rgba(10, 132, 255, 0.30);
-  --blob-b: rgba(191, 90, 242, 0.20);
-  --blob-c: rgba(48, 176, 199, 0.18);
-  --blob-d: rgba(255, 159, 10, 0.13);
+  color-scheme: dark;
+  --glass-bg: rgba(30, 32, 38, 0.92);
+  --glass-bg-strong: rgba(35, 37, 43, 0.97);
+  --glass-bg-input: rgba(43, 45, 52, 0.96);
+  --glass-border: rgba(255, 255, 255, 0.09);
+  --glass-sheen: none;
+  --glass-shadow: 0 10px 28px rgba(0, 0, 0, 0.30), 0 2px 5px rgba(0, 0, 0, 0.18);
+  --glass-inset: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --blob-a: rgba(10, 132, 255, 0.12);
+  --blob-b: rgba(191, 90, 242, 0.045);
+  --blob-c: rgba(48, 176, 199, 0.05);
+  --blob-d: rgba(255, 159, 10, 0.035);
   --grid-line: rgba(255, 255, 255, 0.05);
   --state-hover-bg: rgba(255, 255, 255, 0.08);
-  --tier-content-shadow: 0 8px 24px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  --tier-raised-shadow: 0 16px 40px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.11);
-  --tier-overlay-shadow: 0 28px 72px rgba(0, 0, 0, 0.56), 0 4px 16px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  --tier-content-bg: rgba(29, 31, 37, 0.97);
+  --tier-content-border: rgba(255, 255, 255, 0.08);
+  --tier-content-sheen: none;
+  --tier-content-shadow: 0 3px 12px rgba(0, 0, 0, 0.20), 0 1px 2px rgba(0, 0, 0, 0.12);
+  --tier-content-blur: 0px;
+  --tier-raised-bg: var(--glass-bg-strong);
+  --tier-raised-border: var(--glass-border);
+  --tier-raised-sheen: none;
+  --tier-raised-shadow: 0 10px 28px rgba(0, 0, 0, 0.30), 0 2px 5px rgba(0, 0, 0, 0.18);
+  --tier-overlay-bg: rgba(35, 37, 43, 0.98);
+  --tier-overlay-border: var(--glass-border);
+  --tier-overlay-sheen: none;
+  --tier-overlay-shadow: 0 22px 56px rgba(0, 0, 0, 0.42), 0 3px 12px rgba(0, 0, 0, 0.24);
   --surface-3: var(--state-hover-bg);
   --panel-solid: #1c1f26;
   --panel-solid-border: rgba(255, 255, 255, 0.12);
   --panel-solid-shadow: 0 24px 64px rgba(0, 0, 0, 0.5), 0 4px 14px rgba(0, 0, 0, 0.32);
-  --scrim: rgba(0, 0, 0, 0.55);
-  --scrim-soft: rgba(0, 0, 0, 0.38);
+  --scrim: rgba(0, 0, 0, 0.46);
+  --scrim-soft: rgba(0, 0, 0, 0.30);
   --bubble-other-bg: rgba(48, 52, 62, 0.86);
   --bubble-other-border: rgba(255, 255, 255, 0.10);
   --bubble-other-shadow: 0 8px 22px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.10);

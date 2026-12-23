@@ -10,6 +10,30 @@
   display: flex; flex-direction: column; justify-content: space-between;
   transition: border-color var(--motion-standard) ease, box-shadow var(--motion-standard) ease, transform var(--motion-spring) var(--ease-snap);
 }
+.tile.solo {
+  width: min(100%, 480px);
+  min-height: 208px;
+  justify-self: center;
+  padding: 22px 24px;
+  border-radius: 20px;
+}
+.tile.solo .tile-top { align-items: center; gap: 15px; }
+.tile.solo .tile-top .fp-avatar,
+.tile.solo .tile-top .avatar { width: 52px; height: 52px; font-size: var(--text-lg); }
+.tile.solo .tile-id strong { font-size: var(--text-lg); }
+.tile.solo .tile-id span { font-size: var(--text-sm); }
+.room-waiting-hint {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+.room-waiting-hint .ico { color: var(--color-accent); }
 .tile:hover { transform: translateY(-2px); }
 .tile.speaking {
   border-color: var(--color-accent);
@@ -594,15 +618,12 @@ html[data-theme="dark"] .seg-tabs { background: rgba(255, 255, 255, 0.06); }
   inset: 0;
   z-index: -1;
   pointer-events: none;
-  background:
-    radial-gradient(52% 42% at 6% -6%, var(--color-accent), transparent 58%),
-    radial-gradient(46% 36% at 98% -4%, var(--color-ai), transparent 60%),
-    radial-gradient(50% 42% at 52% 112%, var(--color-success), transparent 62%);
-  opacity: 0.14;
+  background: radial-gradient(72% 48% at 0% 0%, var(--color-accent-soft), transparent 68%);
+  opacity: 0.62;
 }
-html[data-theme="dark"] .main-room::before { opacity: 0.22; }
+html[data-theme="dark"] .main-room::before { opacity: 0.36; }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .main-room::before { opacity: 0.22; }
+  :root:not([data-theme="light"]) .main-room::before { opacity: 0.36; }
 }
 .main-room .ctrlbar { margin-top: auto; }
 /* 会议页在高度充足 / 全屏时让字幕面板与左栏撑满剩余高度，避免操作台沉底后中间一大片空白 */
@@ -612,6 +633,12 @@ html[data-theme="dark"] .main-room::before { opacity: 0.22; }
   margin-bottom: var(--s3);
 }
 .main-room .tiles { align-content: start; }
+.main-room .tiles:has(.tile.solo) {
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  justify-content: center;
+  gap: 14px;
+}
 .main-room .subs-panel {
   position: static;
   display: flex;
@@ -630,4 +657,9 @@ html[data-theme="dark"] .main-room::before { opacity: 0.22; }
   height: auto;
   max-height: none;
   min-height: 260px;
+}
+
+@media (max-width: 760px) {
+  .tile.solo { min-height: 176px; padding: 18px; }
+  .room-waiting-hint { align-items: flex-start; font-size: var(--text-xs); }
 }

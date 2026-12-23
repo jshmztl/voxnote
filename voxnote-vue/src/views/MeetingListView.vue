@@ -23,6 +23,10 @@ const joining = ref(false)
 const joinInput = ref('')
 const liveElapsed = ref(0)
 const form = reactive({ title: '', recording: true, captions: true })
+/* 主持人删除最近会议记录（进行中的会议不可删除） */
+const deleteOpen = ref(false)
+const deleting = ref(false)
+const deleteTarget = ref(null)
 /* 会议议程：最多 10 条，时长默认 10 分钟（服务端范围 1–120） */
 const agendaDraft = ref([])
 
@@ -218,6 +222,30 @@ async function joinMeeting() {
   }
 }
 
+function askDelete(meeting) {
+  if (!meeting || meeting.role !== 'host' || meeting.status === 'live') return
+  deleteTarget.value = meeting
+  deleteOpen.value = true
+}
+
+async function confirmDelete() {
+  if (deleting.value || !deleteTarget.value) return
+  deleting.value = true
+  const target = deleteTarget.value
+  try {
+    await API.deleteMeeting(target.id)
+    meetings.value = meetings.value.filter((item) => item.id !== target.id)
+    if (activeMeeting.get() === target.id) activeMeeting.set('')
+    deleteOpen.value = false
+    deleteTarget.value = null
+    showToast({ message: '会议记录已删除', tone: 'success' })
+  } catch (e) {
+    showToast({ message: e.message, tone: 'error' })
+  } finally {
+    deleting.value = false
+  }
+}
+
 async function copyInvite(meeting) {
   const link = inviteUrl(meeting.inviteCode || meeting.id)
   const ok = await copyText(link)
@@ -254,10 +282,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <PageHeader
-    eyebrow="WORKSPACE · 会议"
-    title="会议"
-  />
+  <div class="meeting-page">
+    <PageHeader
+      eyebrow="工作空间"
+      title="会议"
+    />
 
   <div class="home-hero reveal">
     <FpCard class="glass-card hero-card" :bordered="false" shadow="never">
@@ -457,6 +486,16 @@ onBeforeUnmount(() => {
             查看详情
           </FpButton>
           <FpButton v-else variant="ghost" size="sm" :disabled="true">不可用</FpButton>
+          <FpButton
+            v-if="meeting.role === 'host' && meeting.status !== 'live'"
+            variant="ghost"
+            size="sm"
+            class="meeting-delete"
+            :aria-label="`删除会议：${meeting.title}`"
+            @click="askDelete(meeting)"
+          >
+            <Icon name="trash" :size="14" />删除
+          </FpButton>
         </div>
       </div>
     </FpCard>
@@ -522,6 +561,20 @@ onBeforeUnmount(() => {
       </FpButton>
     </template>
   </FpModal>
+
+  <FpModal v-model:visible="deleteOpen" title="删除会议">
+    <template #header>
+      <h3 class="modal-title">删除这场会议？</h3>
+    </template>
+    <p class="modal-note">
+      「{{ deleteTarget ? deleteTarget.title : '' }}」的会议号、录音、字幕与参会记录都会被清除，无法恢复。
+    </p>
+    <template #footer>
+      <FpButton variant="ghost" @click="deleteOpen = false">取消</FpButton>
+      <FpButton variant="danger" :loading="deleting" @click="confirmDelete">删除</FpButton>
+    </template>
+  </FpModal>
+  </div>
 </template>
 
 <style scoped>
@@ -614,4 +667,6 @@ onBeforeUnmount(() => {
 }
 .agenda-remove:hover { color: var(--color-danger, #ff375f); }
 .agenda-hint { margin-top: 2px; }
+.meeting-delete { color: var(--color-text-tertiary); }
+.meeting-delete:hover { color: var(--color-danger); }
 </style>

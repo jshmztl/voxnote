@@ -310,6 +310,8 @@ watch(visibleSections, (list) => {
   display: flex;
   flex-direction: column;
   width: 100%;
+  max-width: 1240px;
+  margin: 0 auto;
   min-width: 0;
 }
 .settings-view > :deep(.page-head) {
@@ -380,7 +382,7 @@ watch(visibleSections, (list) => {
   min-height: 0;
   display: flex;
   align-items: stretch;
-  gap: 22px;
+  gap: 24px;
 }
 .settings-view:not(.is-embedded) .settings-content {
   flex: 1;
@@ -436,7 +438,7 @@ watch(visibleSections, (list) => {
 .settings-nav-item.active {
   background: var(--color-accent-soft);
   color: var(--color-accent);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  box-shadow: none;
 }
 .settings-nav-item:focus-visible {
   outline: 2px solid var(--color-accent);
@@ -449,7 +451,7 @@ watch(visibleSections, (list) => {
   display: grid;
   place-items: center;
   border-radius: 9px;
-  background: var(--glass-bg-input);
+  background: transparent;
   color: inherit;
   transition: background-color 0.18s ease;
 }
@@ -536,21 +538,21 @@ watch(visibleSections, (list) => {
   }
   .settings-view:not(.is-embedded) .settings-nav {
     display: flex;
-    flex: 0 0 204px;
+    flex: 0 0 196px;
     flex-direction: column;
     gap: 4px;
     align-self: stretch;
     min-width: 0;
-    padding: 10px;
+    padding: 5px 14px 5px 0;
     overflow-y: auto;
     overscroll-behavior: contain;
-    border-radius: var(--radius-panel);
-    border: 1px solid var(--tier-content-border);
-    background-color: var(--tier-content-bg);
-    background-image: var(--tier-content-sheen);
-    box-shadow: var(--tier-content-shadow);
-    -webkit-backdrop-filter: blur(var(--tier-content-blur)) saturate(170%);
-    backdrop-filter: blur(var(--tier-content-blur)) saturate(170%);
+    border-radius: 0;
+    border: 0;
+    border-right: 1px solid var(--color-border);
+    background: transparent;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 }
 </style>

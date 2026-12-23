@@ -12,7 +12,7 @@ const { participants, speakingId, volOn, volHeight } = ctx
       v-for="(p, index) in participants"
       :key="p.id"
       class="tile reveal"
-      :class="{ speaking: p.id === speakingId, muted: p.muted, self: index === 0 }"
+      :class="{ speaking: p.id === speakingId, muted: p.muted, self: index === 0, solo: participants.length === 1 }"
       :style="{ animationDelay: `${index * 0.035}s` }"
     >
       <div class="tile-top">
@@ -39,5 +39,9 @@ const { participants, speakingId, volOn, volHeight } = ctx
         </div>
       </div>
     </article>
+    <p v-if="participants.length === 1" class="room-waiting-hint">
+      <Icon name="users" :size="16" />
+      <span>目前只有你在会议中，邀请成员加入后会显示在这里</span>
+    </p>
   </section>
 </template>
