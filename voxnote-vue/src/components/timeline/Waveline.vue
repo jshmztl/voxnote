@@ -1,4 +1,5 @@
 <script setup>
+import { ref, watch, nextTick } from 'vue'
 import UserAvatar from '../UserAvatar.vue'
 
 const props = defineProps({
@@ -15,7 +16,34 @@ const props = defineProps({
   playT: { type: Number, default: 0 }
 })
 
-const emit = defineEmits(['select', 'toggle-check', 'seek-ruler'])
+const emit = defineEmits(['select', 'toggle-check', 'seek-ruler', 'zoom-wheel'])
+
+/* 时间轴缩放：Ctrl / Cmd + 滚轮以光标所在位置为锚点，
+ * 记下缩放前的相对位置，宽度变化后把同一位置滚回视口，画面不会跳走 */
+const scrollEl = ref(null)
+let anchorRatio = null
+
+function onWheel(e) {
+  if (!(e.ctrlKey || e.metaKey)) return
+  const el = scrollEl.value
+  if (!el) return
+  e.preventDefault()
+  const rect = el.getBoundingClientRect()
+  anchorRatio = (el.scrollLeft + (e.clientX - rect.left)) / Math.max(1, el.scrollWidth)
+  emit('zoom-wheel', e.deltaY > 0 ? -1 : 1)
+}
+
+watch(
+  () => props.canvasWidth,
+  async () => {
+    if (anchorRatio === null) return
+    await nextTick()
+    const el = scrollEl.value
+    if (!el) return
+    const max = Math.max(0, el.scrollWidth - el.clientWidth)
+    el.scrollLeft = Math.max(0, Math.min(max, anchorRatio * el.scrollWidth - el.clientWidth / 2))
+  }
+)
 
 function fmtTime(seconds) {
   const total = Math.max(0, Math.round(seconds))
@@ -149,7 +177,7 @@ function segAriaLabel(seg) {
       </div>
     </div>
 
-    <div class="tl-scroll">
+    <div class="tl-scroll" ref="scrollEl" @wheel="onWheel">
       <div class="tl-canvas" :style="{ width: `${canvasWidth}px` }">
         <div
           class="ruler"

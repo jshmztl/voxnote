@@ -11,7 +11,10 @@ const props = defineProps({
   canRedo: { type: Boolean, default: false },
   batchBusy: { type: Boolean, default: false },
   playing: { type: Boolean, default: false },
-  playT: { type: Number, default: 0 }
+  playT: { type: Number, default: 0 },
+  zoom: { type: Number, default: 1 },
+  canZoomIn: { type: Boolean, default: false },
+  canZoomOut: { type: Boolean, default: false }
 })
 
 const emit = defineEmits([
@@ -23,7 +26,10 @@ const emit = defineEmits([
   'redo',
   'open-glossary',
   'open-help',
-  'toggle-play'
+  'toggle-play',
+  'zoom-in',
+  'zoom-out',
+  'zoom-fit'
 ])
 
 function fmtTime(seconds) {
@@ -58,6 +64,29 @@ function fmtTime(seconds) {
           size="sm"
           @update:model-value="emit('update:query', $event)"
         />
+      </div>
+      <div class="tl-zoom" role="group" aria-label="时间轴缩放">
+        <button
+          type="button"
+          class="tl-zoom-btn"
+          title="缩小时间轴（Ctrl -）"
+          :disabled="!canZoomOut"
+          @click="emit('zoom-out')"
+        >
+          <Icon name="minus" :size="14" />
+        </button>
+        <button type="button" class="tl-zoom-value" title="恢复默认缩放（Ctrl 0）" @click="emit('zoom-fit')">
+          {{ Math.round(zoom * 100) }}%
+        </button>
+        <button
+          type="button"
+          class="tl-zoom-btn"
+          title="放大时间轴（Ctrl +）"
+          :disabled="!canZoomIn"
+          @click="emit('zoom-in')"
+        >
+          <Icon name="plus" :size="14" />
+        </button>
       </div>
       <div class="inline-switch">
         只看低置信度

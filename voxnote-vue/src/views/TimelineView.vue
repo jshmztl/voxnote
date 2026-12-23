@@ -15,6 +15,7 @@ import { API } from '../data/api'
 import { auth } from '../data/auth'
 import { activeMeeting } from '../data/session'
 import { asrStageLabel, effectivePostModel, formatEta } from '../utils/asr'
+import { fmtDuration } from '../utils/meeting'
 import { openMeetingEventStream } from '../data/asrSse'
 import { useMixPlayer } from '../composables/useMixPlayer'
 import { useTranscriptHistory } from '../composables/useTranscriptHistory'
@@ -24,7 +25,15 @@ import { useRevisions } from '../composables/useRevisions'
 const route = useRoute()
 const router = useRouter()
 
-const CANVAS_W = 1720
+/* 时间轴缩放：1 倍 = 撑满时间可达宽度，放大后横向滚动查看细节。
+ * 容器宽度用 ResizeObserver 跟随窗口与侧栏变化，避免写死像素 */
+const ZOOM_MIN = 1
+const ZOOM_MAX = 12
+const ZOOM_STEP = 1.25
+const zoom = ref(1)
+const tlHost = ref(null)
+const tlViewport = ref(0)
+let tlObserver = null
 
 const meetingId = ref('')
 const meeting = ref(null)
@@ -36,13 +45,9 @@ const error = ref('')
 /* 识别中的任务快照与当前设备会后模型（processing 时用 SSE 推送进度，不支持时退回轮询） */
 const job = ref(null)
 const postModel = ref(undefined)
-const minutesInfo = ref(null)
-const minutesInfoLoading = ref(false)
 let progressTimer = null
 let progressStream = null
 let sseFallback = false
-let minutesInfoRequest = 0
-let minutesInfoTimer = null
 
 const selectedId = ref('')
 const source = ref('post')
@@ -109,7 +114,40 @@ const {
   exportMix
 } = useMixPlayer({ route, meetingId, meeting, durationSec, loading, isHostRole })
 
-const scale = computed(() => CANVAS_W / duration.value)
+/* 1 倍按 1200px 基准铺开，窗口更宽时才贴合列宽；再宽出来就横向滚动 */
+const fitCanvasWidth = computed(() => Math.max(1200, Math.round((tlViewport.value || 960) - 148)))
+const canvasWidth = computed(() => Math.round(fitCanvasWidth.value * zoom.value))
+const scale = computed(() => canvasWidth.value / Math.max(1, duration.value))
+const canZoomIn = computed(() => zoom.value < ZOOM_MAX)
+const canZoomOut = computed(() => zoom.value > ZOOM_MIN)
+
+function zoomBy(factor) {
+  zoom.value = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Number((zoom.value * factor).toFixed(2))))
+}
+function zoomIn() {
+  if (canZoomIn.value) zoomBy(ZOOM_STEP)
+}
+function zoomOut() {
+  if (canZoomOut.value) zoomBy(1 / ZOOM_STEP)
+}
+function zoomFit() {
+  zoom.value = ZOOM_MIN
+}/* Ctrl / Cmd + 滚轮：-1 缩小、1 放大，锚点由时间轴组件自己保持 */
+function onZoomWheel(direction) {
+  if (direction > 0) zoomIn()
+  else zoomOut()
+}
+
+watch(tlHost, (el) => {
+  tlObserver?.disconnect()
+  if (!el) return
+  tlObserver = new ResizeObserver((entries) => {
+    const width = entries[0]?.contentRect?.width || 0
+    if (width > 0) tlViewport.value = width
+  })
+  tlObserver.observe(el)
+  tlViewport.value = el.clientWidth || tlViewport.value
+})
 
 const processingPercent = computed(() => {
   const raw =
@@ -149,27 +187,6 @@ const processingEtaText = computed(() => {
 
 const selected = computed(() => segments.value.find((item) => item.id === selectedId.value) || null)
 const pending = computed(() => segments.value.filter((item) => isLow(item) && !item.final).length)
-const transcriptStepHint = computed(() => {
-  if (meeting.value && meeting.value.status === 'processing') return '字幕识别进行中'
-  if (!segments.value.length) return hasAudio.value ? '录音可用 · 尚无字幕' : '暂无可校对内容'
-  if (pending.value) return `${segments.value.length} 段字幕 · ${pending.value} 段待确认`
-  return `${segments.value.length} 段字幕 · 可以继续复核`
-})
-const minutesStepHint = computed(() => {
-  if (minutesInfoLoading.value) return '正在同步纪要状态'
-  if (!minutesInfo.value) return '打开纪要页查看状态'
-  const minutes = minutesInfo.value.minutes
-  if (minutes && ['pending', 'running'].includes(minutes.status)) return '摘要生成中'
-  if (minutesInfo.value.stale) return '字幕已更新 · 建议重新生成'
-  if (minutes && minutes.status === 'ready') return '摘要、决议与待办已生成'
-  if (minutes && minutes.status === 'failed') return '生成失败 · 可以重新尝试'
-  if (!minutesInfo.value.hasText) return '暂无可用字幕内容'
-  return '纪要尚未生成'
-})
-const minutesRoute = computed(() => ({
-  path: `/meetings/${meetingId.value}`,
-  query: { tab: 'minutes' }
-}))
 const confPct = computed(() =>
   selected.value && typeof selected.value.conf === 'number'
     ? Math.round(selected.value.conf * 100)
@@ -434,6 +451,22 @@ function onKeydown(e) {
     else undo()
     return
   }
+  /* 时间轴缩放：和编辑器一致，输入框里按也能直接缩放视图 */
+  if (mod && (e.key === '=' || e.key === '+')) {
+    e.preventDefault()
+    zoomIn()
+    return
+  }
+  if (mod && e.key === '-') {
+    e.preventDefault()
+    zoomOut()
+    return
+  }
+  if (mod && e.key === '0') {
+    e.preventDefault()
+    zoomFit()
+    return
+  }
   if (interactive) return
   if (e.key === ' ' || e.code === 'Space') {
     e.preventDefault()
@@ -484,11 +517,6 @@ function toExport() {
     path: `/meetings/${route.params.id}/export`,
     query: selectedId.value ? { segment: selectedId.value } : {}
   })
-}
-
-function toMinutes() {
-  if (!meetingId.value) return
-  router.push(minutesRoute.value)
 }
 
 function goPrev() {
@@ -632,9 +660,6 @@ async function load() {
   }
   meetingId.value = id
   activeMeeting.set(id)
-  minutesInfo.value = null
-  window.clearTimeout(minutesInfoTimer)
-  refreshMinutesInfo(id)
   /* 时间轴与合流音轨并行加载：字幕先出来可先校对，音轨就绪后即可试听 */
   resetMix()
   playT.value = 0
@@ -756,21 +781,6 @@ function onTrackVolume(track, value) {
   changeTrackVolume(track)
 }
 
-async function refreshMinutesInfo(id = meetingId.value) {
-  if (!id) return
-  const requestId = ++minutesInfoRequest
-  minutesInfoLoading.value = true
-  try {
-    const data = await API.fetchMinutes(id)
-    if (requestId !== minutesInfoRequest || meetingId.value !== id) return
-    minutesInfo.value = data
-  } catch (e) {
-    if (requestId === minutesInfoRequest && meetingId.value === id) minutesInfo.value = null
-  } finally {
-    if (requestId === minutesInfoRequest && meetingId.value === id) minutesInfoLoading.value = false
-  }
-}
-
 watch(
   selectedId,
   () => {
@@ -785,15 +795,6 @@ watch(
 )
 
 watch(
-  () => segments.value.map((item) => `${item.id}:${item.revision}`).join('|'),
-  (next, previous) => {
-    if (!previous || next === previous || loading.value) return
-    window.clearTimeout(minutesInfoTimer)
-    minutesInfoTimer = window.setTimeout(() => refreshMinutesInfo(), 450)
-  }
-)
-
-watch(
   () => route.params.id,
   load
 )
@@ -805,8 +806,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   closeProcessingStream()
-  minutesInfoRequest += 1
-  window.clearTimeout(minutesInfoTimer)
+  tlObserver?.disconnect()
   window.removeEventListener('keydown', onKeydown)
 })
 </script>
@@ -855,40 +855,15 @@ onBeforeUnmount(() => {
   </div>
 
   <template v-else>
-    <section class="post-flow reveal" aria-label="会后处理步骤">
-      <div class="post-flow-intro">
-        <strong>会后处理</strong>
-        <span>沿着步骤整理这场会议</span>
+    <div class="stat-strip reveal">
+      <div class="stat"><span>会议时长</span><strong>{{ fmtDuration(durationSec) }}</strong></div>
+      <div class="stat">
+        <span>参会者</span>
+        <strong>{{ participants.length }}<em>人 · {{ participants.length }} 路音轨</em></strong>
       </div>
-      <div class="post-flow-steps">
-        <div class="post-flow-step current" aria-current="step">
-          <span class="post-flow-index">01</span>
-          <span class="post-flow-copy">
-            <strong>字幕校对</strong>
-            <small>{{ transcriptStepHint }}</small>
-          </span>
-          <span class="post-flow-state">当前</span>
-        </div>
-        <Icon class="post-flow-arrow" name="chevron-right" :size="15" />
-        <button type="button" class="post-flow-step" @click="toMinutes">
-          <span class="post-flow-index">02</span>
-          <span class="post-flow-copy">
-            <strong>复核纪要</strong>
-            <small>{{ minutesStepHint }}</small>
-          </span>
-          <Icon class="post-flow-link" name="chevron-right" :size="14" />
-        </button>
-        <Icon class="post-flow-arrow" name="chevron-right" :size="15" />
-        <button type="button" class="post-flow-step" @click="toExport">
-          <span class="post-flow-index">03</span>
-          <span class="post-flow-copy">
-            <strong>导出成果</strong>
-            <small>选择字幕与音频格式</small>
-          </span>
-          <Icon class="post-flow-link" name="chevron-right" :size="14" />
-        </button>
-      </div>
-    </section>
+      <div class="stat"><span>字幕段</span><strong>{{ segments.length }}<em>段</em></strong></div>
+      <div class="stat hot"><span>待确认</span><strong>{{ pending }}<em>段</em></strong></div>
+    </div>
 
     <div v-if="meeting.status === 'processing'" class="tl-processing reveal">
       <div class="tl-processing-head">
@@ -937,6 +912,22 @@ onBeforeUnmount(() => {
       @track-volume="onTrackVolume"
     />
 
+    <section class="ws-section reveal" aria-labelledby="ws-captions-title">
+      <div class="ws-section-head">
+        <div class="ws-section-title">
+          <span class="ws-section-icon"><Icon name="captions" :size="15" /></span>
+          <div>
+            <h2 id="ws-captions-title">字幕校对</h2>
+            <p>逐句核对发言人、文本与时间，改完在右上角导出</p>
+          </div>
+        </div>
+        <div class="ws-section-meta">
+          <span>{{ segments.length ? `${segments.length} 段字幕` : '暂无字幕' }}</span>
+          <span v-if="pending" class="ws-section-badge">{{ pending }} 段待确认</span>
+          <span v-else-if="segments.length" class="ws-section-ok"><Icon name="check" :size="12" />已全部确认</span>
+        </div>
+      </div>
+
     <WaveToolbar
       v-if="segments.length"
       :speaker-chips="speakerChips"
@@ -949,6 +940,9 @@ onBeforeUnmount(() => {
       :batch-busy="batchBusy"
       :playing="playing"
       :play-t="playT"
+      :zoom="zoom"
+      :can-zoom-in="canZoomIn"
+      :can-zoom-out="canZoomOut"
       @update:speaker="onSpeaker"
       @update:query="onQuery"
       @update:low-only="onLowOnly"
@@ -958,6 +952,9 @@ onBeforeUnmount(() => {
       @open-glossary="openGlossary"
       @open-help="openHelp"
       @toggle-play="togglePlay"
+      @zoom-in="zoomIn"
+      @zoom-out="zoomOut"
+      @zoom-fit="zoomFit"
     />
 
     <BatchBar
@@ -972,7 +969,8 @@ onBeforeUnmount(() => {
     />
 
     <div v-if="segments.length" class="tl-wrap">
-      <Waveline
+      <div class="tl-host" ref="tlHost">
+        <Waveline
         :participants="participants"
         :visible-segments="visibleSegments"
         :speaker="speaker"
@@ -981,13 +979,15 @@ onBeforeUnmount(() => {
         :multi="multi"
         :ticks="ticks"
         :duration="duration"
-        :canvas-width="CANVAS_W"
+        :canvas-width="canvasWidth"
         :scale="scale"
         :play-t="playT"
         @select="selectSeg"
         @toggle-check="toggleChecked"
         @seek-ruler="seekRulerRatio"
+        @zoom-wheel="onZoomWheel"
       />
+      </div>
 
       <TranscriptEditor
         :selected="selected"
@@ -1037,6 +1037,7 @@ onBeforeUnmount(() => {
           当前会议没有可回放的录音，暂时无法生成校对时间轴。你仍可查看会议详情和导出会议信息。
         </p>
       </div>
+    </section>
     </section>
   </template>
 
