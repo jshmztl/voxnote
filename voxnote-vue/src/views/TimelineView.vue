@@ -14,7 +14,6 @@ import ShortcutHelpDialog from '../components/timeline/ShortcutHelpDialog.vue'
 import { API } from '../data/api'
 import { auth } from '../data/auth'
 import { activeMeeting } from '../data/session'
-import { fmtDuration } from '../utils/meeting'
 import { asrStageLabel, effectivePostModel, formatEta } from '../utils/asr'
 import { openMeetingEventStream } from '../data/asrSse'
 import { useMixPlayer } from '../composables/useMixPlayer'
@@ -37,9 +36,13 @@ const error = ref('')
 /* 识别中的任务快照与当前设备会后模型（processing 时用 SSE 推送进度，不支持时退回轮询） */
 const job = ref(null)
 const postModel = ref(undefined)
+const minutesInfo = ref(null)
+const minutesInfoLoading = ref(false)
 let progressTimer = null
 let progressStream = null
 let sseFallback = false
+let minutesInfoRequest = 0
+let minutesInfoTimer = null
 
 const selectedId = ref('')
 const source = ref('post')
@@ -146,6 +149,27 @@ const processingEtaText = computed(() => {
 
 const selected = computed(() => segments.value.find((item) => item.id === selectedId.value) || null)
 const pending = computed(() => segments.value.filter((item) => isLow(item) && !item.final).length)
+const transcriptStepHint = computed(() => {
+  if (meeting.value && meeting.value.status === 'processing') return '字幕识别进行中'
+  if (!segments.value.length) return hasAudio.value ? '录音可用 · 尚无字幕' : '暂无可校对内容'
+  if (pending.value) return `${segments.value.length} 段字幕 · ${pending.value} 段待确认`
+  return `${segments.value.length} 段字幕 · 可以继续复核`
+})
+const minutesStepHint = computed(() => {
+  if (minutesInfoLoading.value) return '正在同步纪要状态'
+  if (!minutesInfo.value) return '打开纪要页查看状态'
+  const minutes = minutesInfo.value.minutes
+  if (minutes && ['pending', 'running'].includes(minutes.status)) return '摘要生成中'
+  if (minutesInfo.value.stale) return '字幕已更新 · 建议重新生成'
+  if (minutes && minutes.status === 'ready') return '摘要、决议与待办已生成'
+  if (minutes && minutes.status === 'failed') return '生成失败 · 可以重新尝试'
+  if (!minutesInfo.value.hasText) return '暂无可用字幕内容'
+  return '纪要尚未生成'
+})
+const minutesRoute = computed(() => ({
+  path: `/meetings/${meetingId.value}`,
+  query: { tab: 'minutes' }
+}))
 const confPct = computed(() =>
   selected.value && typeof selected.value.conf === 'number'
     ? Math.round(selected.value.conf * 100)
@@ -462,6 +486,11 @@ function toExport() {
   })
 }
 
+function toMinutes() {
+  if (!meetingId.value) return
+  router.push(minutesRoute.value)
+}
+
 function goPrev() {
   const index = segments.value.findIndex((item) => item.id === selectedId.value)
   const prev = segments.value[index - 1]
@@ -603,6 +632,9 @@ async function load() {
   }
   meetingId.value = id
   activeMeeting.set(id)
+  minutesInfo.value = null
+  window.clearTimeout(minutesInfoTimer)
+  refreshMinutesInfo(id)
   /* 时间轴与合流音轨并行加载：字幕先出来可先校对，音轨就绪后即可试听 */
   resetMix()
   playT.value = 0
@@ -724,6 +756,21 @@ function onTrackVolume(track, value) {
   changeTrackVolume(track)
 }
 
+async function refreshMinutesInfo(id = meetingId.value) {
+  if (!id) return
+  const requestId = ++minutesInfoRequest
+  minutesInfoLoading.value = true
+  try {
+    const data = await API.fetchMinutes(id)
+    if (requestId !== minutesInfoRequest || meetingId.value !== id) return
+    minutesInfo.value = data
+  } catch (e) {
+    if (requestId === minutesInfoRequest && meetingId.value === id) minutesInfo.value = null
+  } finally {
+    if (requestId === minutesInfoRequest && meetingId.value === id) minutesInfoLoading.value = false
+  }
+}
+
 watch(
   selectedId,
   () => {
@@ -738,6 +785,15 @@ watch(
 )
 
 watch(
+  () => segments.value.map((item) => `${item.id}:${item.revision}`).join('|'),
+  (next, previous) => {
+    if (!previous || next === previous || loading.value) return
+    window.clearTimeout(minutesInfoTimer)
+    minutesInfoTimer = window.setTimeout(() => refreshMinutesInfo(), 450)
+  }
+)
+
+watch(
   () => route.params.id,
   load
 )
@@ -749,6 +805,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   closeProcessingStream()
+  minutesInfoRequest += 1
+  window.clearTimeout(minutesInfoTimer)
   window.removeEventListener('keydown', onKeydown)
 })
 </script>
@@ -797,6 +855,41 @@ onBeforeUnmount(() => {
   </div>
 
   <template v-else>
+    <section class="post-flow reveal" aria-label="会后处理步骤">
+      <div class="post-flow-intro">
+        <strong>会后处理</strong>
+        <span>沿着步骤整理这场会议</span>
+      </div>
+      <div class="post-flow-steps">
+        <div class="post-flow-step current" aria-current="step">
+          <span class="post-flow-index">01</span>
+          <span class="post-flow-copy">
+            <strong>字幕校对</strong>
+            <small>{{ transcriptStepHint }}</small>
+          </span>
+          <span class="post-flow-state">当前</span>
+        </div>
+        <Icon class="post-flow-arrow" name="chevron-right" :size="15" />
+        <button type="button" class="post-flow-step" @click="toMinutes">
+          <span class="post-flow-index">02</span>
+          <span class="post-flow-copy">
+            <strong>复核纪要</strong>
+            <small>{{ minutesStepHint }}</small>
+          </span>
+          <Icon class="post-flow-link" name="chevron-right" :size="14" />
+        </button>
+        <Icon class="post-flow-arrow" name="chevron-right" :size="15" />
+        <button type="button" class="post-flow-step" @click="toExport">
+          <span class="post-flow-index">03</span>
+          <span class="post-flow-copy">
+            <strong>导出成果</strong>
+            <small>选择字幕与音频格式</small>
+          </span>
+          <Icon class="post-flow-link" name="chevron-right" :size="14" />
+        </button>
+      </div>
+    </section>
+
     <div v-if="meeting.status === 'processing'" class="tl-processing reveal">
       <div class="tl-processing-head">
         <span class="tl-processing-title"><span class="spinner sm" />会后识别进行中</span>
@@ -814,16 +907,6 @@ onBeforeUnmount(() => {
         <span>当前设备未安装会后识别模型，任务保持等待；到设置里下载模型后会自动继续。</span>
         <FpButton size="sm" variant="glass" @click="router.push('/settings')">去设置下载模型</FpButton>
       </div>
-    </div>
-
-    <div class="stat-strip reveal">
-      <div class="stat"><span>会议时长</span><strong>{{ fmtDuration(durationSec) }}</strong></div>
-      <div class="stat">
-        <span>参会者</span>
-        <strong>{{ participants.length }}<em>人 · {{ participants.length }} 路音轨</em></strong>
-      </div>
-      <div class="stat"><span>字幕段</span><strong>{{ segments.length }}<em>段</em></strong></div>
-      <div class="stat hot"><span>待确认</span><strong>{{ pending }}<em>段</em></strong></div>
     </div>
 
     <MixPlayer

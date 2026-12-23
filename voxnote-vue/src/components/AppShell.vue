@@ -4,7 +4,9 @@ import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import { auth, avatarSrc, displayName, logout } from '../data/auth'
 import { liveRoom } from '../data/liveRoom'
+import { API } from '../data/api'
 import { hasInstalledAsrModel, hasSeenStartupAsrPrompt, markStartupAsrPrompt } from '../data/asrSetup'
+import { statusMeta } from '../utils/meeting'
 import HelpCenter from './HelpCenter.vue'
 import SettingsDrawer from './SettingsDrawer.vue'
 import AsrSetupModal from './AsrSetupModal.vue'
@@ -21,12 +23,39 @@ const settingsOpen = ref(false)
 
 const inRoom = computed(() => route.name === 'room')
 const inLiveMeeting = computed(() => inRoom.value && liveRoom.active)
+const recentMeetings = ref([])
+const recentMeetingsLoading = ref(false)
+const recentMeetingsError = ref(false)
+let recentMeetingsRequest = 0
+
+async function loadRecentMeetings() {
+  const requestId = ++recentMeetingsRequest
+  recentMeetingsLoading.value = true
+  recentMeetingsError.value = false
+  try {
+    const items = await API.fetchMeetings()
+    if (requestId !== recentMeetingsRequest) return
+    recentMeetings.value = Array.isArray(items) ? items.slice(0, 5) : []
+  } catch (e) {
+    if (requestId === recentMeetingsRequest) {
+      recentMeetings.value = []
+      recentMeetingsError.value = true
+    }
+  } finally {
+    if (requestId === recentMeetingsRequest) recentMeetingsLoading.value = false
+  }
+}
+
+function openQuickAction(action) {
+  router.push({ name: 'meetings', query: { action } })
+}
 
 /* 首次打开软件：本机还没有语音识别模型时弹出引导，用户可选择会议中 / 会议后使用的模型并一键下载 */
 const asrSetupOpen = ref(false)
 let startupAsrTimer = null
 
 onMounted(() => {
+  loadRecentMeetings()
   if (typeof window === 'undefined' || !window.voxnote || !window.voxnote.captions) return
   if (hasSeenStartupAsrPrompt()) return
   startupAsrTimer = setTimeout(async () => {
@@ -53,6 +82,7 @@ watch(
   () => route.name,
   (name) => {
     if (name !== 'room') settingsOpen.value = false
+    if (['meetings', 'meeting-detail', 'prejoin'].includes(name)) loadRecentMeetings()
   }
 )
 
@@ -156,6 +186,45 @@ function isActive(item) {
         <span>{{ item.label }}</span>
       </RouterLink>
     </nav>
+
+    <div v-if="!inRoom" class="nav-workspace">
+      <section class="nav-quick">
+        <div class="nav-section-head">快捷操作</div>
+        <button type="button" class="nav-quick-action primary" title="发起会议" aria-label="发起会议" @click="openQuickAction('start')">
+          <span class="nav-quick-icon"><Icon name="video" :size="15" /></span>
+          <span>发起会议</span>
+        </button>
+        <button type="button" class="nav-quick-action" title="加入会议" aria-label="加入会议" @click="openQuickAction('join')">
+          <span class="nav-quick-icon"><Icon name="link" :size="15" /></span>
+          <span>加入会议</span>
+        </button>
+      </section>
+
+      <section class="nav-recent">
+        <div class="nav-section-head">
+          <span>最近会议</span>
+          <RouterLink to="/" title="查看全部会议">全部</RouterLink>
+        </div>
+        <div v-if="recentMeetingsLoading && !recentMeetings.length" class="nav-recent-empty">正在加载…</div>
+        <div v-else-if="recentMeetingsError" class="nav-recent-empty">暂时无法读取会议</div>
+        <div v-else-if="!recentMeetings.length" class="nav-recent-empty">还没有会议记录</div>
+        <RouterLink
+          v-for="item in recentMeetings"
+          :key="item.id"
+          :to="`/meetings/${item.id}`"
+          class="nav-recent-item"
+          :class="{ active: route.params.id === item.id }"
+          :title="`${item.title} · ${statusMeta(item.status).label}`"
+          :aria-current="route.params.id === item.id ? 'page' : undefined"
+        >
+          <span class="nav-recent-dot" :class="`type-${statusMeta(item.status).type || 'default'}`" />
+          <span class="nav-recent-copy">
+            <strong>{{ item.title }}</strong>
+            <small>{{ statusMeta(item.status).label }}</small>
+          </span>
+        </RouterLink>
+      </section>
+    </div>
 
     <div class="nav-foot">
       <button

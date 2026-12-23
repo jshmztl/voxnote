@@ -36,47 +36,56 @@ function fmtTime(seconds) {
 
 <template>
   <div class="tl-toolbar reveal">
-    <div class="chips">
-      <button
-        v-for="chip in speakerChips"
-        :key="chip.id"
-        type="button"
-        class="chip"
-        :class="{ active: speaker === chip.id }"
-        @click="emit('update:speaker', chip.id)"
-      >
-        <span class="swatch" :style="{ background: chip.color }" />{{ chip.name }}
-      </button>
+    <div class="tl-toolbar-main">
+      <div class="chips" role="group" aria-label="按发言人筛选">
+        <button
+          v-for="chip in speakerChips"
+          :key="chip.id"
+          type="button"
+          class="chip"
+          :class="{ active: speaker === chip.id }"
+          @click="emit('update:speaker', chip.id)"
+        >
+          <span class="swatch" :style="{ background: chip.color }" />{{ chip.name }}
+        </button>
+      </div>
+      <div class="search-wrap">
+        <span class="ico-slot"><Icon name="search" :size="15" /></span>
+        <FpInput
+          :model-value="query"
+          class="search-input"
+          placeholder="搜索字幕内容"
+          size="sm"
+          @update:model-value="emit('update:query', $event)"
+        />
+      </div>
+      <div class="inline-switch">
+        只看低置信度
+        <FpSwitch :model-value="lowOnly" size="sm" @update:model-value="emit('update:lowOnly', $event)" />
+      </div>
+      <span class="spacer" />
+      <div class="toolbar-play">
+        <FpButton size="sm" variant="glass" title="试听合流音频（空格）" @click="emit('toggle-play')">
+          <Icon :name="playing ? 'pause' : 'play'" :size="14" />{{ playing ? '暂停' : '试听' }}
+        </FpButton>
+        <span class="mono play-clock">{{ fmtTime(playT) }}</span>
+      </div>
     </div>
-    <div class="spacer" />
-    <div class="search-wrap">
-      <span class="ico-slot"><Icon name="search" :size="15" /></span>
-      <FpInput
-        :model-value="query"
-        class="search-input"
-        placeholder="搜索字幕内容"
-        size="sm"
-        @update:model-value="emit('update:query', $event)"
-      />
+    <div class="tl-toolbar-tools" role="group" aria-label="校对辅助操作">
+      <span class="toolbar-label">校对工具</span>
+      <span class="toolbar-divider" />
+      <FpButton size="sm" variant="glass" @click="emit('toggle-multi')">
+        <Icon name="check-square" :size="14" />{{ multi ? '退出多选' : '多选' }}
+      </FpButton>
+      <FpButton size="sm" variant="ghost" :disabled="!canUndo || batchBusy" @click="emit('undo')">
+        <Icon name="rotate-ccw" :size="14" />撤销
+      </FpButton>
+      <FpButton size="sm" variant="ghost" :disabled="!canRedo || batchBusy" @click="emit('redo')">
+        <Icon name="rotate-cw" :size="14" />重做
+      </FpButton>
+      <span class="toolbar-divider" />
+      <FpButton size="sm" variant="glass" @click="emit('open-glossary')">词表</FpButton>
+      <FpButton size="sm" variant="ghost" title="快捷键说明" @click="emit('open-help')">?</FpButton>
     </div>
-    <div class="inline-switch">
-      只看低置信度
-      <FpSwitch :model-value="lowOnly" size="sm" @update:model-value="emit('update:lowOnly', $event)" />
-    </div>
-    <FpButton size="sm" variant="glass" @click="emit('toggle-multi')">
-      <Icon name="check-square" :size="14" />{{ multi ? '退出多选' : '多选' }}
-    </FpButton>
-    <FpButton size="sm" variant="ghost" :disabled="!canUndo || batchBusy" @click="emit('undo')">
-      <Icon name="rotate-ccw" :size="14" />撤销
-    </FpButton>
-    <FpButton size="sm" variant="ghost" :disabled="!canRedo || batchBusy" @click="emit('redo')">
-      <Icon name="rotate-cw" :size="14" />重做
-    </FpButton>
-    <FpButton size="sm" variant="glass" @click="emit('open-glossary')">词表</FpButton>
-    <FpButton size="sm" variant="ghost" title="快捷键说明" @click="emit('open-help')">?</FpButton>
-    <FpButton size="sm" variant="glass" title="试听合流音频（空格）" @click="emit('toggle-play')">
-      <Icon :name="playing ? 'pause' : 'play'" :size="14" />{{ playing ? '暂停' : '试听' }}
-    </FpButton>
-    <span class="mono play-clock">{{ fmtTime(playT) }}</span>
   </div>
 </template>

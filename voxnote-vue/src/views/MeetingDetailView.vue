@@ -30,7 +30,7 @@ const job = ref(null)
 /* 当前设备可用的会后识别模型：undefined = 未查询/不适用，null = 未安装，对象 = 已安装 */
 const postModel = ref(undefined)
 
-const tab = ref('overview')
+const tab = ref(route.query.tab === 'minutes' ? 'minutes' : 'overview')
 const tabItems = [
   { label: '概览', value: 'overview' },
   { label: '会议纪要', value: 'minutes' },
@@ -101,7 +101,7 @@ async function load(silent = false) {
     chapters.value = data.chapters || []
     minutes.value = data.minutes || null
     if (!silent) {
-      tab.value = 'overview'
+      tab.value = route.query.tab === 'minutes' ? 'minutes' : 'overview'
       resetChapterTries()
     }
     activeMeeting.set(data.meeting.id)
@@ -133,6 +133,13 @@ watch(
     load()
   },
   { immediate: true }
+)
+
+watch(
+  () => route.query.tab,
+  (value) => {
+    tab.value = value === 'minutes' ? 'minutes' : 'overview'
+  }
 )
 
 const rerunning = ref(false)

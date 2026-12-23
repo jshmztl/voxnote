@@ -25,6 +25,13 @@
   .brand-text, .nav-status, .nav-user-meta { display: none; }
   .nav-item { grid-template-columns: 1fr; justify-items: center; gap: 0; padding: 11px 0; }
   .nav-item > span:last-child { display: none; }
+  .nav-workspace { align-items: center; gap: 6px; padding: 12px 0 8px; }
+  .nav-quick { width: 100%; align-items: center; gap: 5px; }
+  .nav-quick .nav-section-head,
+  .nav-quick-action > span:last-child,
+  .nav-recent { display: none; }
+  .nav-quick-action { width: 38px; height: 38px; min-height: 38px; justify-content: center; padding: 0; }
+  .nav-quick-icon { width: auto; }
   .nav-util { justify-content: center; gap: 0; padding: 10px 0; }
   .nav-util > span:last-child { display: none; }
   .nav-user { flex-direction: column; gap: 6px; padding: 5px; }
@@ -49,6 +56,7 @@
   .brand { justify-content: center; padding-bottom: 18px; }
   .brand-text, .nav-status, .nav-user-meta { display: none; }
   .nav-item { grid-template-columns: 1fr; justify-items: center; padding: 12px 0; }
+  .nav-workspace { padding-top: 10px; }
   .nav-user { flex-direction: column; gap: 6px; padding: 5px; }
   .nav-profile { justify-content: center; padding: 4px; gap: 4px; }
   .nav-profile-arrow { display: none; }

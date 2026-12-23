@@ -1,6 +1,6 @@
 <script setup>
-import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'fluidpill'
 import PageHeader from '../components/PageHeader.vue'
 import { API } from '../data/api'
@@ -19,6 +19,7 @@ import {
 } from '../utils/meeting'
 import { copyText } from '../utils/clipboard'
 
+const route = useRoute()
 const router = useRouter()
 
 const meetings = ref([])
@@ -30,6 +31,7 @@ const startOpen = ref(false)
 const starting = ref(false)
 const joining = ref(false)
 const joinInput = ref('')
+const joinActionEl = ref(null)
 const liveElapsed = ref(0)
 const form = reactive({ title: '', recording: true, captions: true, mode: 'now', scheduledAt: '' })
 const startModes = [
@@ -205,6 +207,26 @@ function openStart() {
   startOpen.value = true
 }
 
+watch(
+  () => route.query.action,
+  async (action) => {
+    if (!action) return
+    await nextTick()
+    if (action === 'start') openStart()
+    if (action === 'join') {
+      const input = joinActionEl.value && joinActionEl.value.querySelector('input')
+      if (input) {
+        input.focus()
+        input.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      }
+    }
+    const query = { ...route.query }
+    delete query.action
+    router.replace({ name: 'meetings', query })
+  },
+  { immediate: true }
+)
+
 async function startMeeting() {
   if (starting.value) return
   const scheduledAtMs = form.mode === 'schedule' ? parseDateTimeValue(form.scheduledAt) : 0
@@ -376,7 +398,7 @@ onBeforeUnmount(() => {
           <h2>加入会议</h2>
         </div>
       </div>
-      <div class="hero-action">
+      <div ref="joinActionEl" class="hero-action">
         <FpInput
           v-model="joinInput"
           placeholder="会议号 / 邀请链接"
