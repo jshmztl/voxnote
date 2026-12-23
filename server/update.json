@@ -1,7 +1,7 @@
 {
-  "version": "0.1.20",
-  "url": "https://cnb.cool/jshmztl/voxnote/-/releases/download/v0.1.20/VoxNote-0.1.20-x64-setup.exe",
-  "sha256": "2892de51e166436dc353a0542c179ac478454b5d0d83254ec5b38b664f415e5d",
-  "size": 134735665,
-  "notes": "版本 v0.1.20：增强降噪升级。增强档改用本地 WASM 运行的 DeepFilterNet3（48 kHz 全带宽，保留 24 kHz 内高频），说话期间最多衰减 25 dB、停顿期间 45 dB，并启用模型后置自动增益；设备检测页新增实时监听对比，可一耳听出关闭 / 标准 / 增强差异；降噪三档切换统一重建本地上行链路，确保开关真实生效；增强档下锁定 AEC / AGC 开关；移除 GTCRN、RNNoise 低质量回退引擎，初始化失败或算力不足时自动回退标准降噪。"
+  "version": "0.1.21",
+  "url": "https://cnb.cool/jshmztl/voxnote/-/releases/download/v0.1.21/VoxNote-0.1.21-x64-setup.exe",
+  "sha256": "cb75f78c472d3eebbf75c9163c6802795f883d44778ac618c581b395fdb5621e",
+  "size": 134738246,
+  "notes": "版本 v0.1.21：界面视觉收口为更扁平克制的桌面工作台，字阶整体提升 1px；字幕气泡选择器重做并展示真实气泡预览；会前预览补齐降噪档位与实时监听（返听），主持人主按钮改为「开始会议」；最近会议支持主持人删除已结束记录；修复浅色模式同意录音复选框变黑、取消会前预览仍留下待开始会议、输入框聚焦出现双层高亮等问题。"
 }
