@@ -14,7 +14,13 @@ import { enterLiveRoom, leaveLiveRoom, registerLeaveHandler } from '../data/live
 import { avatarSrc, displayName, fetchRtcCredential } from '../data/auth'
 import { loadSettings, saveSettings } from '../data/settings'
 import { normalizeBubbleStyle } from '../data/bubbleStyles'
-import { createEnhancedMic, normalizeDenoiseMode, DENOISE_LABELS, DENOISE_MODES } from '../data/denoise'
+import {
+  createEnhancedMic,
+  engineLabel,
+  normalizeDenoiseMode,
+  DENOISE_LABELS,
+  DENOISE_MODES
+} from '../data/denoise'
 import { recordDiagnostic } from '../data/diagnostics'
 import { avatarColor, fmtMeetingNo, inviteUrl } from '../utils/meeting'
 import { effectivePostModel } from '../utils/asr'
@@ -40,6 +46,10 @@ export function useRoomSession() {
   /* 降噪三档：off / standard / enhanced（本地 WASM）。会中点击控制条按钮循环切换 */
   const denoiseMode = ref(normalizeDenoiseMode(loadSettings()))
   const denoiseEngine = ref('')
+  /* DeepFilterNet3 负载过高自动回退标准降噪时防止重复触发 */
+  let overloadBusy = false
+  /* 切档过程中避免连点或与过载回退并发重建本地音频链路 */
+  let denoiseBusy = false
   const recording = ref(true)
   const recordingPaused = ref(false)
   const inviteOpen = ref(false)
@@ -817,8 +827,8 @@ export function useRoomSession() {
     ]
   }
 
-  /* 增强降噪链路：一路 clone 给 TRTC 发布，原始流给主持人分轨录音，
-   * 这样通话、录音、字幕识别听到的是同一份处理后的声音 */
+  /* 增强降噪链路：处理后的同一路流分别 clone 给 TRTC 发布，并用于主持人分轨录音与字幕识别，
+   * 保证通话、录音、字幕听到的是同一份处理后的声音 */
   async function disposeEnhancedMic() {
     if (!ctx.enhancedMic) return
     const mic = ctx.enhancedMic
@@ -831,13 +841,45 @@ export function useRoomSession() {
     }
   }
 
+  /* DeepFilterNet3 连续两个统计窗口超过负载阈值时，自动回退到标准降噪（浏览器稳态降噪），
+   * 避免低端机掉帧、爆音影响会议；本场会议内不再自动尝试 DFN3 */
+  async function handleEngineOverload(load) {
+    if (denoiseMode.value !== 'enhanced' || overloadBusy || denoiseBusy) return
+    overloadBusy = true
+    console.warn(`[room] AI 降噪负载偏高（${Math.round(load * 100)}%），回退标准降噪`)
+    const wasMuted = selfMuted.value
+    try {
+      await ctx.trtc.stopLocalAudio().catch(() => {})
+      await disposeEnhancedMic()
+      denoiseMode.value = 'standard'
+      saveSettings({ denoiseMode: 'standard', enhanceDenoise: false })
+      await startLocalAudioOnce({ mute: wasMuted })
+      micReady.value = true
+      if (isHost.value && captions.value) ctx.attachOwnCaptionTap()
+      if (isHost.value && recording.value && ctx.tracks.has(ctx.localUserId)) {
+        await ctx.stopTrack(ctx.localUserId).catch(() => {})
+        await ctx.startOwnTrack().catch(() => {})
+      }
+      showToast({ message: '设备算力有限，已切换为标准降噪', tone: 'warning' })
+      reportEvent('device', { detail: '增强降噪负载偏高，自动切换为标准降噪' })
+    } catch (e) {
+      console.warn('[room] 自动切换标准降噪失败', e)
+      showToast({ message: '自动切换标准降噪失败，请手动切换降噪档位', tone: 'error' })
+    } finally {
+      overloadBusy = false
+    }
+  }
+
   async function ensureEnhancedMic() {
     if (denoiseMode.value !== 'enhanced') {
       await disposeEnhancedMic()
       return
     }
     if (ctx.enhancedMic) return
-    const mic = await createEnhancedMic({ deviceId: micId.value })
+    const mic = await createEnhancedMic({
+      deviceId: micId.value,
+      onOverload: handleEngineOverload
+    })
     ctx.enhancedMic = mic
     denoiseEngine.value = mic.engine
   }
@@ -863,6 +905,23 @@ export function useRoomSession() {
       25000,
       '打开麦克风'
     )
+    /* 记录实际落到音轨上的降噪/3A 状态，便于排查“切了档位但没生效” */
+    try {
+      if (processed) {
+        console.info(`[room] 本地音频：增强降噪 ${engineLabel(denoiseEngine.value)}`.trim())
+      } else {
+        const track = ctx.trtc.getAudioTrack()
+        const actual = track && track.getSettings ? track.getSettings() : {}
+        console.info(
+          `[room] 本地音频：${denoiseMode.value === 'standard' ? '标准降噪' : '关闭降噪'}` +
+            ` · noiseSuppression=${String(actual.noiseSuppression)}` +
+            ` · echoCancellation=${String(actual.echoCancellation)}` +
+            ` · autoGainControl=${String(actual.autoGainControl)}`
+        )
+      }
+    } catch (e) {
+      /* 查询音轨设置失败不影响通话 */
+    }
     /* 本地音频（重新）建立：字幕采集据此换用新的本地上行音轨 */
     ctx.localAudioEpoch += 1
   }
@@ -897,7 +956,7 @@ export function useRoomSession() {
       if (failure) throw failure
       console.info(
         `[room] 打开麦克风耗时 ${Date.now() - startedAt} ms` +
-          (denoiseEngine.value ? ` · 增强降噪 ${denoiseEngine.value}` : '')
+          (denoiseEngine.value ? ` · 增强降噪 ${engineLabel(denoiseEngine.value)}` : '')
       )
       if (startMuted) selfMuted.value = true
       micReady.value = true
@@ -1064,7 +1123,7 @@ export function useRoomSession() {
   }
 
   /* 降噪三档循环：关闭 → 标准 → 增强 → 关闭。
-   * 增强档在本地用 WASM（GTCRN，失败回退 RNNoise）处理后，把自定义音轨交给 TRTC，
+   * 增强档在本地用 DeepFilterNet3 WASM 处理后，把自定义音轨交给 TRTC，
    * 不启用 TRTC 的付费 AI 降噪；切换档位会重建本地上行链路，主持人录音另起一段。 */
   async function toggleDenoise() {
     if (!micReady.value) return
@@ -1075,6 +1134,7 @@ export function useRoomSession() {
 
   async function applyDenoiseMode(next) {
     if (!DENOISE_MODES.includes(next) || next === denoiseMode.value) return
+    if (denoiseBusy || overloadBusy) return
     const prev = denoiseMode.value
 
     /* 麦克风还没打开：只记偏好，下次打开时生效 */
@@ -1086,22 +1146,15 @@ export function useRoomSession() {
     }
 
     const wasMuted = selfMuted.value
+    denoiseBusy = true
     try {
-      if (next === 'enhanced') {
-        await ctx.trtc.stopLocalAudio().catch(() => {})
-        await disposeEnhancedMic()
-        denoiseMode.value = next
-        await startLocalAudioOnce({ mute: wasMuted })
-      } else if (prev === 'enhanced') {
-        /* 自定义音轨没法原地换回默认麦克风，只能重开一次本地音频 */
-        await ctx.trtc.stopLocalAudio().catch(() => {})
-        await disposeEnhancedMic()
-        denoiseMode.value = next
-        await startLocalAudioOnce({ mute: wasMuted })
-      } else {
-        await ctx.trtc.updateLocalAudio({ option: { noiseSuppression: next === 'standard' } })
-        denoiseMode.value = next
-      }
+      /* 三档切换统一重建本地上行链路：自定义音轨无法原地切回默认麦克风，
+       * 而 off ↔ standard 只靠 applyConstraints 在部分设备/驱动上不会真正刷新降噪处理，
+       * 重建采集能确保 noiseSuppression 等约束落到新音轨上。 */
+      await ctx.trtc.stopLocalAudio().catch(() => {})
+      await disposeEnhancedMic()
+      denoiseMode.value = next
+      await startLocalAudioOnce({ mute: wasMuted })
 
       micReady.value = true
       saveSettings({ denoiseMode: next, enhanceDenoise: next === 'enhanced' })
@@ -1115,24 +1168,38 @@ export function useRoomSession() {
       }
 
       const suffix =
-        next === 'enhanced' && denoiseEngine.value ? ` · 本地 ${denoiseEngine.value.toUpperCase()}` : ''
+        next === 'enhanced' && denoiseEngine.value ? ` · 本地 ${engineLabel(denoiseEngine.value)}` : ''
       showToast({
         message: `降噪档位：${DENOISE_LABELS[next]}${suffix}`,
         tone: next === 'off' ? 'info' : 'success'
       })
       reportEvent('device', { detail: `切换降噪档位为${DENOISE_LABELS[next]}` })
     } catch (e) {
-      denoiseMode.value = prev
-      /* 尽量恢复到切换前的链路，避免切档失败后没有声音 */
+      /* 增强档初始化失败时统一回退标准降噪；其他切档失败恢复切换前的档位，避免没有声音 */
+      const failedEnhanced = next === 'enhanced'
+      denoiseMode.value = failedEnhanced ? 'standard' : prev
+      if (failedEnhanced) saveSettings({ denoiseMode: 'standard', enhanceDenoise: false })
       try {
         await ctx.trtc.stopLocalAudio().catch(() => {})
         await disposeEnhancedMic()
         await startLocalAudioOnce({ mute: wasMuted })
         micReady.value = true
+        if (isHost.value && captions.value) ctx.attachOwnCaptionTap()
+        if (isHost.value && recording.value && ctx.tracks.has(ctx.localUserId)) {
+          await ctx.stopTrack(ctx.localUserId).catch(() => {})
+          await ctx.startOwnTrack().catch(() => {})
+        }
       } catch (restoreError) {
         micReady.value = false
       }
-      showToast({ message: `切换降噪失败：${e.message}`, tone: 'error' })
+      if (failedEnhanced) {
+        reportEvent('device', { detail: '增强降噪不可用，自动回退标准降噪' })
+        showToast({ message: '增强降噪不可用，已回退标准降噪', tone: 'warning' })
+      } else {
+        showToast({ message: `切换降噪失败：${e.message}`, tone: 'error' })
+      }
+    } finally {
+      denoiseBusy = false
     }
   }
 
@@ -1234,7 +1301,10 @@ export function useRoomSession() {
   async function applyMicDevice(deviceId) {
     if (denoiseMode.value === 'enhanced') {
       const wasMuted = selfMuted.value
-      const mic = await createEnhancedMic({ deviceId })
+      const mic = await createEnhancedMic({
+        deviceId,
+        onOverload: handleEngineOverload
+      })
       const old = ctx.enhancedMic
       await ctx.trtc.stopLocalAudio().catch(() => {})
       ctx.enhancedMic = mic

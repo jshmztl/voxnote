@@ -41,7 +41,7 @@ const {
         <FpSwitch
           :model-value="captions"
           size="sm"
-          aria-label="实时字幕开关"
+          label="实时字幕开关"
           @update:model-value="setCaptions"
         />
       </div>

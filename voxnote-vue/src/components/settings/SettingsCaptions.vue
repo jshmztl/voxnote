@@ -13,7 +13,7 @@ const { settings, denoiseItems, positionItems, sizeTooltip, bubbleGroups, active
     <div class="settings-row">
       <div class="settings-label">
         默认降噪档位
-        <span class="settings-hint">增强档在本地跑 WASM 模型，不产生费用</span>
+        <span class="settings-hint">关闭=无软件降噪；标准=浏览器轻量稳态降噪；增强=本地 DeepFilterNet3 AI 降噪（全带宽保留人声，异常时自动回退标准降噪）</span>
       </div>
       <div class="settings-control">
         <FpSegmented v-model="settings.denoiseMode" :items="denoiseItems" size="sm" />

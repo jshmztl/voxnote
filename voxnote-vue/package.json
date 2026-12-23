@@ -10,7 +10,7 @@
     "server": "node ../server/index.js"
   },
   "dependencies": {
-    "@sapphi-red/web-noise-suppressor": "^0.4.2",
+    "@workadventure/noise-suppression": "^0.2.0",
     "fluidpill": "file:vendor/fluidpill",
     "opencc-js": "^1.4.2",
     "qrcode-generator": "^2.0.4",

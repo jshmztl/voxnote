@@ -9,7 +9,7 @@ export const SETTINGS_DEFAULTS = {
   autoMute: false,
   prejoinPreview: true,
   mic: 'default',
-  /* 降噪三档：off / standard（浏览器 NS）/ enhanced（本地 WASM，GTCRN 或 RNNoise） */
+  /* 降噪三档：off / standard（浏览器 NS）/ enhanced（本地 WASM，DeepFilterNet3） */
   denoiseMode: 'standard',
   enhanceDenoise: false,
   captionSize: 16,
