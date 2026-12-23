@@ -113,6 +113,7 @@ function rowToMeeting(db, row) {
   if (row.room_id !== null) meeting.roomId = row.room_id
   if (row.meeting_no !== null) meeting.meetingNo = row.meeting_no
   if (row.locked !== null) meeting.locked = Boolean(row.locked)
+  if (row.scheduled_ms !== null && row.scheduled_ms !== undefined) meeting.scheduledMs = Number(row.scheduled_ms) || 0
   meeting.members = meetingMembers(db, row.id)
   return meeting
 }
@@ -187,15 +188,20 @@ function createMeeting(db, body) {
   const meetingNo = newMeetingNo(taken)
   const inviteCode = randomCode(6)
   const host = typeof body.host === 'string' && body.host.trim() ? body.host.trim() : '我'
+  const scheduledMs = Number(body.scheduledAtMs) || 0
+  const when = scheduledMs ? new Date(scheduledMs) : now
 
   const meeting = {
     id,
     title: (typeof body.title === 'string' && body.title.trim()) || `${host}的会议`,
     status: 'scheduled',
     role: 'host',
-    day: String(now.getDate()),
-    month: `${now.getMonth() + 1}月`,
-    startedAt: `今天 ${hh}:${mm}`,
+    day: String(when.getDate()),
+    month: `${when.getMonth() + 1}月`,
+    startedAt: scheduledMs
+      ? `${when.getFullYear() === now.getFullYear() && when.getMonth() === now.getMonth() && when.getDate() === now.getDate() ? '今天' : `${when.getMonth() + 1}月${when.getDate()}日`} ${pad(when.getHours())}:${pad(when.getMinutes())}`
+      : `今天 ${hh}:${mm}`,
+    scheduledMs,
     durationSec: 0,
     participants: 0,
     segments: 0,
@@ -216,8 +222,8 @@ function createMeeting(db, body) {
     db.prepare(`
       INSERT INTO meetings (
         id, seq, title, status, role, day, month, started_at, duration_sec, participants, segments,
-        recording, captions, invite, invite_code, room_id, meeting_no, locked, progress, done_tracks, total_tracks
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        recording, captions, invite, invite_code, room_id, meeting_no, locked, scheduled_ms, progress, done_tracks, total_tracks
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       meeting.id,
       seq,
@@ -237,6 +243,7 @@ function createMeeting(db, body) {
       meeting.roomId,
       meeting.meetingNo,
       bool(meeting.locked),
+      scheduledMs,
       null,
       null,
       null
@@ -292,7 +299,8 @@ function mirrorMeeting(db, payload) {
     invite_code: payload.inviteCode ? String(payload.inviteCode) : null,
     room_id: payload.roomId ? String(payload.roomId) : null,
     meeting_no: payload.meetingNo ? String(payload.meetingNo) : null,
-    locked: bool(payload.locked)
+    locked: bool(payload.locked),
+    scheduled_ms: Number(payload.scheduledMs) || 0
   }
   const members = Array.isArray(payload.members)
     ? payload.members.map((name) => String(name)).filter(Boolean).slice(0, 20)
@@ -313,8 +321,8 @@ function mirrorMeeting(db, payload) {
       db.prepare(`
         INSERT INTO meetings (
           id, seq, title, status, role, day, month, started_at, duration_sec, participants, segments,
-          recording, captions, invite, invite_code, room_id, meeting_no, locked, progress, done_tracks, total_tracks
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
+          recording, captions, invite, invite_code, room_id, meeting_no, locked, scheduled_ms, progress, done_tracks, total_tracks
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
       `).run(
         id,
         seq,
@@ -332,7 +340,8 @@ function mirrorMeeting(db, payload) {
         values.invite_code,
         values.room_id,
         values.meeting_no,
-        values.locked
+        values.locked,
+        values.scheduled_ms
       )
     }
     db.prepare('DELETE FROM meeting_members WHERE meeting_id = ?').run(id)

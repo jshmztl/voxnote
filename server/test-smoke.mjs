@@ -332,6 +332,50 @@ try {
   db.prepare("UPDATE meetings SET status = 'processing' WHERE id = ?").run(midC)
   const joinProcessing = await api('POST', '/v1/meetings/join', memToken, { code: meetingNoC })
   check('join on processing rejected (400/40002)', joinProcessing.status === 400 && joinProcessing.json?.code === 40002)
+
+  /* ---------- 预约会议：创建校验、改期与开始 ---------- */
+  const future1 = Date.now() + 2 * 60 * 60 * 1000
+  const createdD = await api('POST', '/v1/meetings', hostToken, {
+    title: '预约会议测试',
+    recording: false,
+    captions: true,
+    scheduledAtMs: future1
+  })
+  const midD = createdD.json?.data?.meetingId
+  const meetingNoD = createdD.json?.data?.meetingNo
+  const scheduledD = createdD.json?.data?.meeting
+  check(
+    'host creates scheduled meeting with scheduledMs',
+    createdD.json?.code === 0 &&
+      scheduledD?.status === 'scheduled' &&
+      scheduledD?.scheduledMs === future1 &&
+      /^(今天|\d+月\d+日) \d{2}:\d{2}$/.test(scheduledD?.startedAt || '')
+  )
+  const resched1 = await api('POST', `/v1/meetings/${midD}/schedule`, hostToken, { scheduledAtMs: future1 + 30 * 60 * 1000 })
+  check(
+    'host reschedules pending meeting',
+    resched1.json?.code === 0 &&
+      resched1.json.data.meeting.scheduledMs === future1 + 30 * 60 * 1000 &&
+      resched1.json.data.meeting.status === 'scheduled'
+  )
+  const reschedByMember = await api('POST', `/v1/meetings/${midD}/schedule`, memToken, { scheduledAtMs: future1 + 60 * 60 * 1000 })
+  check('member cannot reschedule meeting (403)', reschedByMember.status === 403)
+  const reschedPast = await api('POST', `/v1/meetings/${midD}/schedule`, hostToken, { scheduledAtMs: Date.now() - 1000 })
+  check('reschedule to past rejected (400)', reschedPast.status === 400)
+  const reschedDone = await api('POST', `/v1/meetings/${midA}/schedule`, hostToken, { scheduledAtMs: future1 })
+  check('reschedule finished meeting rejected (400)', reschedDone.status === 400)
+  const joinD = await api('POST', '/v1/meetings/join', memToken, { code: meetingNoD })
+  check('member joins scheduled meeting D', joinD.json?.code === 0 && joinD.json.data.meeting.status === 'scheduled')
+  const startD = await api('POST', `/v1/meetings/${midD}/start`, hostToken)
+  check(
+    'host starts scheduled meeting -> live with actual start time',
+    startD.json?.code === 0 &&
+      startD.json.data.meeting.status === 'live' &&
+      startD.json.data.meeting.startedMs > 0 &&
+      startD.json.data.meeting.startedAt.startsWith('今天 ')
+  )
+  const reschedLive = await api('POST', `/v1/meetings/${midD}/schedule`, hostToken, { scheduledAtMs: future1 + 2 * 60 * 60 * 1000 })
+  check('reschedule live meeting rejected (400)', reschedLive.status === 400)
   db.close()
 } catch (err) {
   console.error('TEST ERROR:', (err && err.stack) || err)

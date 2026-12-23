@@ -14,6 +14,29 @@ export function statusMeta(status) {
   return STATUS_META[status] || STATUS_META.ready
 }
 
+/* 预约会议：待开始且带预约时间；普通「待开始」是立即发起后尚未开始的草稿 */
+export function isBookedMeeting(meeting) {
+  return Boolean(meeting && meeting.status === 'scheduled' && Number(meeting.scheduledMs) > 0)
+}
+
+/* 传入时间戳转为 FpDatePicker(datetime) 使用的本地时间字符串 */
+export function toDateTimeValue(ms) {
+  const date = new Date(Number(ms) || 0)
+  if (!Number.isFinite(date.getTime()) || date.getTime() <= 0) return ''
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+/* 把本地时间字符串解析为时间戳；不合法返回 0 */
+export function parseDateTimeValue(value) {
+  const text = String(value || '').trim()
+  if (!text) return 0
+  const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/.exec(text)
+  if (!match) return 0
+  const [, y, m, d, hh, mm, ss] = match
+  return new Date(Number(y), Number(m) - 1, Number(d), Number(hh), Number(mm), Number(ss || 0)).getTime()
+}
+
 const AVATAR_PALETTE = [
   '#007AFF', '#00C7BE', '#FF9500', '#FF375F', '#5856D6',
   '#34C759', '#30B0C7', '#AF52DE', '#A2845E', '#6C6C70'

@@ -929,7 +929,36 @@ function randomCode(len) {
   return out
 }
 
-function createMeeting(body, user) {
+/* 预约会议时间：未传/0 表示立即发起（待开始草稿），传入则校验为未来 30 秒至一年内 */
+function parseScheduledAt(value) {
+  if (value === undefined || value === null || value === '') return { ms: 0 }
+  const ms = Number(value)
+  if (!Number.isFinite(ms) || ms <= 0) return { error: '预约时间格式不正确' }
+  const now = Date.now()
+  if (ms <= now + 30 * 1000) return { error: '预约时间需晚于当前时间' }
+  if (ms > now + 366 * 24 * 60 * 60 * 1000) return { error: '预约时间不能超过一年' }
+  return { ms: Math.round(ms) }
+}
+
+function scheduleDateParts(ms) {
+  const date = new Date(Number(ms) || 0)
+  return { day: String(date.getDate()), month: `${date.getMonth() + 1}月` }
+}
+
+function scheduleLabel(ms, now = new Date()) {
+  const date = new Date(Number(ms) || 0)
+  const hh = pad(date.getHours())
+  const mm = pad(date.getMinutes())
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate()
+  if (sameDay) return `今天 ${hh}:${mm}`
+  if (date.getFullYear() === now.getFullYear()) return `${date.getMonth() + 1}月${date.getDate()}日 ${hh}:${mm}`
+  return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${hh}:${mm}`
+}
+
+function createMeeting(body, user, scheduledMs = 0) {
   const now = new Date()
   const hh = pad(now.getHours())
   const mm = pad(now.getMinutes())
@@ -939,6 +968,7 @@ function createMeeting(body, user) {
   const meetingNo = newMeetingNo(listMeetingNos())
   const inviteCode = randomCode(6)
   const host = user.displayName || user.username
+  const when = scheduledMs ? scheduleDateParts(scheduledMs) : { day: String(now.getDate()), month: `${now.getMonth() + 1}月` }
 
   const meeting = insertMeeting({
     id,
@@ -946,9 +976,10 @@ function createMeeting(body, user) {
     status: 'scheduled',
     ownerId: user.id,
     memberIds: [user.id],
-    day: String(now.getDate()),
-    month: `${now.getMonth() + 1}月`,
-    startedAt: `今天 ${hh}:${mm}`,
+    day: when.day,
+    month: when.month,
+    startedAt: scheduledMs ? scheduleLabel(scheduledMs, now) : `今天 ${hh}:${mm}`,
+    scheduledMs: scheduledMs || 0,
     durationSec: 0,
     participants: 0,
     segments: 0,
@@ -1127,7 +1158,9 @@ async function handleMeetings(req, res, rest, url, user) {
       if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
       const agenda = normalizeAgenda(body.agenda)
       if (agenda.error) return sendError(res, 400, 40001, agenda.error)
-      const created = createMeeting(body, user)
+      const scheduled = parseScheduledAt(body.scheduledAtMs)
+      if (scheduled.error) return sendError(res, 400, 40001, scheduled.error)
+      const created = createMeeting(body, user, scheduled.ms)
       if (agenda.items.length) replaceAgenda(created.meetingId, agenda.items)
       res.voxMeetingId = created.meetingId
       res.voxRole = 'host'
@@ -1136,6 +1169,7 @@ async function handleMeetings(req, res, rest, url, user) {
         userId: user.id,
         recording: Boolean(body.recording),
         captions: Boolean(body.captions),
+        scheduledMs: scheduled.ms,
         ip
       })
       return sendOk(res, created)
@@ -1253,6 +1287,33 @@ async function handleMeetings(req, res, rest, url, user) {
       })
     }
 
+    /* /v1/meetings/:id/schedule —— 主持人修改待开始会议的预约时间 */
+    if (sub === 'schedule') {
+      if (method !== 'POST') return methodNotAllowed(res)
+      if (!isHost(meeting, user)) return forbidden(res, '只有主持人可以修改预约时间')
+      if (meeting.status !== 'scheduled') return sendError(res, 400, 40001, '只有待开始的会议可以修改预约时间')
+      const body = await readBody(req)
+      if (body === null) return sendError(res, 400, 40001, '请求体不是合法的 JSON')
+      const scheduled = parseScheduledAt(body.scheduledAtMs)
+      if (scheduled.error || !scheduled.ms) {
+        return sendError(res, 400, 40001, scheduled.error || '请选择预约时间')
+      }
+      const when = scheduleDateParts(scheduled.ms)
+      const updated = updateMeeting(meeting.id, {
+        scheduledMs: scheduled.ms,
+        day: when.day,
+        month: when.month,
+        startedAt: scheduleLabel(scheduled.ms)
+      })
+      logEvent('info', 'meeting_schedule', {
+        meetingId: meeting.id,
+        userId: user.id,
+        scheduledMs: scheduled.ms,
+        ip
+      })
+      return sendOk(res, { meeting: forUser(updated, user) })
+    }
+
     /* /v1/meetings/:id/start | /v1/meetings/:id/end */
     if (sub === 'start' || sub === 'end') {
       if (method !== 'POST') return methodNotAllowed(res)
@@ -1268,6 +1329,8 @@ async function handleMeetings(req, res, rest, url, user) {
         hostOfflineNotified.delete(meeting.id)
         const updated = updateMeeting(meeting.id, {
           status: 'live',
+          day: String(now.getDate()),
+          month: `${now.getMonth() + 1}月`,
           startedAt: `今天 ${pad(now.getHours())}:${pad(now.getMinutes())}`,
           durationSec: 0,
           participants: Math.max(1, meeting.members.length),

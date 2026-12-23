@@ -82,8 +82,19 @@ export const API = {
         title: payload.title,
         recording: payload.recording,
         captions: payload.captions,
-        agenda: payload.agenda
+        agenda: payload.agenda,
+        scheduledAtMs: payload.scheduledAtMs
       }
+    })
+    await mirror(data.meeting)
+    return data
+  },
+
+  /* POST /v1/meetings/:id/schedule —— 主持人修改待开始会议的预约时间 */
+  async rescheduleMeeting(id, scheduledAtMs) {
+    const data = await serverRequest(`/v1/meetings/${encodeURIComponent(id)}/schedule`, {
+      method: 'POST',
+      body: { scheduledAtMs }
     })
     await mirror(data.meeting)
     return data

@@ -9,7 +9,7 @@ import { displayName } from '../data/auth'
 import { loadSettings, saveSettings } from '../data/settings'
 import { createEnhancedMic, normalizeDenoiseMode, engineLabel } from '../data/denoise'
 import { listAudioInputs, stopStream, describeMicError, deviceLabel } from '../utils/audio'
-import { fmtMeetingNo, inviteUrl } from '../utils/meeting'
+import { fmtMeetingNo, inviteUrl, isBookedMeeting } from '../utils/meeting'
 import { copyText } from '../utils/clipboard'
 
 const route = useRoute()
@@ -87,6 +87,7 @@ const meta = computed(() => {
   if (!meeting.value) return []
   const items = []
   if (meeting.value.meetingNo) items.push({ text: `会议号 ${fmtMeetingNo(meeting.value.meetingNo)}`, mono: true })
+  if (isBookedMeeting(meeting.value)) items.push({ text: `预约 ${meeting.value.startedAt}` })
   items.push({ text: meeting.value.role === 'host' ? '我主持' : '我参与' })
   items.push({ text: meeting.value.members && meeting.value.members.length ? `主持人 ${meeting.value.members[0]}` : `主持人 ${displayName()}` })
   items.push({ text: '纯语音' })
@@ -378,7 +379,9 @@ async function join() {
     if (needConsent.value) await API.consentRecording(meeting.value.id)
     /* 主持人进来即开始会议；参会者只进房等待，开始权限在服务端 */
     if (meeting.value.status === 'scheduled' && meeting.value.role === 'host') {
-      await API.startMeeting(meeting.value.id)
+      const started = await API.startMeeting(meeting.value.id)
+      /* 同步服务端状态：会议已开始后不再是待开始草稿，离开会前预览时不能再触发删除 */
+      meeting.value = started && started.meeting ? { ...meeting.value, ...started.meeting } : { ...meeting.value, status: 'live' }
     }
     saveSettings({
       mic: mic.value,
@@ -391,7 +394,8 @@ async function join() {
       recording: recordOnJoin.value && meeting.value.recording !== false,
       captions: captionOnJoin.value
     })
-    router.push(`/room/${meeting.value.id}`)
+    /* 等导航完成后再结束 joining：离开路由守卫据此跳过草稿清理 */
+    await router.push(`/room/${meeting.value.id}`)
   } catch (e) {
     showToast({ message: `${isHost.value ? '开始会议' : '加入'}失败：${e.message}`, tone: 'error' })
   } finally {
@@ -399,8 +403,10 @@ async function join() {
   }
 }
 
-/* 取消/离开会前预览：当前没有预约会议功能，主持人取消新建的待开始会议时直接删除草稿，
- * 不再让它留在最近会议里；正在尝试删除时失败则留在当前页提示重试 */
+/* 取消/离开会前预览：
+ * - 立即发起、尚未开始的待开始会议是草稿，离开时删除；
+ * - 预约会议保留在最近会议中，离开会前预览不删除；
+ * 正在尝试删除时失败则留在当前页提示重试 */
 const canceling = ref(false)
 let draftDiscardPromise = null
 let draftDiscarded = false
@@ -408,7 +414,9 @@ let draftDiscarded = false
 function discardDraft() {
   if (draftDiscarded) return Promise.resolve(true)
   const current = meeting.value
-  if (!current || current.role !== 'host' || current.status !== 'scheduled') return Promise.resolve(true)
+  if (!current || current.role !== 'host' || current.status !== 'scheduled' || isBookedMeeting(current)) {
+    return Promise.resolve(true)
+  }
   if (!draftDiscardPromise) {
     draftDiscardPromise = API.deleteMeeting(current.id)
       .then(() => {
@@ -429,13 +437,17 @@ async function cancel() {
   if (canceling.value || joining.value) return
   canceling.value = true
   const current = meeting.value
-  const wasDraft = Boolean(current && current.role === 'host' && current.status === 'scheduled')
+  const wasDraft = Boolean(
+    current && current.role === 'host' && current.status === 'scheduled' && !isBookedMeeting(current)
+  )
+  const wasBooked = isBookedMeeting(current)
   try {
     const ok = await discardDraft()
     if (!ok) return
     if (wasDraft) showToast({ message: '已取消会议，记录已移除', tone: 'info' })
+    else if (wasBooked) showToast({ message: '预约会议已保留在最近会议中', tone: 'info' })
     closeMic()
-    router.push('/')
+    await router.push('/')
   } finally {
     canceling.value = false
   }
@@ -443,7 +455,7 @@ async function cancel() {
 
 onBeforeRouteLeave(async () => {
   if (joining.value || draftDiscarded) return true
-  /* 未通过「取消」按钮离开（返回、点侧栏等）时也清理主持人尚未开始的会议草稿 */
+  /* 未通过「取消」按钮离开（返回、点侧栏等）时也清理立即发起的会议草稿；预约会议会保留 */
   return discardDraft()
 })
 
@@ -624,6 +636,10 @@ onBeforeUnmount(() => {
         <div class="info-row">
           <span>会议号</span>
           <strong class="mono">{{ meeting.meetingNo ? fmtMeetingNo(meeting.meetingNo) : '—' }}</strong>
+        </div>
+        <div v-if="isBookedMeeting(meeting)" class="info-row">
+          <span>预约时间</span>
+          <strong>{{ meeting.startedAt }}</strong>
         </div>
         <div class="info-row">
           <span>主持人</span>

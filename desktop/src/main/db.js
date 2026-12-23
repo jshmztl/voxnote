@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS meetings (
   room_id TEXT,
   meeting_no TEXT,
   locked INTEGER,
+  scheduled_ms INTEGER,
   progress INTEGER,
   done_tracks INTEGER,
   total_tracks INTEGER
@@ -136,6 +137,7 @@ function ensureMeetingColumns(database) {
     .map((row) => row.name)
   if (!columns.includes('meeting_no')) database.exec('ALTER TABLE meetings ADD COLUMN meeting_no TEXT')
   if (!columns.includes('locked')) database.exec('ALTER TABLE meetings ADD COLUMN locked INTEGER')
+  if (!columns.includes('scheduled_ms')) database.exec('ALTER TABLE meetings ADD COLUMN scheduled_ms INTEGER')
 
   const taken = database
     .prepare('SELECT meeting_no FROM meetings WHERE meeting_no IS NOT NULL AND meeting_no <> ?')

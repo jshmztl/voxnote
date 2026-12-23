@@ -7,7 +7,16 @@ import { API } from '../data/api'
 import { activeMeeting, armedMeeting } from '../data/session'
 import { displayName } from '../data/auth'
 import { loadSettings } from '../data/settings'
-import { statusMeta, fmtDuration, fmtMeetingNo, avatarColor, inviteUrl } from '../utils/meeting'
+import {
+  statusMeta,
+  fmtDuration,
+  fmtMeetingNo,
+  avatarColor,
+  inviteUrl,
+  isBookedMeeting,
+  toDateTimeValue,
+  parseDateTimeValue
+} from '../utils/meeting'
 import { copyText } from '../utils/clipboard'
 
 const router = useRouter()
@@ -22,11 +31,20 @@ const starting = ref(false)
 const joining = ref(false)
 const joinInput = ref('')
 const liveElapsed = ref(0)
-const form = reactive({ title: '', recording: true, captions: true })
+const form = reactive({ title: '', recording: true, captions: true, mode: 'now', scheduledAt: '' })
+const startModes = [
+  { label: '立即开始', value: 'now' },
+  { label: '预约会议', value: 'schedule' }
+]
 /* 主持人删除最近会议记录（进行中的会议不可删除） */
 const deleteOpen = ref(false)
 const deleting = ref(false)
 const deleteTarget = ref(null)
+/* 修改预约时间 */
+const rescheduleOpen = ref(false)
+const rescheduling = ref(false)
+const rescheduleTarget = ref(null)
+const rescheduleValue = ref('')
 /* 会议议程：最多 10 条，时长默认 10 分钟（服务端范围 1–120） */
 const agendaDraft = ref([])
 
@@ -169,16 +187,37 @@ function enterMeeting(id) {
   router.push(`/prejoin/${id}`)
 }
 
+function defaultScheduleValue() {
+  const date = new Date(Date.now() + 60 * 60 * 1000)
+  date.setMinutes(0, 0, 0)
+  if (date.getTime() <= Date.now() + 60 * 1000) date.setHours(date.getHours() + 1)
+  return toDateTimeValue(date.getTime())
+}
+
 function openStart() {
   const prefs = loadSettings()
   form.title = ''
   form.recording = prefs.defaultRecording !== false
   form.captions = prefs.defaultCaptions !== false
+  form.mode = 'now'
+  form.scheduledAt = defaultScheduleValue()
   agendaDraft.value = []
   startOpen.value = true
 }
 
 async function startMeeting() {
+  if (starting.value) return
+  const scheduledAtMs = form.mode === 'schedule' ? parseDateTimeValue(form.scheduledAt) : 0
+  if (form.mode === 'schedule') {
+    if (!scheduledAtMs) {
+      showToast({ message: '请选择预约日期与时间', tone: 'warning' })
+      return
+    }
+    if (scheduledAtMs <= Date.now() + 30 * 1000) {
+      showToast({ message: '预约时间需晚于当前时间', tone: 'warning' })
+      return
+    }
+  }
   starting.value = true
   try {
     const agenda = agendaDraft.value
@@ -191,15 +230,56 @@ async function startMeeting() {
       title: form.title.trim(),
       recording: form.recording,
       captions: form.captions,
-      agenda
+      agenda,
+      scheduledAtMs: scheduledAtMs || undefined
     })
     startOpen.value = false
-    showToast({ message: `会议已创建，会议号 ${fmtMeetingNo(data.meetingNo)}`, tone: 'success' })
-    enterMeeting(data.meetingId)
+    if (form.mode === 'schedule') {
+      showToast({ message: `会议已预约，会议号 ${fmtMeetingNo(data.meetingNo)}`, tone: 'success' })
+      await load()
+    } else {
+      showToast({ message: `会议已创建，会议号 ${fmtMeetingNo(data.meetingNo)}`, tone: 'success' })
+      enterMeeting(data.meetingId)
+    }
   } catch (e) {
     showToast({ message: e.message, tone: 'error' })
   } finally {
     starting.value = false
+  }
+}
+
+function openReschedule(meeting) {
+  if (!meeting || meeting.role !== 'host' || !isBookedMeeting(meeting)) return
+  rescheduleTarget.value = meeting
+  rescheduleValue.value = toDateTimeValue(meeting.scheduledMs)
+  rescheduleOpen.value = true
+}
+
+async function confirmReschedule() {
+  if (rescheduling.value || !rescheduleTarget.value) return
+  const scheduledAtMs = parseDateTimeValue(rescheduleValue.value)
+  if (!scheduledAtMs) {
+    showToast({ message: '请选择预约日期与时间', tone: 'warning' })
+    return
+  }
+  if (scheduledAtMs <= Date.now() + 30 * 1000) {
+    showToast({ message: '预约时间需晚于当前时间', tone: 'warning' })
+    return
+  }
+  rescheduling.value = true
+  try {
+    const data = await API.rescheduleMeeting(rescheduleTarget.value.id, scheduledAtMs)
+    const updated = data && data.meeting
+    if (updated) {
+      meetings.value = meetings.value.map((item) => (item.id === updated.id ? { ...item, ...updated } : item))
+    }
+    rescheduleOpen.value = false
+    rescheduleTarget.value = null
+    showToast({ message: '预约时间已更新', tone: 'success' })
+  } catch (e) {
+    showToast({ message: e.message, tone: 'error' })
+  } finally {
+    rescheduling.value = false
   }
 }
 
@@ -415,7 +495,9 @@ onBeforeUnmount(() => {
 
           <div class="meeting-meta">
             <span v-if="meeting.meetingNo" class="meta-item mono">会议号 {{ fmtMeetingNo(meeting.meetingNo) }}</span>
-            <span class="meta-item"><Icon name="calendar" :size="13" />{{ meeting.startedAt }}</span>
+            <span class="meta-item">
+              <Icon name="calendar" :size="13" />{{ meeting.status === 'scheduled' && meeting.scheduledMs ? `预约 ${meeting.startedAt}` : meeting.startedAt }}
+            </span>
             <span v-if="meeting.durationSec" class="meta-item"><Icon name="clock" :size="13" />{{ fmtDuration(meeting.durationSec) }}</span>
             <span class="meta-item"><Icon name="users" :size="13" />{{ meeting.participants }} 人</span>
             <span v-if="meeting.segments" class="meta-item">{{ meeting.segments }} 段字幕</span>
@@ -464,9 +546,19 @@ onBeforeUnmount(() => {
             {{ meeting.role === 'host' ? '回到会议' : '加入会议' }}
           </FpButton>
           <template v-else-if="meeting.status === 'scheduled'">
-            <FpButton variant="primary" size="sm" @click="enterMeeting(meeting.id)">开始</FpButton>
+            <FpButton variant="primary" size="sm" @click="enterMeeting(meeting.id)">
+              {{ meeting.role === 'host' ? '开始' : '加入' }}
+            </FpButton>
             <FpButton variant="glass" size="sm" @click="copyInvite(meeting)">
               <Icon name="link" :size="14" />邀请
+            </FpButton>
+            <FpButton
+              v-if="meeting.role === 'host' && isBookedMeeting(meeting)"
+              variant="ghost"
+              size="sm"
+              @click="openReschedule(meeting)"
+            >
+              <Icon name="clock" :size="14" />改期
             </FpButton>
           </template>
           <FpButton
@@ -514,6 +606,13 @@ onBeforeUnmount(() => {
     </template>
     <div class="label">会议主题</div>
     <FpInput v-model="form.title" :placeholder="`${displayName()}的会议`" />
+    <div class="label schedule-mode-label">会议方式</div>
+    <FpSegmented v-model="form.mode" :items="startModes" size="sm" />
+    <div v-if="form.mode === 'schedule'" class="schedule-field">
+      <div class="label">预约时间</div>
+      <FpDatePicker v-model="form.scheduledAt" type="datetime" placeholder="选择预约日期与时间" />
+      <p class="tiny agenda-hint">创建后会以待开始保留在最近会议中，可随时开始，也可以之后改期</p>
+    </div>
     <div class="toggle-row">
       <div>
         <div class="t-label">开启本地录音</div>
@@ -557,8 +656,23 @@ onBeforeUnmount(() => {
     <template #footer>
       <FpButton variant="ghost" @click="startOpen = false">取消</FpButton>
       <FpButton variant="primary" :loading="starting" @click="startMeeting">
-        {{ starting ? '创建中…' : '进入会前预览' }}
+        {{ starting ? '创建中…' : form.mode === 'schedule' ? '预约会议' : '进入会前预览' }}
       </FpButton>
+    </template>
+  </FpModal>
+
+  <FpModal v-model:visible="rescheduleOpen" title="修改预约时间">
+    <template #header>
+      <h3 class="modal-title">修改预约时间</h3>
+    </template>
+    <p class="modal-note">
+      「{{ rescheduleTarget ? rescheduleTarget.title : '' }}」当前预约：{{ rescheduleTarget ? rescheduleTarget.startedAt : '—' }}
+    </p>
+    <div class="label">新的预约时间</div>
+    <FpDatePicker v-model="rescheduleValue" type="datetime" placeholder="选择预约日期与时间" />
+    <template #footer>
+      <FpButton variant="ghost" @click="rescheduleOpen = false">取消</FpButton>
+      <FpButton variant="primary" :loading="rescheduling" @click="confirmReschedule">保存预约时间</FpButton>
     </template>
   </FpModal>
 
@@ -669,4 +783,7 @@ onBeforeUnmount(() => {
 .agenda-hint { margin-top: 2px; }
 .meeting-delete { color: var(--color-text-tertiary); }
 .meeting-delete:hover { color: var(--color-danger); }
+.schedule-mode-label { margin-top: 12px; }
+.schedule-field { margin-top: 12px; }
+.schedule-field :deep(.fp-datepicker) { width: 100%; }
 </style>

@@ -56,6 +56,7 @@ db.exec(`
     meeting_no TEXT,
     room_id TEXT,
     locked INTEGER NOT NULL DEFAULT 0,
+    scheduled_ms INTEGER NOT NULL DEFAULT 0,
     agenda_index INTEGER NOT NULL DEFAULT -1,
     agenda_started_at_ms INTEGER NOT NULL DEFAULT 0,
     expires_at INTEGER,
@@ -265,6 +266,9 @@ if (!meetingColumns.includes('started_ms')) {
 }
 if (!meetingColumns.includes('host_seen_ms')) {
   db.exec('ALTER TABLE meetings ADD COLUMN host_seen_ms INTEGER')
+}
+if (!meetingColumns.includes('scheduled_ms')) {
+  db.exec('ALTER TABLE meetings ADD COLUMN scheduled_ms INTEGER NOT NULL DEFAULT 0')
 }
 if (!meetingColumns.includes('agenda_index')) {
   db.exec('ALTER TABLE meetings ADD COLUMN agenda_index INTEGER NOT NULL DEFAULT -1')
@@ -476,6 +480,7 @@ function hydrateMeeting(row) {
     meetingNo: row.meeting_no || '',
     roomId: row.room_id || '',
     locked: Boolean(row.locked),
+    scheduledMs: Number(row.scheduled_ms) || 0,
     agendaIndex: Number.isFinite(Number(row.agenda_index)) ? Number(row.agenda_index) : -1,
     agendaStartedAtMs: Number(row.agenda_started_at_ms) || 0,
     expiresAt: row.expires_at || 0,
@@ -601,8 +606,8 @@ export function insertMeeting(meeting) {
       INSERT INTO meetings (
         id, seq, title, status, owner_id, day, month, started_at, duration_sec, participants,
         segments_count, recording, captions, invite, invite_code, meeting_no, room_id, locked,
-        progress, done_tracks, total_tracks, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        scheduled_ms, progress, done_tracks, total_tracks, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       meeting.id,
       nextSeq,
@@ -622,6 +627,7 @@ export function insertMeeting(meeting) {
       meeting.meetingNo || null,
       meeting.roomId || null,
       meeting.locked ? 1 : 0,
+      Number(meeting.scheduledMs) || 0,
       meeting.progress ?? null,
       meeting.doneTracks ?? null,
       meeting.totalTracks ?? null,
@@ -662,6 +668,7 @@ const MEETING_COLUMNS = {
   meetingNo: 'meeting_no',
   roomId: 'room_id',
   locked: 'locked',
+  scheduledMs: 'scheduled_ms',
   agendaIndex: 'agenda_index',
   agendaStartedAtMs: 'agenda_started_at_ms',
   progress: 'progress',

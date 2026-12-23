@@ -11,7 +11,7 @@ import EventsTab from '../components/detail/EventsTab.vue'
 import { API } from '../data/api'
 import { activeMeeting } from '../data/session'
 import { loadSettings } from '../data/settings'
-import { statusMeta, fmtDuration, fmtMeetingNo, inviteUrl } from '../utils/meeting'
+import { statusMeta, fmtDuration, fmtMeetingNo, inviteUrl, isBookedMeeting } from '../utils/meeting'
 import { copyText } from '../utils/clipboard'
 import { asrStageLabel } from '../utils/asr'
 import { useAsrProgress } from '../composables/useAsrProgress'
@@ -157,8 +157,8 @@ const headerMeta = computed(() => {
   if (!m) return []
   const items = []
   if (m.meetingNo) items.push({ text: `会议号 ${fmtMeetingNo(m.meetingNo)}`, mono: true })
-  items.push({ text: m.startedAt || '—' })
-  items.push({ text: m.durationSec ? fmtDuration(m.durationSec) : '未开始' })
+  items.push({ text: isBookedMeeting(m) ? `预约 ${m.startedAt}` : m.startedAt || '—' })
+  items.push({ text: m.durationSec ? fmtDuration(m.durationSec) : isBookedMeeting(m) ? '待开始' : '未开始' })
   items.push({ text: `${m.participants || 0} 人` })
   items.push({ text: m.role === 'host' ? '我主持' : '我参与' })
   return items
@@ -191,7 +191,7 @@ const infoRows = computed(() => {
     { label: '会议号', value: fmtMeetingNo(m.meetingNo) || '—', mono: true },
     { label: '会议 ID', value: m.id, mono: true },
     { label: '主持人', value: (m.members && m.members[0]) || '—' },
-    { label: '开始时间', value: m.startedAt || '—' },
+    { label: isBookedMeeting(m) ? '预约时间' : '开始时间', value: m.startedAt || '—' },
     { label: '会议时长', value: m.durationSec ? fmtDuration(m.durationSec) : '—' },
     { label: '语言', value: m.languages || '中文（普通话）' },
     { label: '录音', value: m.recording === false ? '未开启' : '逐人分轨' },
